@@ -33,6 +33,25 @@ SCHEMA_LOCK_KEY = 8541411456439621444
 # How long ensure_schema keeps asking for the archive's tables before it gives up.
 ACCESS_LOCK_BUDGET_SECONDS = 30.0
 
+# Adding a foreign key locks its parent even when the child table is new.
+# Reserve that lock without queueing when repairing an incomplete archive.
+_SUPABASE_PARENT_LOCKS_SQL = """
+DO $$
+BEGIN
+    IF to_regclass('logpile_raw_objects') IS NOT NULL
+        AND to_regclass('logpile_raw_files') IS NULL
+    THEN
+        LOCK TABLE logpile_raw_objects IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+    END IF;
+    IF to_regclass('logpile_raw_files') IS NOT NULL
+        AND to_regclass('logpile_raw_chunks') IS NULL
+    THEN
+        LOCK TABLE logpile_raw_files IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+    END IF;
+END
+$$;
+"""
+
 SUPABASE_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS logpile_raw_objects (
     sha256 TEXT PRIMARY KEY,
@@ -82,13 +101,11 @@ CREATE TABLE IF NOT EXISTS logpile_raw_chunks (
 """
 
 SUPABASE_ACCESS_SQL = """
--- Keep Supabase's Data API out of the archive. Supabase's initial schema sets
--- default privileges in public that grant anon and authenticated all privileges
--- on new tables. logpile connects as the tables' owner, and row-level security
--- doesn't limit an owner, so turning it on with no policies costs logpile
--- nothing. The block writes to the catalog only where a table still lacks
--- row-level security or PUBLIC, anon or authenticated still holds a privilege on
--- it or on one of its columns, so a settled archive sees no catalog write and no
+-- Close the archive tables to Supabase's Data API roles. Older Supabase projects
+-- can grant anon and authenticated all privileges on new public tables. The
+-- table owner bypasses row-level security by default. The block writes to the
+-- catalog where a table lacks row-level security or PUBLIC, anon or authenticated
+-- has a table or column grant, so a settled archive sees no catalog write and no
 -- lock. It ignores grants on dropped columns, which give no access: PostgreSQL 14
 -- keeps them after the drop, and REVOKE can't clear them. ALTER TABLE needs an
 -- ACCESS EXCLUSIVE lock, and the block asks for all three tables in one LOCK with
@@ -99,7 +116,11 @@ DO $$
 DECLARE
     archive_table regclass;
     grantee_name text;
+    table_privileges text := 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER';
 BEGIN
+    IF current_setting('server_version_num')::integer >= 170000 THEN
+        table_privileges := table_privileges || ', MAINTAIN';
+    END IF;
     IF EXISTS (
         SELECT 1 FROM pg_class
         WHERE oid IN (
@@ -137,6 +158,25 @@ BEGIN
         LOOP
             EXECUTE format('REVOKE ALL ON TABLE %s FROM %s', archive_table, grantee_name);
         END LOOP;
+
+        -- Check effective privileges as well as the ACL entries the owner can revoke.
+        SELECT r.rolname INTO grantee_name
+        FROM pg_roles r
+        WHERE r.rolname IN ('anon', 'authenticated') AND (
+            has_table_privilege(r.oid, archive_table, table_privileges)
+            OR EXISTS (
+                SELECT 1 FROM pg_attribute a
+                WHERE a.attrelid = archive_table AND NOT a.attisdropped
+                  AND has_column_privilege(
+                      r.oid, archive_table, a.attnum, 'SELECT, INSERT, UPDATE, REFERENCES'
+                  )
+            )
+        )
+        LIMIT 1;
+        IF FOUND THEN
+            RAISE EXCEPTION 'Role % still has privileges on %. Check role memberships and grantors, remove the remaining access, and retry.',
+                grantee_name, archive_table;
+        END IF;
     END LOOP;
 END
 $$;
@@ -703,11 +743,10 @@ def _end_of_block_comment(sql: str, start: int) -> int:
 def _sql_statements(sql: str) -> Iterator[str]:
     """Split a SQL script at each semicolon outside quotes and comments.
 
-    The scanner follows PostgreSQL's lexer for everything that can hide a
-    semicolon: single-quoted strings with '' escapes, E'' strings with backslash
-    escapes, string literals that continue across a line break, double-quoted
-    identifiers, -- comments, nested /* */ comments, and $$ or $tag$ dollar
-    quotes. A $ inside an identifier, as in a$b$c, stays part of the identifier.
+    The scanner handles single-quoted strings with '' escapes, E'' strings with
+    backslash escapes, string literals continued across a line break,
+    double-quoted identifiers, -- comments, nested /* */ comments, and $$ or
+    $tag$ dollar quotes. A $ inside an identifier stays part of the identifier.
     It doesn't count parentheses or BEGIN ATOMIC ... END, so it would cut a
     multi-action CREATE RULE or a SQL-standard function body at their inner
     semicolons, and it assumes standard_conforming_strings is on, PostgreSQL's
@@ -1222,16 +1261,14 @@ class SupabaseArchive:
         )
 
     def ensure_schema(self, *, create_search_index: bool = True) -> None:
-        """Create the archive's tables and indexes and keep the Data API out.
+        """Create the archive schema and deny direct access to its Data API roles.
 
-        Afterwards the Data API's anon and authenticated roles can't reach the
-        archive; the service_role key still can. Each step runs in its own
-        transaction: one creates the tables and closes them to anon and
-        authenticated, then each missing index gets one. The access change
+        The access step creates the tables, enables row-level security and
+        verifies that anon and authenticated have no table or column privileges.
+        Existing grants to service_role are preserved. The access change
         commits before any index build starts, so a long build never runs under
-        the access block's ACCESS EXCLUSIVE locks. No step waits for a table
-        while it holds a lock that a push or `logpile backup index` could need,
-        so ensure_schema can't deadlock with either.
+        the access block's ACCESS EXCLUSIVE locks. Each index build runs in its
+        own transaction and locks only its own table.
         """
         indexes = SUPABASE_INDEXES
         if create_search_index:
@@ -1244,13 +1281,13 @@ class SupabaseArchive:
         statements = list(
             _sql_statements(f"{SUPABASE_TABLES_SQL}\n{SUPABASE_ACCESS_SQL}")
         )
-        # The budget starts at the first lock failure, so time spent waiting
-        # for another run's advisory lock doesn't count against it.
+        # Start the retry budget at the first table lock failure.
         deadline = None
         while True:
             try:
                 with conn.transaction():
                     conn.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK_KEY,))
+                    conn.execute(_SUPABASE_PARENT_LOCKS_SQL)
                     for statement in statements:
                         conn.execute(statement)
                 return
@@ -1262,9 +1299,11 @@ class SupabaseArchive:
                     raise RuntimeError(
                         "Another transaction held the archive tables for "
                         f"{ACCESS_LOCK_BUDGET_SECONDS:g} seconds, so logpile could "
-                        "not turn on row-level security. Retry once it finishes."
+                        "not set up the archive. Retry once it finishes."
                     ) from exc
                 _wait_before_retry()
+            except self._psycopg.errors.RaiseException as exc:
+                raise RuntimeError(exc.diag.message_primary) from exc
 
     def _create_missing_indexes(self, conn, indexes: tuple[SchemaIndex, ...]) -> None:
         for index in self._missing_indexes(conn, indexes):

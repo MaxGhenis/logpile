@@ -10,6 +10,7 @@ turns every skip into a failure.
 """
 
 import os
+import string
 import threading
 import time
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from click.testing import CliRunner
 from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
 
@@ -36,6 +38,7 @@ from logpile.backup import (
     SupabaseArchive,
     _sql_statements,
 )
+from logpile.cli import cli
 
 POSTGRES_URL = os.environ.get("LOGPILE_TEST_POSTGRES_URL")
 REQUIRE_POSTGRES = os.environ.get("LOGPILE_REQUIRE_TEST_POSTGRES") == "1"
@@ -139,8 +142,13 @@ def _escaped(draw, text: str) -> str:
     return "'" + first + "".join(draw(escapes) + part for part in rest) + "'"
 
 
-_words = st.from_regex(r"c_[a-z0-9_]{0,6}", fullmatch=True)
-_dollar_words = st.from_regex(r"c_[a-z0-9_]{0,3}\$[a-z0-9_$]{0,4}", fullmatch=True)
+_identifier_chars = string.ascii_lowercase + string.digits + "_"
+_words = st.text(_identifier_chars, max_size=6).map(lambda tail: f"c_{tail}")
+_dollar_words = st.builds(
+    lambda first, second: f"c_{first}${second}",
+    st.text(_identifier_chars, max_size=3),
+    st.text(_identifier_chars + "$", max_size=4),
+)
 _standard_strings = _text.map(_standard)
 _escape_strings = _text.flatmap(_escaped).map(lambda quoted: "E" + quoted)
 # A type name that ends in e, then a standard string: only a lone E starts an
@@ -757,6 +765,64 @@ def test_row_level_security_hides_rows_from_a_later_grant(archive_db):
     _assert_closed(db)
 
 
+@pytest.mark.parametrize("grant_source", ["inherited", "delegated"])
+def test_ensure_schema_reports_privileges_it_cannot_revoke(supabase_db, grant_source):
+    db = supabase_db
+    _create_archive_before_this_check(db)
+    table = "logpile_raw_files"
+    with _connect(db.admin_url, autocommit=True) as conn:
+        if grant_source == "inherited":
+            conn.execute("ALTER ROLE authenticated INHERIT")
+            conn.execute("GRANT service_role TO authenticated")
+        else:
+            conn.execute(
+                f"GRANT SELECT (ctid) ON {table} TO service_role WITH GRANT OPTION"
+            )
+            conn.execute("SET ROLE service_role")
+            conn.execute(f"GRANT SELECT (ctid) ON {table} TO authenticated")
+
+    with pytest.raises(RuntimeError, match="authenticated still has privileges"):
+        db.archive().ensure_schema()
+
+    with _connect(db.admin_url, autocommit=True) as conn:
+        if grant_source == "inherited":
+            conn.execute("REVOKE service_role FROM authenticated")
+        else:
+            conn.execute("SET ROLE service_role")
+            conn.execute(f"REVOKE SELECT (ctid) ON {table} FROM authenticated")
+    db.archive().ensure_schema()
+    _assert_closed(db)
+
+
+def test_schema_respects_opt_in_service_role_access(supabase_db):
+    db = supabase_db
+    with _connect(db.owner_url()) as conn:
+        conn.execute(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+            "REVOKE ALL ON TABLES FROM service_role"
+        )
+    db.archive().ensure_schema()
+    _assert_closed(db)
+    with _connect(db.admin_url) as conn:
+        assert _privileges(conn, ("service_role",)) == []
+
+
+def test_cloud_sync_reports_archive_setup_errors(monkeypatch):
+    def fail_setup(**kwargs):
+        raise RuntimeError("Another transaction held the archive tables. Retry.")
+
+    monkeypatch.setattr(backup_module, "r2_config_from_env", lambda **kwargs: None)
+    monkeypatch.setattr(backup_module, "push_backup", fail_setup)
+    result = CliRunner().invoke(
+        cli,
+        ["sync", "--backend", "cloud", "--db-url", "postgresql://localhost/postgres"],
+    )
+    assert result.exit_code == 1
+    assert (
+        result.stderr == "Error: Another transaction held the archive tables. Retry.\n"
+    )
+
+
 TABLE_GRANTS = [*TABLE_PRIVILEGES]
 # ctid is a system column: a grant on it shows up only in has_column_privilege.
 COLUMNS = {
@@ -1113,6 +1179,29 @@ def test_first_run_never_waits_for_a_writer_or_blocks_it(
         assert chunks == ["file-1"] * 5
     else:
         assert chunks == ["file-1"] * 3 + ["file-2"] * 5
+
+
+@pytest.mark.parametrize(
+    "parent, missing", [(TABLES[0], TABLES[1:]), (TABLES[1], TABLES[2:])]
+)
+def test_recreating_a_child_table_does_not_queue_on_its_parent(
+    supabase_db, retries, parent, missing
+):
+    db = supabase_db
+    _create_archive_before_this_check(db)
+    with _connect(db.owner_url(), autocommit=True) as conn:
+        conn.execute(f"DROP TABLE {', '.join(reversed(missing))}")
+
+    with _connect(db.owner_url()) as writer:
+        writer.execute(f"LOCK TABLE {parent} IN ROW EXCLUSIVE MODE")
+        run = _Background(db.archive().ensure_schema)
+        try:
+            assert retries.reached(2), "ensure_schema queued on the parent table"
+            assert _queued_locks(db) == []
+        finally:
+            writer.rollback()
+            run.finish()
+    _assert_closed(db)
 
 
 @pytest.mark.parametrize(
