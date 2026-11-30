@@ -363,7 +363,8 @@ Backs up immutable raw logs to object storage and indexes exact searchable chunk
 # See the exact local files and bytes that would be preserved.
 logpile backup plan
 
-# Print the Postgres schema for Supabase.
+# Print the Postgres schema for Supabase. Apply it as the role that owns the
+# archive tables and use the same role in LOGPILE_SUPABASE_DB_URL.
 logpile backup schema
 
 # Upload raw objects to R2/S3 and index exact chunks in Supabase Postgres.
@@ -402,6 +403,29 @@ Full-text search is indexed by default, while substring search falls back to a
 direct scan so bulk imports do not create a very large trigram index unless a
 deployment chooses to add one later. The backup command never deletes local
 files.
+
+The schema enables row-level security on the three archive tables, revokes
+grants to PUBLIC, anon and authenticated, and checks that anon and authenticated
+have no remaining table or column privileges. Cloud `sync`, `backup push` and
+`backup index` apply this before writing to the archive. Apply the printed SQL
+in one transaction so table creation and access changes commit together. If
+role membership or a grant from a different grantor leaves access in place,
+setup fails and rolls back the access changes. Remove the remaining access and
+retry. Review any custom views, functions or row-level security policies that
+expose the archive separately.
+
+The table owner bypasses row-level security by default. Roles with
+`BYPASSRLS`, including Supabase's `service_role`, also bypass forced
+row-level security. The schema preserves existing grants to `service_role`.
+Data API access with the service key requires that the schema be exposed and
+`service_role` have the relevant privileges. Supabase projects configured for
+opt-in exposure may need explicit grants for server-side access.
+See the [Supabase Data API grants guide](https://supabase.com/docs/guides/api/securing-your-api#default-privileges).
+
+The access block in the printed SQL returns "could not obtain lock" if it
+cannot take the locks needed to enable row-level security. Run it again once
+the other transaction ends. Cloud `sync`, `backup push` and `backup index`
+retry for about 30 seconds after the first lock failure during archive setup.
 
 ### `logpile serve`
 
