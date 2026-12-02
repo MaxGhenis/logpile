@@ -24,7 +24,8 @@ Logpile's prefix checkpoints and the APFS clones of its shared copies on
 their blocks. A step whose fingerprint changed (the app rewrote history) is
 exported again at the end; the earlier copy stays. Only a missing state entry
 or a file that no longer matches its state triggers a full rebuild, and that
-never overwrites a longer file with a shorter one. Stores are read from a
+appends the rebuilt lines the file lacks rather than replacing it, so no
+earlier line is ever lost. Stores are read from a
 private snapshot (the database with its ``-wal`` and ``-shm`` files); the
 live files are never opened by SQLite, written or locked.
 """
@@ -188,7 +189,7 @@ class ExportStats:
     written: int = 0
     appended: int = 0
     unchanged: int = 0
-    kept_longer: int = 0
+    merged: int = 0
     rebuilt: int = 0
     rewritten: int = 0
     failed: int = 0
@@ -252,7 +253,13 @@ def _tool_output(step: Step) -> dict | None:
 
 
 def _mark(step: Step) -> str:
-    """A step's fingerprint: its type and creation time, which clearing keeps."""
+    """A step's fingerprint: its type and creation time.
+
+    Inferred, not observed: cleared steps in real stores still carry both,
+    but no step has been seen both before and after the app cleared it. If
+    clearing changed either, the export would append those steps again (and
+    count the conversation as rewritten) rather than lose anything.
+    """
     seconds = _int(step.payload, 5, 1, 1)
     if seconds is None:
         key = f"{step.step_type}:@{step.idx}"
@@ -642,7 +649,12 @@ def _append(path: Path, data: bytes) -> None:
 
 
 def write_export(path: Path, data: bytes) -> str:
-    """Bring ``path`` to ``data``: created, unchanged, appended, kept-longer or replaced."""
+    """Make ``path`` hold every line of ``data`` without dropping any it has.
+
+    Returns created, unchanged, appended (``data`` extends the file) or merged
+    (the lines of ``data`` the file lacks were appended in order). An
+    incomplete last line, left by a write that stopped, is cut first.
+    """
     existing = _read_export(path)
     if existing is None:
         _atomic_write(path, data)
@@ -652,10 +664,17 @@ def write_export(path: Path, data: bytes) -> str:
     if data.startswith(existing):
         _append(path, data[len(existing) :])
         return "appended"
-    if existing.startswith(data):
-        return "kept-longer"
-    _atomic_write(path, data)
-    return "replaced"
+    complete = existing[: existing.rfind(b"\n") + 1]
+    if len(complete) < len(existing):
+        os.truncate(path, len(complete))
+    present = set(complete.splitlines(keepends=True))
+    missing = b"".join(
+        line for line in data.splitlines(keepends=True) if line not in present
+    )
+    if not missing:
+        return "unchanged"
+    _append(path, missing)
+    return "merged"
 
 
 def _load_state(path: Path) -> dict:
@@ -767,15 +786,15 @@ def export_conversations(
                         )
                     )
                     outcome = write_export(out_path, data) if data else None
-                    if outcome in ("created", "replaced"):
+                    if outcome == "created":
                         stats.written += 1
                     elif outcome == "appended":
                         stats.appended += 1
-                    elif outcome == "kept-longer":
-                        stats.kept_longer += 1
+                    elif outcome == "merged":
+                        stats.merged += 1
                     else:
                         stats.unchanged += 1
-                    final = existing if outcome in (None, "kept-longer") else data
+                    final = data if outcome == "created" else _read_export(out_path)
                     if final:
                         progress.started = True  # the file keeps its session_meta
                 state[conversation_id] = {
@@ -801,10 +820,13 @@ def export_conversations(
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
-    if verbose and (stats.written or stats.appended or stats.failed or stats.rebuilt):
+    if verbose and (
+        stats.written or stats.appended or stats.failed or stats.rebuilt or stats.merged
+    ):
         print(
             f"Antigravity: {stats.written} written, {stats.appended} extended,"
-            f" {stats.unchanged} unchanged, {stats.rebuilt} rebuilt,"
+            f" {stats.unchanged} unchanged, {stats.rebuilt} rebuilt"
+            f" ({stats.merged} merged), {stats.rewritten} rewritten,"
             f" {stats.failed} failed"
         )
         for error in stats.errors:

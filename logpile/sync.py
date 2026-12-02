@@ -2954,10 +2954,19 @@ def _export_antigravity(
     except Exception as exc:  # an optional source must not break the sync
         print(f"Antigravity export skipped: {exc}", file=sys.stderr)
         return
-    if stats.failed and not verbose:
+    if verbose:
+        return
+    if stats.failed:
         print(
             f"Antigravity export: {stats.failed} conversation(s) kept their"
             " previous export (run sync --verbose for details)",
+            file=sys.stderr,
+        )
+    if stats.rebuilt or stats.rewritten:
+        print(
+            f"Antigravity export: {stats.rebuilt} conversation(s) rebuilt from a"
+            f" lost or mismatched state, {stats.rewritten} with steps the app"
+            " rewrote; earlier lines were kept",
             file=sys.stderr,
         )
 

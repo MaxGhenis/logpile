@@ -332,10 +332,15 @@ def test_write_export_extends_in_place_and_never_shrinks(tmp_path):
     assert ag.write_export(path, b"a\n") == "unchanged"
     assert ag.write_export(path, b"a\nb\n") == "appended"
     assert path.stat().st_ino == inode
-    assert ag.write_export(path, b"a\n") == "kept-longer"
+    assert ag.write_export(path, b"a\n") == "unchanged"
     assert path.read_bytes() == b"a\nb\n"
-    assert ag.write_export(path, b"z\n") == "replaced"
-    assert path.read_bytes() == b"z\n"
+    assert ag.write_export(path, b"a\nz\n") == "merged"
+    assert path.read_bytes() == b"a\nb\nz\n"
+    assert path.stat().st_ino == inode
+    with path.open("ab") as handle:
+        handle.write(b'{"cut')  # a write that stopped mid-line
+    assert ag.write_export(path, b"c\n") == "merged"
+    assert path.read_bytes() == b"a\nb\nz\nc\n"
 
 
 def test_export_reads_rows_still_in_the_wal_and_leaves_the_store_alone(tmp_path):
@@ -479,6 +484,46 @@ def test_a_tool_that_finishes_later_gets_its_output_appended(tmp_path):
     assert stats.unchanged == 1
 
 
+@pytest.mark.parametrize("damage", ["deleted", "garbled"])
+def test_a_lost_state_after_clearing_keeps_every_exported_line(tmp_path, damage):
+    home = tmp_path / "home"
+    source = ag.default_source_root(home)
+    make_store(source, CONVERSATION, BASIC_STEPS)
+    ag.export_conversations(home)
+    exported = _export_path(home)
+    first = exported.read_bytes()
+
+    state_path = ag.default_export_root(home) / ag.STATE_FILENAME
+    if damage == "deleted":
+        state_path.unlink()
+    else:
+        state_path.write_text("{not json")
+    cleared = [
+        (
+            14,
+            5,
+            user_step("Audit the parser for zanzibar edge cases", 0, field="19.3.1"),
+        ),
+        (15, 5, planner_step(5, status=5)),
+        (132, 5, result_step(9, "call_1", "run_command", {}, status=5)),
+        BASIC_STEPS[3],
+        (14, 3, user_step("Now check the quoting rules", 40)),
+    ]
+    make_store(source, CONVERSATION, cleared)
+    stats = ag.export_conversations(home)
+
+    assert (stats.rebuilt, stats.merged) == (1, 1)
+    text = exported.read_text()
+    assert exported.read_bytes().startswith(first)
+    assert text.count("Weighing which files hold the parser") == 1
+    assert text.count("3 passed") == 1
+    assert text.count("Now check the quoting rules") == 1
+
+    make_store(source, CONVERSATION, cleared + [(14, 3, user_step("and then", 70))])
+    stats = ag.export_conversations(home)  # state is whole again: plain append
+    assert (stats.appended, stats.rebuilt) == (1, 0)
+
+
 def test_rewritten_history_is_appended_and_the_old_copy_kept(tmp_path):
     home = tmp_path / "home"
     source = ag.default_source_root(home)
@@ -518,8 +563,10 @@ def test_an_unsaved_tail_is_cut_and_a_mismatched_export_rebuilt(tmp_path):
     exported.write_bytes(b"edited by hand\n")
     make_store(source, CONVERSATION, BASIC_STEPS + [(14, 3, user_step("more", 60))])
     stats = ag.export_conversations(home)
-    assert (stats.rebuilt, stats.written) == (1, 1)
-    assert exported.read_bytes().startswith(full)
+    assert (stats.rebuilt, stats.merged) == (1, 1)
+    merged = exported.read_bytes()
+    assert merged.startswith(b"edited by hand\n" + full)
+    assert merged.count(b"\n") == 1 + full.count(b"\n") + 1
 
     state_path = ag.default_export_root(home) / ag.STATE_FILENAME
     state = json.loads(state_path.read_text())
