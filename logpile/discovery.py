@@ -15,6 +15,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from .antigravity import default_export_root as antigravity_export_root
+
 
 @dataclass(frozen=True)
 class TranscriptRoot:
@@ -44,6 +46,7 @@ def transcript_roots(home: Path) -> tuple[TranscriptRoot, ...]:
         TranscriptRoot(home / ".codex" / "archived_sessions", "codex_archive"),
         TranscriptRoot(home / ".codex-2" / "sessions", "codex"),
         TranscriptRoot(home / ".codex-3" / "sessions", "codex"),
+        TranscriptRoot(antigravity_export_root(home), "antigravity"),
     ]
     openclaw_agents = home / ".openclaw" / "agents"
     if openclaw_agents.exists():
@@ -152,7 +155,12 @@ def _db_shared_transcripts(
             )
             for row in rows:
                 source = row["source"]
-                if source not in {"claudecode", "codex", "codex_archive"}:
+                if source not in {
+                    "claudecode",
+                    "codex",
+                    "codex_archive",
+                    "antigravity",
+                }:
                     source = "other"
                 # Always enumerate managed DB artifacts.  A source pathname can
                 # be reused for a newer revision, while the archival/reviewed

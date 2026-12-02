@@ -3,6 +3,7 @@ import Link from "next/link";
 import { Topbar } from "@/components/topbar";
 import { StatCard } from "@/components/stat-card";
 import { SourceBadge } from "@/components/badge";
+import { SOURCE_COLORS, sourceLabel } from "@/lib/sources";
 import { StatusBadge } from "@/components/status-badge";
 import { UserActivityChart, UserSourceChart } from "@/components/charts/profile-charts";
 import {
@@ -71,13 +72,9 @@ export default async function UserProfilePage({
   const displayName = user.display_name ?? user.username;
 
   const sourceBreakdown = {
-    labels: sourceRows.map((r) =>
-      r.source === "claudecode" ? "CC" : r.source === "codex" ? "Codex" : r.source
-    ),
+    labels: sourceRows.map((r) => sourceLabel(r.source)),
     sessions: sourceRows.map((r) => r.sessions ?? 0),
-    colors: sourceRows.map((r) =>
-      r.source === "claudecode" ? "#f59e0b" : "#60a5fa"
-    ),
+    colors: sourceRows.map((r) => SOURCE_COLORS[r.source] ?? "#aaaaaa"),
   };
 
   return (

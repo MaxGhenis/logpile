@@ -76,7 +76,7 @@ RULE_MATCH_FIELDS = (
     "username",
 )
 RULE_MATCH_MODES = ("equals", "contains", "prefix", "suffix", "regex", "fuzzy")
-RULE_SOURCE_SCOPES = ("claudecode", "codex")
+RULE_SOURCE_SCOPES = ("claudecode", "codex", "antigravity")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (

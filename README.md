@@ -1,6 +1,6 @@
 # Logpile
 
-**Your Claude Code and Codex sessions, indexed and legible.**
+**Your Claude Code, Codex and Antigravity sessions, indexed and legible.**
 
 Logpile turns the JSONL session files your agent CLIs leave on disk into something you can actually browse — filtered by repo, activity (wrote files? ran tests? committed?), status (success / partial / failed / exploration), and workflow origin (your direct work vs. delegated agents vs. pipeline runs). A publish queue reviews each session for secrets and PII before anything goes on a public profile.
 
@@ -17,7 +17,7 @@ canonical entry point:
 
 ```bash
 git clone https://github.com/MaxGhenis/logpile ~/logpile && cd ~/logpile
-./logpile.sh sync          # bootstrap and index local CC and Codex sessions
+./logpile.sh sync          # bootstrap and index local CC, Codex and Antigravity sessions
 ./logpile.sh search "thing I asked about"
 ./logpile.sh serve         # open http://127.0.0.1:5002
 ```
@@ -164,6 +164,21 @@ activity counts, narrative fields, and origin classification, then writes to
 SQLite. If a rollout stem exists in more than one root (mid-archive race),
 the live `sessions/` copy wins. Unchanged files are skipped on a size+mtime
 fast path, so multi-GB immutable archives are hashed once, not every sync.
+
+Antigravity (Google's agent IDE) keeps each conversation as a SQLite store of
+protobuf steps in `~/.gemini/antigravity/conversations/<uuid>.db`. Each sync
+first exports changed stores to Codex-format rollouts,
+`~/.logpile/sources/antigravity/antigravity-<uuid>.jsonl`, then syncs those
+files with source `antigravity`, so search, publish review and the transcript
+view work as for Codex. The export reads a private copy of each store (the
+database with its `-wal` and `-shm` files) and never opens the live files with
+SQLite. It keeps user messages, replies, thinking summaries, tool calls and
+tool output; it leaves out task notifications, quota errors and the `brain/`
+artifact folder, and records no token counts or working directory (the stores
+hold neither in a known field). A conversation's export only grows at its end
+while it runs: steps still in progress wait for the next sync, so its shared
+clone keeps sharing blocks. A store that cannot be read keeps its previous
+export, and sync carries on with the other sources.
 Logpile intentionally keeps archival shared copies. Before copying, sync prints
 the planned copy count/volume and available free space; it refuses an
 insufficient-space plan. A source hash/mtime is committed only after the shared
@@ -392,7 +407,8 @@ logpile backup search-index
 ```
 
 Install cloud support with `uv pip install -e '.[cloud]'`. Backup uses the same
-Claude, Codex, alternate Codex-home, and OpenClaw discovery roots as sync. Pass
+Claude, Codex, alternate Codex-home, OpenClaw and Antigravity-export discovery
+roots as sync. Pass
 `--db` and `--shared` when they differ from the defaults so sole-survivor shared
 artifacts whose native source rotated away are included too; byte-identical
 files are deduplicated by SHA-256. Raw objects are stored under
@@ -539,7 +555,7 @@ One-click to `/publish/review/<id>` for full findings with evidence and line num
 
 | Route | Description |
 |---|---|
-| `/` | Dashboard — stats, activity chart, CC vs Codex, top tools, errors, recent sessions |
+| `/` | Dashboard — stats, activity chart, CC vs Codex vs Antigravity, top tools, errors, recent sessions |
 | `/sessions` | Session archive with search, repo/branch/activity/status/origin filters |
 | `/sessions/<id>` | Session detail: narrative header + full transcript |
 | `/u` | People directory |

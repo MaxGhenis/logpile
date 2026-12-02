@@ -113,6 +113,7 @@ export default async function SessionsPage({
             <option value="">All tools</option>
             <option value="claudecode">CC</option>
             <option value="codex">Codex</option>
+            <option value="antigravity">Antigravity</option>
           </select>
           <select name="user" defaultValue={user} className="bg-lp-surface border border-lp-border-dim text-lp-text rounded-lg px-3 py-2 text-sm font-body">
             <option value="">All operators</option>

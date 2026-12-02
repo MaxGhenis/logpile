@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -26,6 +26,8 @@ from enum import Enum
 from pathlib import Path
 
 from . import apfs
+from .antigravity import default_export_root as antigravity_export_root
+from .antigravity import export_conversations as export_antigravity_conversations
 from .db import (
     SEARCH_INDEX_VERSION,
     apply_message_claims,
@@ -2932,6 +2934,34 @@ def sync_lock(db_path: Path) -> Iterator[bool]:
         yield True
 
 
+def _export_antigravity(
+    home: Path, *, verbose: bool, should_stop: Callable[[], bool]
+) -> None:
+    """Refresh Antigravity's Codex-format exports; never fails the sync.
+
+    A store that cannot be read keeps its previous export. Running out of
+    disk space still stops the sync, like any other write.
+    """
+    try:
+        stats = export_antigravity_conversations(
+            home, should_stop=should_stop, verbose=verbose
+        )
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise
+        print(f"Antigravity export skipped: {exc}", file=sys.stderr)
+        return
+    except Exception as exc:  # an optional source must not break the sync
+        print(f"Antigravity export skipped: {exc}", file=sys.stderr)
+        return
+    if stats.failed and not verbose:
+        print(
+            f"Antigravity export: {stats.failed} conversation(s) kept their"
+            " previous export (run sync --verbose for details)",
+            file=sys.stderr,
+        )
+
+
 def _sync_sessions(
     shared_dir: Path,
     db_path: Path,
@@ -2946,6 +2976,9 @@ def _sync_sessions(
     init_db(db_path)
     _secure_shared_mkdir(shared_dir, shared_dir)
     patterns = load_ignore_patterns(home)
+    # Before anything enumerates transcript roots, so this run's preflight
+    # and passes see the current exports.
+    _export_antigravity(home, verbose=verbose, should_stop=control.should_stop)
     now = datetime.now(UTC).isoformat()
     new_count = updated_count = skipped_count = 0
 
@@ -3463,11 +3496,13 @@ def _sync_sessions(
                         print(f"  {action}: {session_id[:12]}… ({project})")
             parse_slot.release()
 
-        def run_codex_pass() -> None:
+        def run_codex_pass(
+            roots: tuple[Path, ...] | None = None, row_source: str = "codex"
+        ) -> None:
             nonlocal new_count, updated_count, skipped_count, affected_native
             # ── Codex sessions ─────────────────────────────────────────────────────
             seen_codex_stems: set[str] = set()
-            for codex_root in codex_session_roots(home):
+            for codex_root in codex_session_roots(home) if roots is None else roots:
                 for jsonl_path in sorted(codex_root.rglob("*.jsonl")):
                     parse_slot.release()
                     if control.should_stop():
@@ -3588,7 +3623,7 @@ def _sync_sessions(
 
                     try:
                         parsed = _parse_for_sync(
-                            "codex", jsonl_path, transcript, state_dir, limits
+                            row_source, jsonl_path, transcript, state_dir, limits
                         )
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
@@ -3614,7 +3649,7 @@ def _sync_sessions(
                             conn,
                             jsonl_path=jsonl_path,
                             session_id=session_id,
-                            source="codex",
+                            source=row_source,
                             transcript=transcript,
                             parsed=parsed,
                             now=now,
@@ -3665,7 +3700,7 @@ def _sync_sessions(
                     )
                     activity = _derive_session_activity(info.tool_calls, session_paths)
                     narrative = _derive_session_narrative(
-                        source="codex",
+                        source=row_source,
                         project=project,
                         repo_name=repo_metadata["repo_name"],
                         first_user_message=info.first_user_message,
@@ -3674,7 +3709,7 @@ def _sync_sessions(
                         session_paths=session_paths,
                     )
                     origin = derive_session_origin(
-                        source="codex",
+                        source=row_source,
                         session_id=session_id,
                         first_user_message=info.first_user_message,
                         project=project,
@@ -3689,7 +3724,7 @@ def _sync_sessions(
                     visibility = resolve_session_visibility(
                         conn,
                         username=canonical_username,
-                        source="codex",
+                        source=row_source,
                         default_visibility=default_visibility,
                         session_data={
                             "project": project,
@@ -3709,7 +3744,7 @@ def _sync_sessions(
                             src=jsonl_path,
                             shared_dir=shared_dir,
                             username=canonical_username,
-                            source="codex",
+                            source=row_source,
                             project=project,
                             filename=jsonl_path.name,
                             visibility=storage_visibility,
@@ -3740,7 +3775,7 @@ def _sync_sessions(
                         conn,
                         {
                             "session_id": session_id,
-                            "source": "codex",
+                            "source": row_source,
                             "username": canonical_username,
                             "machine": machine,
                             "project": project,
@@ -3805,7 +3840,7 @@ def _sync_sessions(
                         conn,
                         jsonl_path=jsonl_path,
                         session_id=session_id,
-                        source="codex",
+                        source=row_source,
                         transcript=transcript,
                         parsed=parsed,
                         now=now,
@@ -3829,11 +3864,23 @@ def _sync_sessions(
         # guard or SIGTERM says so. Sessions it finished are committed and
         # unchanged next time, so the next run moves past them; after a pass
         # is cut short, the next run starts with the other pass so neither
-        # source can starve the other while a backlog drains.
-        passes = {"claudecode": run_claude_pass, "codex": run_codex_pass}
-        order = ["claudecode", "codex"]
-        if get_meta(conn, "sync_first_pass") == "codex":
-            order.reverse()
+        # source can starve the others while a backlog drains.
+        def run_antigravity_pass() -> None:
+            # Antigravity's exports are Codex-format rollouts (see
+            # logpile.antigravity); only the row source differs.
+            run_codex_pass(
+                roots=(antigravity_export_root(home),), row_source="antigravity"
+            )
+
+        passes = {
+            "claudecode": run_claude_pass,
+            "codex": run_codex_pass,
+            "antigravity": run_antigravity_pass,
+        }
+        cycle = list(passes)
+        first_pass = get_meta(conn, "sync_first_pass") or "claudecode"
+        start = cycle.index(first_pass) if first_pass in cycle else 0
+        order = cycle[start:] + cycle[:start]
         interrupted_pass = None
         try:
             for pass_name in order:
@@ -3843,7 +3890,11 @@ def _sync_sessions(
                     break
         finally:
             parse_slot.release()
-        next_first = "codex" if interrupted_pass == "claudecode" else "claudecode"
+        next_first = (
+            cycle[(cycle.index(interrupted_pass) + 1) % len(cycle)]
+            if interrupted_pass is not None
+            else "claudecode"
+        )
         if (get_meta(conn, "sync_first_pass") or "claudecode") != next_first:
             set_meta(conn, "sync_first_pass", next_first)
 
