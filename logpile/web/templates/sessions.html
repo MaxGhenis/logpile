@@ -15,6 +15,7 @@
     <option value="">All tools</option>
     <option value="claudecode" {% if source == 'claudecode' %}selected{% endif %}>CC</option>
     <option value="codex"      {% if source == 'codex'      %}selected{% endif %}>Codex</option>
+    <option value="antigravity" {% if source == 'antigravity' %}selected{% endif %}>Antigravity</option>
   </select>
   <select name="user" class="filter-select">
     <option value="">All operators</option>
@@ -95,7 +96,7 @@
     <tr>
       <td class="ts">{{ fmt_ts(r.first_timestamp) }}</td>
       <td><a href="{{ url_for('user_profile', username=r.username) }}" class="badge-user-link"><span class="badge-user">{{ r.user_display_name }}</span></a></td>
-      <td><span class="badge-source badge-source-{{ r.source }}">{{ 'CC' if r.source == 'claudecode' else 'Codex' }}</span></td>
+      <td><span class="badge-source badge-source-{{ r.source }}">{{ source_label(r.source) }}</span></td>
       <td class="project-cell">{{ display_project(r.project) | truncate(25, True, '\u2026') }}</td>
       <td class="mono">{{ fmt_dur(r.duration_seconds) }}</td>
       <td>{{ (r.user_message_count or 0) + (r.assistant_message_count or 0) }}</td>

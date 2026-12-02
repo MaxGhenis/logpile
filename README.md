@@ -175,10 +175,13 @@ database with its `-wal` and `-shm` files) and never opens the live files with
 SQLite. It keeps user messages, replies, thinking summaries, tool calls and
 tool output; it leaves out task notifications, quota errors and the `brain/`
 artifact folder, and records no token counts or working directory (the stores
-hold neither in a known field). A conversation's export only grows at its end
-while it runs: steps still in progress wait for the next sync, so its shared
-clone keeps sharing blocks. A store that cannot be read keeps its previous
-export, and sync carries on with the other sources.
+hold neither in a known field). An export only ever grows at its end, so its
+shared clone keeps sharing blocks. Antigravity clears old steps of a long
+conversation in place; what an earlier sync exported stays in the file, and
+later syncs append only new steps, plus the output of a tool that was still
+running last time. Steps still in progress wait for the next sync. A store
+that cannot be read keeps its previous export, and sync carries on with the
+other sources.
 Logpile intentionally keeps archival shared copies. Before copying, sync prints
 the planned copy count/volume and available free space; it refuses an
 insufficient-space plan. A source hash/mtime is committed only after the shared

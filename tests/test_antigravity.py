@@ -392,6 +392,144 @@ def test_a_growing_conversation_is_appended_and_an_unchanged_one_skipped(
     assert stats.unchanged == 1
 
 
+def _export_path(home: Path) -> Path:
+    return ag.default_export_root(home) / f"antigravity-{CONVERSATION}.jsonl"
+
+
+def test_appending_in_steps_matches_a_single_full_build(tmp_path):
+    home = tmp_path / "home"
+    source = ag.default_source_root(home)
+    for count in (1, 2, 3, 4):
+        make_store(source, CONVERSATION, BASIC_STEPS[:count])
+        ag.export_conversations(home)
+    full = ag.serialize(
+        ag.build_records(CONVERSATION, steps_of(BASIC_STEPS), model="gemini-test-model")
+    )
+    assert _export_path(home).read_bytes() == full
+
+
+def test_clearing_old_steps_never_rewrites_what_was_exported(tmp_path):
+    home = tmp_path / "home"
+    source = ag.default_source_root(home)
+    make_store(source, CONVERSATION, BASIC_STEPS)
+    ag.export_conversations(home)
+    exported = _export_path(home)
+    first = exported.read_bytes()
+    inode = exported.stat().st_ino
+
+    # The app clears the first three steps in place: same types and creation
+    # times, status 5, content gone. Then the conversation goes on.
+    cleared = [
+        (
+            14,
+            5,
+            user_step("Audit the parser for zanzibar edge cases", 0, field="19.3.1"),
+        ),
+        (15, 5, planner_step(5, status=5)),
+        (132, 5, result_step(9, "call_1", "run_command", {}, status=5)),
+        BASIC_STEPS[3],
+        (14, 3, user_step("Now check the quoting rules", 40)),
+    ]
+    make_store(source, CONVERSATION, cleared)
+    stats = ag.export_conversations(home)
+
+    assert (stats.appended, stats.rebuilt, stats.rewritten) == (1, 0, 0)
+    assert exported.stat().st_ino == inode
+    text = exported.read_text()
+    assert exported.read_bytes().startswith(first)
+    assert "Now check the quoting rules" in text
+    assert text.count("Weighing which files hold the parser") == 1
+    assert text.count("3 passed") == 1
+    assert text.count("Audit the parser for zanzibar edge cases") == 1
+
+
+def test_a_tool_that_finishes_later_gets_its_output_appended(tmp_path):
+    home = tmp_path / "home"
+    source = ag.default_source_root(home)
+    running = [
+        BASIC_STEPS[0],
+        BASIC_STEPS[1],
+        (132, 4, result_step(9, "call_1", "run_command", {}, status=4)),
+        BASIC_STEPS[3],
+    ]
+    make_store(source, CONVERSATION, running)
+    stats = ag.export_conversations(home)
+    exported = _export_path(home)
+    first = exported.read_bytes()
+    assert b"function_call_output" not in first
+    assert stats.steps_pending == 1
+
+    running[2] = (
+        132,
+        3,
+        result_step(9, "call_1", "run_command", {}, output="background job done"),
+    )
+    make_store(source, CONVERSATION, running)
+    stats = ag.export_conversations(home)
+
+    assert stats.appended == 1 and stats.steps_late == 1
+    assert exported.read_bytes().startswith(first)
+    last = read_jsonl(exported)[-1]["payload"]
+    assert (last["type"], last["call_id"]) == ("function_call_output", "call_1")
+    assert json.loads(last["output"])["output"] == "background job done"
+    info = parse_codex_session(exported)
+    assert info.tool_call_count == 1
+
+    stats = ag.export_conversations(home)  # nothing left waiting
+    assert stats.unchanged == 1
+
+
+def test_rewritten_history_is_appended_and_the_old_copy_kept(tmp_path):
+    home = tmp_path / "home"
+    source = ag.default_source_root(home)
+    make_store(source, CONVERSATION, BASIC_STEPS)
+    ag.export_conversations(home)
+    exported = _export_path(home)
+    first = exported.read_bytes()
+
+    rewound = BASIC_STEPS[:3] + [(15, 3, planner_step(50, reply="A second answer"))]
+    make_store(source, CONVERSATION, rewound)
+    stats = ag.export_conversations(home)
+
+    assert (stats.appended, stats.rewritten) == (1, 1)
+    text = exported.read_text()
+    assert exported.read_bytes().startswith(first)
+    assert "The parser handles zanzibar input." in text
+    assert text.count("A second answer") == 1
+
+
+def test_an_unsaved_tail_is_cut_and_a_mismatched_export_rebuilt(tmp_path):
+    home = tmp_path / "home"
+    source = ag.default_source_root(home)
+    make_store(source, CONVERSATION, BASIC_STEPS[:2])
+    ag.export_conversations(home)
+    exported = _export_path(home)
+    with exported.open("ab") as handle:  # a run appended, then stopped
+        handle.write(b'{"partial":')
+
+    make_store(source, CONVERSATION, BASIC_STEPS)
+    stats = ag.export_conversations(home)
+    assert (stats.appended, stats.rebuilt) == (1, 0)
+    full = ag.serialize(
+        ag.build_records(CONVERSATION, steps_of(BASIC_STEPS), model="gemini-test-model")
+    )
+    assert exported.read_bytes() == full
+
+    exported.write_bytes(b"edited by hand\n")
+    make_store(source, CONVERSATION, BASIC_STEPS + [(14, 3, user_step("more", 60))])
+    stats = ag.export_conversations(home)
+    assert (stats.rebuilt, stats.written) == (1, 1)
+    assert exported.read_bytes().startswith(full)
+
+    state_path = ag.default_export_root(home) / ag.STATE_FILENAME
+    state = json.loads(state_path.read_text())
+    state[CONVERSATION]["progress"] = {"marks": 5}
+    state[CONVERSATION]["signature"] = None
+    state_path.write_text(json.dumps(state))
+    stats = ag.export_conversations(home)
+    assert (stats.rebuilt, stats.unchanged) == (1, 1)
+
+
 def test_a_broken_store_keeps_its_export_and_does_not_stop_the_others(tmp_path):
     home = tmp_path / "home"
     source = ag.default_source_root(home)
@@ -597,6 +735,36 @@ def test_publish_review_scans_antigravity_sessions(tmp_path):
     assert review.source == "antigravity"
     assert review.recommendation == "private"
     assert review.findings
+
+
+def test_the_web_app_labels_and_renders_antigravity_sessions(tmp_path):
+    from logpile.web.app import create_app
+
+    home = tmp_path / "home"
+    _claude_and_codex(home)
+    make_store(ag.default_source_root(home), CONVERSATION, BASIC_STEPS)
+    db_path, shared = tmp_path / "logpile.db", tmp_path / "shared"
+    sync_sessions(shared, db_path, "alice", "m1", home)
+
+    app = create_app(db_path=db_path, shared_dir=shared, public_mode=False)
+    with app.test_client() as client:
+        detail = client.get(f"/sessions/antigravity-{CONVERSATION}")
+        listing = client.get("/sessions?source=antigravity")
+        dashboard = client.get("/")
+
+    assert detail.status_code == 200
+    page = detail.get_data(as_text=True)
+    assert "badge-source-antigravity" in page
+    assert "Audit the parser for zanzibar edge cases" in page
+    assert "The parser handles zanzibar input." in page
+    assert ">Codex<" not in page.replace(" ", "").replace("\n", "")
+
+    assert listing.status_code == 200
+    rows = listing.get_data(as_text=True)
+    assert 'value="antigravity" selected' in rows
+    assert ">Antigravity</span>" in rows
+    assert "hello from claude" not in rows
+    assert dashboard.status_code == 200
 
 
 def test_source_scopes_formats_and_backup_fragments():

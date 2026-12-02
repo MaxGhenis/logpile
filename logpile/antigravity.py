@@ -12,14 +12,21 @@ in the record shapes Logpile's Codex parser already reads (``session_meta``,
 and ``function_call_output``), so parsing, search, publish review and
 rendering reuse that code unchanged.
 
-The export grows append-only with its conversation. Steps after the last
-finished one wait until they finish, and a file whose bytes are a prefix of
-the new export is extended in place, so Logpile's prefix checkpoints and the
-APFS clones of its shared copies keep their blocks. Any other difference
-replaces the file atomically, except that a shorter export never overwrites a
-longer one. Stores are read from a private snapshot (the database with its
-``-wal`` and ``-shm`` files); the live files are never opened by SQLite,
-written or locked.
+The export only ever grows. Antigravity clears old steps of a long
+conversation in place (their status becomes 5 and their content goes), so a
+fresh build would lose what an earlier run already exported. The state file
+records, per conversation, a fingerprint of every step already exported
+(its type and creation time), the steps exported before they finished, and
+the size and SHA-256 of the file; the next run appends records for new steps
+only, then the late results of steps that have since finished. Steps after
+the last finished one wait until they finish. Appending in place keeps
+Logpile's prefix checkpoints and the APFS clones of its shared copies on
+their blocks. A step whose fingerprint changed (the app rewrote history) is
+exported again at the end; the earlier copy stays. Only a missing state entry
+or a file that no longer matches its state triggers a full rebuild, and that
+never overwrites a longer file with a shorter one. Stores are read from a
+private snapshot (the database with its ``-wal`` and ``-shm`` files); the
+live files are never opened by SQLite, written or locked.
 """
 
 from __future__ import annotations
@@ -63,6 +70,7 @@ _STORE_NAME = re.compile(
 )
 _SNAPSHOT_ATTEMPTS = 3
 _MAX_TIMESTAMP = 2**34
+_MARK_WIDTH = 8  # hex characters per step fingerprint
 
 
 def default_source_root(home: Path) -> Path:
@@ -181,8 +189,11 @@ class ExportStats:
     appended: int = 0
     unchanged: int = 0
     kept_longer: int = 0
+    rebuilt: int = 0
+    rewritten: int = 0
     failed: int = 0
     steps_exported: int = 0
+    steps_late: int = 0
     steps_pending: int = 0
     steps_skipped: dict[str, int] = field(default_factory=dict)
     calls_from_results: int = 0
@@ -240,102 +251,182 @@ def _tool_output(step: Step) -> dict | None:
     return None  # cleared or still running: the call alone is kept
 
 
-def build_records(
-    conversation_id: str,
-    steps: list[Step],
-    *,
-    model: str | None = None,
-    stats: ExportStats | None = None,
-) -> list[dict]:
-    """Codex-format records for one conversation, deterministic in its steps.
+def _mark(step: Step) -> str:
+    """A step's fingerprint: its type and creation time, which clearing keeps."""
+    seconds = _int(step.payload, 5, 1, 1)
+    if seconds is None:
+        key = f"{step.step_type}:@{step.idx}"
+    else:
+        key = f"{step.step_type}:{seconds}:{_int(step.payload, 5, 1, 2) or 0}"
+    return hashlib.blake2b(key.encode(), digest_size=_MARK_WIDTH // 2).hexdigest()
 
-    Steps after the last finished step are left out until they finish, so a
-    growing conversation's export only ever gains records at its end.
-    """
-    stats = stats if stats is not None else ExportStats()
-    finished = [i for i, step in enumerate(steps) if step.status in _FINISHED]
-    if not finished:
-        stats.steps_pending += len(steps)
-        return []
-    last = finished[-1]
-    stats.steps_pending += len(steps) - last - 1
-    steps = steps[: last + 1]
 
-    session_id = SESSION_PREFIX + conversation_id
-    first_timestamp = next(
-        (ts for ts in (_timestamp(s.payload, 5, 1) for s in steps) if ts), None
-    )
-    records = [
-        _record(
-            first_timestamp,
-            "session_meta",
-            {"id": session_id, "timestamp": first_timestamp, "originator": SOURCE},
+@dataclass
+class Progress:
+    """What one conversation's export already holds."""
+
+    marks: str = ""  # one fingerprint per step already considered, in order
+    pending: list[int] = field(default_factory=list)  # exported before finishing
+    open_calls: list[str] = field(default_factory=list)  # planner calls, no result yet
+    model_written: bool = False
+    timestamp: str | None = None
+    started: bool = False  # session_meta is in the file
+
+    def to_state(self) -> dict:
+        return {
+            "marks": self.marks,
+            "pending": self.pending,
+            "open_calls": self.open_calls,
+            "model_written": self.model_written,
+            "timestamp": self.timestamp,
+            "started": self.started,
+        }
+
+    @classmethod
+    def from_state(cls, data: object) -> Progress | None:
+        """The saved progress, or None if it is missing or malformed."""
+        if not isinstance(data, dict):
+            return None
+        marks, pending = data.get("marks"), data.get("pending")
+        open_calls, timestamp = data.get("open_calls"), data.get("timestamp")
+        model_written, started = data.get("model_written"), data.get("started")
+        valid = (
+            isinstance(marks, str)
+            and len(marks) % _MARK_WIDTH == 0
+            and isinstance(pending, list)
+            and all(type(item) is int and item >= 0 for item in pending)
+            and isinstance(open_calls, list)
+            and all(isinstance(item, str) for item in open_calls)
+            and (timestamp is None or isinstance(timestamp, str))
+            and isinstance(model_written, bool)
+            and isinstance(started, bool)
         )
-    ]
-    model_written = False
-    emitted_calls: set[str] = set()
-    timestamp = first_timestamp
+        if not valid:
+            return None
+        return cls(
+            marks, list(pending), list(open_calls), model_written, timestamp, started
+        )
 
-    for step in steps:
+
+class _Builder:
+    def __init__(
+        self,
+        conversation_id: str,
+        steps: list[Step],
+        progress: Progress,
+        model: str | None,
+        stats: ExportStats,
+    ) -> None:
+        self.steps = steps
+        self.progress = progress
+        self.model = model
+        self.stats = stats
+        self.records: list[dict] = []
+        self.answered: set[str] = set()
+        self.session_id = SESSION_PREFIX + conversation_id
+
+    def emit(self, record: dict) -> None:
+        if not self.progress.started:
+            first = next(
+                (ts for ts in (_timestamp(s.payload, 5, 1) for s in self.steps) if ts),
+                None,
+            )
+            self.records.append(
+                _record(
+                    first,
+                    "session_meta",
+                    {"id": self.session_id, "timestamp": first, "originator": SOURCE},
+                )
+            )
+            self.progress.started = True
+        self.records.append(record)
+
+    def planner_content(self, step: Step, timestamp: str | None) -> None:
+        payload = step.payload
+        thinking = _text(payload, 20, 3)
+        if thinking and thinking.strip():
+            self.emit(
+                _record(
+                    timestamp,
+                    "response_item",
+                    {
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": thinking}],
+                    },
+                )
+            )
+        reply = _text(payload, 20, 1) or _text(payload, 20, 8)
+        if reply and reply.strip():
+            self.emit(_message(timestamp, "assistant", reply))
+        for number, call in enumerate(_get(payload, 20, 7)):
+            if not isinstance(call, bytes):
+                continue
+            call_id = _text(call, 1) or f"antigravity-step{step.idx}-{number}"
+            if call_id not in self.progress.open_calls:
+                self.progress.open_calls.append(call_id)
+            self.emit(
+                _function_call(
+                    timestamp,
+                    _text(call, 2) or "unknown",
+                    _text(call, 3) or "{}",
+                    call_id,
+                )
+            )
+
+    def tool_output(self, step: Step, call_id: str, timestamp: str | None) -> bool:
+        output = _tool_output(step)
+        if output is None:
+            return False
+        self.emit(
+            _record(
+                timestamp,
+                "response_item",
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps(output, ensure_ascii=False),
+                },
+            )
+        )
+        return True
+
+    def add(self, position: int) -> None:
+        """Export a step for the first time."""
+        step, stats, progress = self.steps[position], self.stats, self.progress
         if step.step_format != 0:
             stats.skip(f"format {step.step_format}")
-            continue
-        timestamp = _timestamp(step.payload, 5, 1) or timestamp
+            return
+        timestamp = _timestamp(step.payload, 5, 1) or progress.timestamp
+        progress.timestamp = timestamp
         payload = step.payload
 
         if step.step_type == STEP_USER_INPUT:
             text = _text(payload, 19, 2) or _text(payload, 19, 3, 1)
-            if text and text.strip():
-                records.append(_message(timestamp, "user", text))
-            else:
+            if not (text and text.strip()):
                 stats.skip("empty user input")
-                continue
+                return
+            self.emit(_message(timestamp, "user", text))
 
         elif step.step_type == STEP_PLANNER_RESPONSE:
-            if model and not model_written:
-                records.append(_record(timestamp, "turn_context", {"model": model}))
-                model_written = True
+            if self.model and not progress.model_written:
+                self.emit(_record(timestamp, "turn_context", {"model": self.model}))
+                progress.model_written = True
             if step.status not in _FINISHED:
-                stats.skip("unfinished planner response")
-                continue
-            thinking = _text(payload, 20, 3)
-            if thinking and thinking.strip():
-                records.append(
-                    _record(
-                        timestamp,
-                        "response_item",
-                        {
-                            "type": "reasoning",
-                            "summary": [{"type": "summary_text", "text": thinking}],
-                        },
-                    )
-                )
-            reply = _text(payload, 20, 1) or _text(payload, 20, 8)
-            if reply and reply.strip():
-                records.append(_message(timestamp, "assistant", reply))
-            for number, call in enumerate(_get(payload, 20, 7)):
-                if not isinstance(call, bytes):
-                    continue
-                call_id = _text(call, 1) or f"antigravity-step{step.idx}-{number}"
-                emitted_calls.add(call_id)
-                records.append(
-                    _function_call(
-                        timestamp,
-                        _text(call, 2) or "unknown",
-                        _text(call, 3) or "{}",
-                        call_id,
-                    )
-                )
+                progress.pending.append(position)
+                stats.steps_pending += 1
+                return
+            self.planner_content(step, timestamp)
 
         elif step.step_type == STEP_TOOL_RESULT:
             # The result step repeats its call in metadata (payload field 5.4),
             # which covers calls the planner never recorded, such as the app's
             # own focus updates.
             call_id = _text(payload, 5, 4, 1) or f"antigravity-step{step.idx}"
-            if call_id not in emitted_calls:
-                emitted_calls.add(call_id)
+            if call_id in progress.open_calls:
+                progress.open_calls.remove(call_id)
+            elif call_id not in self.answered:
                 stats.calls_from_results += 1
-                records.append(
+                self.emit(
                     _function_call(
                         timestamp,
                         _text(payload, 5, 4, 2) or "unknown",
@@ -343,31 +434,88 @@ def build_records(
                         call_id,
                     )
                 )
-            output = _tool_output(step)
-            if output is not None:
-                records.append(
-                    _record(
-                        timestamp,
-                        "response_item",
-                        {
-                            "type": "function_call_output",
-                            "call_id": call_id,
-                            "output": json.dumps(output, ensure_ascii=False),
-                        },
-                    )
-                )
+            self.answered.add(call_id)
+            has_output = self.tool_output(step, call_id, timestamp)
+            if not has_output and step.status not in _FINISHED:
+                progress.pending.append(position)  # its output comes later
+                stats.steps_pending += 1
 
         else:
             stats.skip(f"type {step.step_type}")
-            continue
+            return
         stats.steps_exported += 1
 
-    return records
+    def finish(self, position: int) -> None:
+        """Export what a step exported while unfinished has gained since."""
+        step = self.steps[position]
+        timestamp = _timestamp(step.payload, 5, 1) or self.progress.timestamp
+        if step.step_type == STEP_PLANNER_RESPONSE:
+            self.planner_content(step, timestamp)
+        elif step.step_type == STEP_TOOL_RESULT:
+            call_id = _text(step.payload, 5, 4, 1) or f"antigravity-step{step.idx}"
+            self.tool_output(step, call_id, timestamp)
+        self.stats.steps_late += 1
+
+
+def extend_records(
+    conversation_id: str,
+    steps: list[Step],
+    progress: Progress,
+    *,
+    model: str | None = None,
+    stats: ExportStats | None = None,
+) -> list[dict]:
+    """Records ``progress`` does not hold yet, in append order; updates ``progress``.
+
+    Steps after the last finished step are left out until they finish. A step
+    exported while unfinished (a running tool, a planner still writing) is
+    finished later by appending what it gained.
+    """
+    stats = stats if stats is not None else ExportStats()
+    marks = [_mark(step) for step in steps]
+    old = [
+        progress.marks[i : i + _MARK_WIDTH]
+        for i in range(0, len(progress.marks), _MARK_WIDTH)
+    ]
+    start = 0
+    while start < min(len(old), len(marks)) and old[start] == marks[start]:
+        start += 1
+    if start < len(old):
+        stats.rewritten += 1  # steps already exported were replaced or removed
+
+    finished = [i for i, step in enumerate(steps) if step.status in _FINISHED]
+    end = max(finished[-1] + 1 if finished else 0, start)
+    stats.steps_pending += len(steps) - end
+
+    builder = _Builder(conversation_id, steps, progress, model, stats)
+    waiting = progress.pending
+    progress.pending = []
+    for position in waiting:
+        if position >= start:
+            continue  # rewritten: exported again below
+        if steps[position].status in _FINISHED:
+            builder.finish(position)
+        else:
+            progress.pending.append(position)
+            stats.steps_pending += 1
+    for position in range(start, end):
+        builder.add(position)
+    progress.marks = "".join(marks[:end])
+    return builder.records
+
+
+def build_records(
+    conversation_id: str,
+    steps: list[Step],
+    *,
+    model: str | None = None,
+    stats: ExportStats | None = None,
+) -> list[dict]:
+    """A conversation's full export, built from scratch."""
+    return extend_records(conversation_id, steps, Progress(), model=model, stats=stats)
 
 
 def serialize(records: list[dict]) -> bytes:
-    if len(records) <= 1:
-        return b""
     return b"".join(
         json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         + b"\n"
@@ -474,25 +622,35 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
-def write_export(path: Path, data: bytes) -> str:
-    """Bring ``path`` to ``data``: created, unchanged, appended, kept-longer or replaced."""
+def _read_export(path: Path) -> bytes | None:
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        _atomic_write(path, data)
-        return "created"
+        return None
     with os.fdopen(fd, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise OSError(errno.EINVAL, f"export is not a regular file: {path.name}")
-        existing = handle.read()
+        return handle.read()
+
+
+def _append(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "ab") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def write_export(path: Path, data: bytes) -> str:
+    """Bring ``path`` to ``data``: created, unchanged, appended, kept-longer or replaced."""
+    existing = _read_export(path)
+    if existing is None:
+        _atomic_write(path, data)
+        return "created"
     if existing == data:
         return "unchanged"
     if data.startswith(existing):
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd, "ab") as handle:
-            handle.write(data[len(existing) :])
-            handle.flush()
-            os.fsync(handle.fileno())
+        _append(path, data[len(existing) :])
         return "appended"
     if existing.startswith(data):
         return "kept-longer"
@@ -511,6 +669,25 @@ def _load_state(path: Path) -> dict:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _matching_progress(previous: object, path: Path, existing: bytes | None):
+    """The saved progress if the export is exactly what it describes, else None.
+
+    An export that holds the described bytes plus a tail (a run that appended
+    but stopped before saving its state) is cut back to the described size.
+    """
+    if not isinstance(previous, dict) or existing is None:
+        return None
+    progress = Progress.from_state(previous.get("progress"))
+    size, digest = previous.get("size"), previous.get("sha256")
+    if progress is None or not progress.started or type(size) is not int:
+        return None
+    if len(existing) < size or _sha256(existing[:size]) != digest:
+        return None
+    if len(existing) > size:
+        os.truncate(path, size)
+    return progress
 
 
 def export_conversations(
@@ -558,19 +735,38 @@ def export_conversations(
                 signature = store_signature(store)
                 previous = state.get(conversation_id)
                 if (
-                    previous is not None
+                    isinstance(previous, dict)
                     and previous.get("signature") == signature
-                    and out_path.is_file()
+                    and (previous.get("size") == 0 or out_path.is_file())
                 ):
                     stats.unchanged += 1
                     continue
                 snapshot, signature = _snapshot(store, workdir)
                 steps, model = read_store(snapshot)
-                data = serialize(
-                    build_records(conversation_id, steps, model=model, stats=stats)
-                )
-                if data:
-                    outcome = write_export(out_path, data)
+                existing = _read_export(out_path)
+                progress = _matching_progress(previous, out_path, existing)
+                if progress is not None:
+                    data = serialize(
+                        extend_records(
+                            conversation_id, steps, progress, model=model, stats=stats
+                        )
+                    )
+                    final = existing[: previous["size"]] + data
+                    if data:
+                        _append(out_path, data)
+                        stats.appended += 1
+                    else:
+                        stats.unchanged += 1
+                else:
+                    if existing is not None:
+                        stats.rebuilt += 1  # its state was lost or no longer matches
+                    progress = Progress()
+                    data = serialize(
+                        extend_records(
+                            conversation_id, steps, progress, model=model, stats=stats
+                        )
+                    )
+                    outcome = write_export(out_path, data) if data else None
                     if outcome in ("created", "replaced"):
                         stats.written += 1
                     elif outcome == "appended":
@@ -579,10 +775,18 @@ def export_conversations(
                         stats.kept_longer += 1
                     else:
                         stats.unchanged += 1
+                    final = existing if outcome in (None, "kept-longer") else data
+                    if final:
+                        progress.started = True  # the file keeps its session_meta
                 state[conversation_id] = {
                     "signature": signature,
-                    "export_sha256": _sha256(data),
+                    "size": len(final or b""),
+                    "sha256": _sha256(final or b""),
+                    "progress": progress.to_state(),
                 }
+                _atomic_write(
+                    state_path, json.dumps(state, sort_keys=True).encode("utf-8")
+                )
             except OSError as exc:
                 if exc.errno == errno.ENOSPC:
                     raise
@@ -594,14 +798,14 @@ def export_conversations(
             finally:
                 for suffix in ("", "-wal", "-shm"):
                     Path(f"{workdir / 'store.db'}{suffix}").unlink(missing_ok=True)
-        _atomic_write(state_path, json.dumps(state, sort_keys=True).encode("utf-8"))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
-    if verbose and (stats.written or stats.appended or stats.failed):
+    if verbose and (stats.written or stats.appended or stats.failed or stats.rebuilt):
         print(
             f"Antigravity: {stats.written} written, {stats.appended} extended,"
-            f" {stats.unchanged} unchanged, {stats.failed} failed"
+            f" {stats.unchanged} unchanged, {stats.rebuilt} rebuilt,"
+            f" {stats.failed} failed"
         )
         for error in stats.errors:
             print(f"  Antigravity export skipped {error}")

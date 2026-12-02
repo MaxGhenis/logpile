@@ -18,7 +18,7 @@
       <span class="meta-label">Tool</span>
       <span class="meta-value">
         <span class="badge-source badge-source-{{ session.source }}">
-          {{ 'CC' if session.source == 'claudecode' else 'Codex' }}
+          {{ source_label(session.source) }}
         </span>
       </span>
     </div>

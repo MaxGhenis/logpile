@@ -52,7 +52,7 @@
     <canvas id="chartMsgsUser" height="130"></canvas>
   </div>
   <div class="chart-card">
-    <div class="chart-title">CC vs Codex</div>
+    <div class="chart-title">CC vs Codex vs Antigravity</div>
     <canvas id="chartMsgsTool" height="130"></canvas>
   </div>
 </div>
@@ -88,7 +88,7 @@
       <tr>
         <td class="ts">{{ fmt_ts(r.first_timestamp) }}</td>
         <td><a href="{{ url_for('user_profile', username=r.username) }}" class="badge-user-link"><span class="badge-user">{{ r.user_display_name }}</span></a></td>
-        <td><span class="badge-source badge-source-{{ r.source }}">{{ 'CC' if r.source == 'claudecode' else 'Codex' }}</span></td>
+        <td><span class="badge-source badge-source-{{ r.source }}">{{ source_label(r.source) }}</span></td>
         <td class="project-cell">{{ display_project(r.project) | truncate(30, True, '\u2026') }}</td>
         <td>{{ (r.user_message_count or 0) + (r.assistant_message_count or 0) }}</td>
         <td class="mono">{{ "{:,}".format(r.tokens or 0) }}</td>

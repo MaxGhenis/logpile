@@ -176,7 +176,7 @@
     {% for r in runaway_rows %}
     <div style="border:1px solid var(--border); border-radius:12px; padding:14px; background:rgba(12,18,24,0.55);">
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
-        <span class="badge-source badge-source-{{ r.source }}">{{ 'CC' if r.source == 'claudecode' else 'Codex' }}</span>
+        <span class="badge-source badge-source-{{ r.source }}">{{ source_label(r.source) }}</span>
         <span class="badge-source" style="
           {% if r.session_status == 'failed' %}
           background:rgba(239,68,68,0.1);color:var(--red);border:1px solid rgba(239,68,68,0.25);
