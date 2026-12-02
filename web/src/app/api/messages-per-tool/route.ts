@@ -1,9 +1,5 @@
 import { getMessagesByTool } from "@/lib/db";
-
-const SOURCE_COLORS: Record<string, { border: string; bg: string }> = {
-  claudecode: { border: "#f59e0b", bg: "#f59e0b18" },
-  codex: { border: "#60a5fa", bg: "#60a5fa18" },
-};
+import { SOURCE_COLORS, sourceLabel } from "@/lib/sources";
 
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
@@ -26,12 +22,12 @@ export async function GET(req: Request) {
   }
 
   const datasets = sources.map((src) => {
-    const c = SOURCE_COLORS[src] ?? { border: "#aaa", bg: "#aaa33" };
+    const color = SOURCE_COLORS[src];
     return {
-      label: src === "claudecode" ? "CC" : "Codex",
+      label: sourceLabel(src),
       data: daysSet.map((d) => pivot.get(d)?.get(src) ?? 0),
-      borderColor: c.border,
-      backgroundColor: c.bg,
+      borderColor: color ?? "#aaa",
+      backgroundColor: color ? `${color}18` : "#aaa33",
       borderWidth: 2,
       pointRadius: 0,
       tension: 0.35,

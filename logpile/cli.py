@@ -10,6 +10,8 @@ from pathlib import Path
 
 import click
 
+from .sources import SESSION_SOURCES, transcript_format
+
 
 def _default_root() -> Path:
     logpile_root = Path.home() / "logpile"
@@ -640,7 +642,7 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
             )
         turns = (
             render_codex_transcript(path)
-            if row["source"] == "codex"
+            if transcript_format(row["source"]) == "codex"
             else render_claudecode_transcript(path)
         )[:limit]
         payload = {
@@ -1367,7 +1369,7 @@ def rules_list(db, identifier):
 @click.option(
     "--source-scope",
     default=None,
-    type=click.Choice(["claudecode", "codex"]),
+    type=click.Choice(list(SESSION_SOURCES)),
     help="Only apply this rule to one agent source",
 )
 @click.option("--disabled", is_flag=True, help="Create the rule in a disabled state")

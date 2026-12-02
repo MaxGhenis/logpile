@@ -20,6 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
+from .sources import transcript_format
+
 logger = logging.getLogger(__name__)
 
 
@@ -1919,6 +1921,7 @@ def iter_session_search_text(
     blocks. Tool calls/results, reasoning, encrypted content, images, and all
     other block types never reach the index.
     """
+    source = transcript_format(source)
     if source not in {"claudecode", "codex"}:
         raise ValueError(f"Unsupported transcript source: {source}")
 
@@ -3006,7 +3009,7 @@ def parse_transcript(
     """
     from .transcript_io import open_text_range
 
-    stream_type = _STREAMS[source]
+    stream_type = _STREAMS[transcript_format(source)]
     stream = None
     resumed_from = 0
     prefix_unchanged = bool(

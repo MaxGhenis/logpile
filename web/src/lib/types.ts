@@ -1,3 +1,5 @@
+import type { SessionSource } from "./sources";
+
 /* ── Database row types (match SQLite schema from db.py) ─────────── */
 
 export interface User {
@@ -13,7 +15,7 @@ export interface User {
 
 export interface Session {
   session_id: string;
-  source: "claudecode" | "codex";
+  source: SessionSource;
   username: string;
   machine: string | null;
   project: string | null;
@@ -151,7 +153,7 @@ export interface RepoRow {
 
 export interface RunawaySessionRow {
   session_id: string;
-  source: "claudecode" | "codex";
+  source: SessionSource;
   username: string;
   user_display_name: string;
   project: string | null;

@@ -23,6 +23,7 @@ from ..objectives import (
 )
 from ..origins import SESSION_ORIGINS
 from ..parsers import render_claudecode_transcript, render_codex_transcript
+from ..sources import source_color, source_label, transcript_format
 
 
 def create_app(
@@ -637,20 +638,10 @@ def create_app(
             "tool_calls": [r["tool_calls"] or 0 for r in activity_rows],
         }
         source_breakdown = {
-            "labels": [
-                "Claude Code"
-                if r["source"] == "claudecode"
-                else "Codex"
-                if r["source"] == "codex"
-                else r["source"]
-                for r in source_rows
-            ],
+            "labels": [source_label(r["source"], long=True) for r in source_rows],
             "sessions": [r["sessions"] or 0 for r in source_rows],
             "messages": [r["messages"] or 0 for r in source_rows],
-            "colors": [
-                "#f4a261" if r["source"] == "claudecode" else "#4f86f7"
-                for r in source_rows
-            ],
+            "colors": [source_color(r["source"]) for r in source_rows],
         }
 
         return {
@@ -669,6 +660,7 @@ def create_app(
     app.jinja_env.globals["fmt_dur"] = _fmt_duration
     app.jinja_env.globals["fmt_tokens"] = _fmt_tokens
     app.jinja_env.globals["display_project"] = _display_project
+    app.jinja_env.globals["source_label"] = source_label
     app.jinja_env.globals["public_mode"] = public_mode
 
     @app.route("/")
@@ -806,24 +798,16 @@ def create_app(
         for row in rows:
             pivot[row["day"]][row["source"]] = row["msgs"]
 
-        source_colors = {
-            "claudecode": {"border": "#f4a261", "bg": "#f4a26133"},
-            "codex": {"border": "#4f86f7", "bg": "#4f86f733"},
-        }
         sources = sorted({r["source"] for r in rows})
         datasets = []
         for src in sources:
-            color = source_colors.get(src, {"border": "#aaaaaa", "bg": "#aaaaaa33"})
+            color = source_color(src)
             datasets.append(
                 {
-                    "label": "CC"
-                    if src == "claudecode"
-                    else "Codex"
-                    if src == "codex"
-                    else src,
+                    "label": source_label(src),
                     "data": [pivot[day][src] for day in days_set],
-                    "borderColor": color["border"],
-                    "backgroundColor": color["bg"],
+                    "borderColor": color,
+                    "backgroundColor": f"{color}33",
                     "tension": 0.3,
                     "fill": True,
                 }
@@ -1173,7 +1157,7 @@ def create_app(
                 if artifact_stream is None:
                     abort(404)
                 try:
-                    if row["source"] == "claudecode":
+                    if transcript_format(row["source"]) == "claudecode":
                         turns = render_claudecode_transcript(artifact_stream)
                     else:
                         turns = render_codex_transcript(artifact_stream)
@@ -1206,7 +1190,7 @@ def create_app(
 
         if not _is_public_mode() and path:
             try:
-                if row["source"] == "claudecode":
+                if transcript_format(row["source"]) == "claudecode":
                     turns = render_claudecode_transcript(path)
                 else:
                     turns = render_codex_transcript(path)

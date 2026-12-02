@@ -734,7 +734,7 @@ def _record_fragments(
     *,
     source: str,
 ) -> tuple[list[TextFragment], str | None, str | None]:
-    if source in {"codex", "codex_archive"}:
+    if source in {"codex", "codex_archive", "antigravity"}:
         return _codex_fragments(record)
     if source == "claudecode":
         return _claude_fragments(record)
@@ -747,6 +747,8 @@ def _chunk_source(candidate: RawFileCandidate) -> str:
     path_text = f"{candidate.relative_path}/{candidate.path}".replace("\\", "/")
     if "/codex/" in path_text:
         return "codex"
+    if "/antigravity/" in path_text:
+        return "antigravity"
     if "/claudecode/" in path_text:
         return "claudecode"
     return candidate.source

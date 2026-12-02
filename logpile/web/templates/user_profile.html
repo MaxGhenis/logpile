@@ -139,7 +139,7 @@
       {% for r in recent_rows %}
       <tr>
         <td class="ts"><a href="{{ url_for('session_detail', session_id=r.session_id) }}" class="preview-link">{{ fmt_ts(r.first_timestamp) }}</a></td>
-        <td><span class="badge-source badge-source-{{ r.source }}">{{ 'CC' if r.source == 'claudecode' else 'Codex' }}</span></td>
+        <td><span class="badge-source badge-source-{{ r.source }}">{{ source_label(r.source) }}</span></td>
         <td class="project-cell">{{ display_project(r.project) | truncate(25, True, '\u2026') }}</td>
         <td class="mono">{{ r.model or '\u2014' }}</td>
         <td>{{ (r.user_message_count or 0) + (r.assistant_message_count or 0) }}</td>
