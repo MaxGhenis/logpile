@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from dataclasses import asdict, fields
 from pathlib import Path
+from unittest.mock import patch
 
 import legacy_parsers
 from hypothesis import HealthCheck, event, given, settings
@@ -27,7 +28,7 @@ from logpile.parsers import (
     parse_transcript,
     remove_parse_state,
 )
-from logpile.transcript_io import scan_transcript
+from logpile.transcript_io import open_text_range, scan_transcript
 
 FULL_PARSERS = {"claudecode": parse_claudecode_session, "codex": parse_codex_session}
 
@@ -632,6 +633,91 @@ class IncrementalParseTests(unittest.TestCase):
             self.assertEqual(parsed.info.tool_call_count, 3)
         finally:
             parsed.close()
+
+    def test_short_read_rejects_partial_parse_and_retries(self):
+        for tail in (False, True):
+            with self.subTest(tail=tail):
+                path = self._write(f"{tail}.jsonl", self._claude_lines(2))
+                state = path.with_suffix(".state")
+                first = parse_transcript(
+                    "claudecode", path, scan_transcript(path), state_path=state
+                )
+                checkpoint = first.checkpoint
+                first.close()
+                extra = self._claude_lines(1 if tail else 2, start=2)
+                with path.open("ab") as out:
+                    out.write(_serialize(extra, not tail, None))
+                complete = path.read_bytes()
+                scan = scan_transcript(path, prefix_offsets=[checkpoint.offset])
+
+                def shorten(handle, start, end, *, size=scan.size):
+                    # The initial fstat has passed. For a provisional tail
+                    # the settled range is empty, so it cannot prefetch data.
+                    if end == size:
+                        os.truncate(handle.name, end - 1)
+                    return open_text_range(handle, start, end)
+
+                with (
+                    patch("logpile.transcript_io.open_text_range", shorten),
+                    self.assertRaises(FileNotFoundError),
+                ):
+                    parse_transcript(
+                        "claudecode",
+                        path,
+                        scan,
+                        state_path=state,
+                        checkpoint=checkpoint,
+                    ).close()
+
+                path.write_bytes(complete)
+                scan = scan_transcript(path, prefix_offsets=[checkpoint.offset])
+                retry = parse_transcript(
+                    "claudecode", path, scan, state_path=state, checkpoint=checkpoint
+                )
+                try:
+                    # Only a failed tail follows a committed new generation.
+                    self.assertEqual(
+                        retry.resumed_from, 0 if tail else checkpoint.offset
+                    )
+                    self.assertEqual(
+                        _materialize(retry.info),
+                        _materialize(parse_claudecode_session(path)),
+                    )
+                finally:
+                    retry.close()
+
+    def test_append_during_parse_waits_for_next_scan(self):
+        path = self._write("append.jsonl", self._claude_lines(2))
+        state = path.with_suffix(".state")
+        scan = scan_transcript(path)
+        before = _materialize(parse_claudecode_session(path))
+
+        def append(handle, start, end):
+            with path.open("ab") as out:
+                out.write(_serialize(self._claude_lines(1, start=2), True, None))
+            return open_text_range(handle, start, end)
+
+        with patch("logpile.transcript_io.open_text_range", append):
+            first = parse_transcript("claudecode", path, scan, state_path=state)
+        try:
+            self.assertEqual(_materialize(first.info), before)
+            checkpoint = first.checkpoint
+            self.assertEqual(checkpoint.offset, scan.size)
+        finally:
+            first.close()
+
+        scan = scan_transcript(path, prefix_offsets=[checkpoint.offset])
+        second = parse_transcript(
+            "claudecode", path, scan, state_path=state, checkpoint=checkpoint
+        )
+        try:
+            self.assertEqual(second.resumed_from, checkpoint.offset)
+            self.assertEqual(second.info.tool_call_count, 3)
+            self.assertEqual(
+                _materialize(second.info), _materialize(parse_claudecode_session(path))
+            )
+        finally:
+            second.close()
 
     def test_file_changed_after_scan_raises(self):
         path = self._write("s.jsonl", self._claude_lines(2))
