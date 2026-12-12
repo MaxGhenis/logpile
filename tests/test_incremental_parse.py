@@ -650,22 +650,24 @@ class IncrementalParseTests(unittest.TestCase):
                 complete = path.read_bytes()
                 scan = scan_transcript(path, prefix_offsets=[checkpoint.offset])
 
-                def shorten(handle, start, end):
+                def shorten(handle, start, end, *, size=scan.size):
                     # The initial fstat has passed. For a provisional tail
                     # the settled range is empty, so it cannot prefetch data.
-                    if end == scan.size:
-                        os.truncate(path, end - 1)
+                    if end == size:
+                        os.truncate(handle.name, end - 1)
                     return open_text_range(handle, start, end)
 
-                with patch("logpile.transcript_io.open_text_range", shorten):
-                    with self.assertRaises(FileNotFoundError):
-                        parse_transcript(
-                            "claudecode",
-                            path,
-                            scan,
-                            state_path=state,
-                            checkpoint=checkpoint,
-                        ).close()
+                with (
+                    patch("logpile.transcript_io.open_text_range", shorten),
+                    self.assertRaises(FileNotFoundError),
+                ):
+                    parse_transcript(
+                        "claudecode",
+                        path,
+                        scan,
+                        state_path=state,
+                        checkpoint=checkpoint,
+                    ).close()
 
                 path.write_bytes(complete)
                 scan = scan_transcript(path, prefix_offsets=[checkpoint.offset])
