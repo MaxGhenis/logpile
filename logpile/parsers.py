@@ -3054,11 +3054,25 @@ def parse_transcript(
                 raise FileNotFoundError(
                     errno.ENOENT, "transcript changed after it was hashed", str(path)
                 )
-            stats = JsonlLoadStats()
-            with open_text_range(handle, resumed_from, scan.line_end) as text:
-                for record in _iter_jsonl(text, stats=stats):
-                    stream.feed(record)
-            if stats.io_errors:
+
+            def feed_range(start: int, end: int) -> bool:
+                stats = JsonlLoadStats()
+                with open_text_range(handle, start, end) as text:
+                    for record in _iter_jsonl(text, stats=stats):
+                        stream.feed(record)
+                    if stats.io_errors:
+                        return False
+                    # EOF after fstat can mean truncation. Count raw bytes,
+                    # since decoding and newline translation change lengths.
+                    if text.buffer.raw.tell() != end - start:
+                        raise FileNotFoundError(
+                            errno.ENOENT,
+                            "transcript changed after it was hashed",
+                            str(path),
+                        )
+                return True
+
+            if not feed_range(resumed_from, scan.line_end):
                 result.close()
                 return result
             if spool.persistent and stream.private_marker:
@@ -3104,14 +3118,9 @@ def parse_transcript(
                     ino=scan.ino,
                 )
                 spool.begin()
-            if scan.size > scan.line_end:
-                tail_stats = JsonlLoadStats()
-                with open_text_range(handle, scan.line_end, scan.size) as text:
-                    for record in _iter_jsonl(text, stats=tail_stats):
-                        stream.feed(record)
-                if tail_stats.io_errors:
-                    result.close()
-                    return result
+            if scan.size > scan.line_end and not feed_range(scan.line_end, scan.size):
+                result.close()
+                return result
         result.info = stream.finish(path)
         if isinstance(result.info, PrivateSessionMarker) and state_path is not None:
             # The marker is only in the unterminated tail: keep nothing.
