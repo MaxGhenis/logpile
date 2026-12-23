@@ -74,6 +74,12 @@ class World:
         self.repo = self.home / "code" / "open-repo"
         self.repo.mkdir(parents=True)
         monkeypatch.setenv("HOME", str(self.home))
+        agent = {"type": "user", "cwd": str(self.repo)}
+        self.side = [
+            ("subagents/agent-a.jsonl", json.dumps(agent).encode() + b"\n"),
+            ("tool-results/out.txt", "".join(map(chr, range(1, 0x800))).encode()),
+            ("empty.txt", b""),
+        ]
         self.db = tmp_path / "logpile.db"
         init_db(self.db)
         self.lists = tmp_path / "lists"
@@ -188,13 +194,6 @@ def world(tmp_path, monkeypatch):
     return World(tmp_path, monkeypatch)
 
 
-SIDE = [
-    ("subagents/agent-a.jsonl", b'{"type":"user"}\n'),
-    ("tool-results/out.txt", bytes(range(1, 256)) * 9),
-    ("empty.txt", b""),
-]
-
-
 # --- Upload, download, decrypt, compare, restore ---------------------------
 
 
@@ -211,9 +210,8 @@ def snapshot(folder):
 
 
 def test_round_trip_restores_every_byte_time_and_mode(world):
-    big = random.Random(1).randbytes(3_000_000)
-    big = big.translate(bytes(range(256)), b"\0~")  # Neither binary nor a home path.
-    session_id, path = world.add(side=[*SIDE, ("tool-results/big.bin", big)])
+    big = bytes(random.Random(1).choices(range(33, 126), k=3_000_000))
+    session_id, path = world.add(side=[*world.side, ("tool-results/big.txt", big)])
     path.chmod(0o640)
     before = snapshot(world.home)
 
@@ -242,7 +240,7 @@ def test_second_push_uploads_nothing(world):
 
 
 def test_plain_tools_open_an_object(world, tmp_path):
-    session_id, path = world.add(side=SIDE)
+    session_id, path = world.add(side=world.side)
     world.push()
     (tmp_path / "key.txt").write_bytes(world.key.identity)
     (tmp_path / "object").write_bytes(world.store.objects[world.session_objects()[0]])
@@ -255,7 +253,7 @@ def test_plain_tools_open_an_object(world, tmp_path):
         check=True,
     )
     assert (out / path.name).read_bytes() == path.read_bytes()
-    for name, data in SIDE:
+    for name, data in world.side:
         assert (out / session_id / name).read_bytes() == data
 
 
@@ -398,7 +396,7 @@ def test_a_stop_halfway_is_finished_by_the_next_run(world, moment):
 
 
 def test_a_thinner_copy_adds_nothing_but_new_text_is_kept(world):
-    session_id, path = world.add(side=SIDE)
+    session_id, path = world.add(side=world.side)
     world.push()
     (path.with_suffix("") / "tool-results" / "out.txt").unlink()
     for _ in range(2):
@@ -921,7 +919,7 @@ def test_run_stops_when_the_lists_change(world):
 
 
 def test_restore_never_replaces_a_file(world):
-    session_id, path = world.add(side=SIDE)
+    session_id, path = world.add(side=world.side)
     world.push()
     path.unlink()
     before = snapshot(world.home)
@@ -949,7 +947,7 @@ def test_restore_never_replaces_a_file(world):
 
 @pytest.mark.parametrize("link", [".claude", "session", "to"])
 def test_restore_never_follows_a_link(world, tmp_path, link):
-    session_id, path = world.add(side=SIDE)
+    session_id, path = world.add(side=world.side)
     world.push()
     away = tmp_path / "away"
     shutil.move(world.home / ".claude", away)
@@ -1190,7 +1188,7 @@ def _live_through(root, steps):
     """Take each step, and hold what the archive says against what is there."""
 
     store, machines, units = ShakyStore(), [], []
-    rules = policy.Rules((), digest="made up")
+    rules = policy.Rules(("/made-up",), digest="made up")
 
     def open_catalog(name):
         found = Catalog(root / name)
@@ -1209,7 +1207,7 @@ def _live_through(root, steps):
     def add(text):
         session_id = f"made-up-{len(units)}"
         path = root / f"{session_id}.jsonl"
-        path.write_text(f"{session_id} {text}")
+        path.write_text(json.dumps({"cwd": "/made-up", "text": f"{session_id} {text}"}))
         os.utime(path, ns=(OLD_NS, OLD_NS))
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         facts = {"source": "claudecode", "source_path": str(path), "file_hash": digest}
@@ -1459,6 +1457,7 @@ def test_one_excluded_session_keeps_its_whole_family_home(parents, bad):
                 "workspace_root": "/r",
                 "file_size": 1,
                 "git_branch": "stop" if i in bad else None,
+                "visibility": "unlisted",
             },
         )
         for i, p in enumerate(parents)
@@ -1647,7 +1646,12 @@ def test_a_transcript_broken_off_at_any_point_is_unsure(world):
         ("a.jsonl", '{{"cwd":{repo}}}\n{{"n":', policy.UNSURE),
         ("a.jsonl", '{{"cwd":{repo}}} {{"n":1}}', policy.UNSURE),
         ("a/workflows/journal.jsonl", '{{"n":', policy.UNSURE),
-        ("a.jsonl", '{{"cwd":{repo}}}\n' + "[" * 200_000, policy.UNSURE),
+        pytest.param(
+            "a.jsonl",
+            '{{"cwd":{repo}}}\n' + "[" * 200_000,
+            policy.UNSURE,
+            id="nested too deep",
+        ),
     ],
 )
 def test_what_cannot_be_read_whole_is_unsure(world, name, text, verdict):
@@ -1866,7 +1870,7 @@ def test_push_reports_a_session_it_could_not_read(world, owner, monkeypatch):
 def test_rebuild_and_restore_commands_on_a_new_machine(
     world, owner, tmp_path, monkeypatch
 ):
-    session_id, _ = world.add(side=SIDE)
+    session_id, _ = world.add(side=world.side)
     owner("push")
     before = snapshot(world.home)
     shutil.rmtree(world.home / ".claude")
