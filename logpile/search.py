@@ -446,14 +446,20 @@ def _replace_session_search_documents(
     transcript_status: str,
     artifact_hash: str | None,
     last_error: str | None,
+    keep_transcript: bool = False,
 ) -> str:
-    """Replace canonical documents after the transcript source is trusted."""
+    """Replace canonical documents after the transcript source is trusted.
+
+    ``keep_transcript`` leaves the transcript documents of the last index in
+    place, for a session whose file is no longer on this machine.
+    """
     session_id = row["session_id"]
 
     conn.execute("SAVEPOINT replace_session_search_index")
     try:
         conn.execute(
-            "DELETE FROM session_search_documents WHERE session_id = ?",
+            "DELETE FROM session_search_documents WHERE session_id = ?"
+            + (" AND transcript_text IS NULL" if keep_transcript else ""),
             (session_id,),
         )
         _insert_structured_documents(conn, row)
@@ -757,6 +763,22 @@ def _transcript_path(row: Any) -> Path | None:
         except OSError:
             continue
     return None
+
+
+def _is_settled_without_file(row: Any) -> bool:
+    """Whether a session without a local file was already indexed as such.
+
+    Its row stays a backfill candidate, so a file that comes back is indexed
+    again, but nothing is rewritten while the file stays away.
+    """
+    return bool(
+        _value(row, "visibility") != "public"
+        and _value(row, "indexed_transcript_status") == "missing"
+        and _value(row, "indexed_search_version") == SEARCH_INDEX_VERSION
+        and _value(row, "indexed_file_hash") == _value(row, "file_hash")
+        and _value(row, "indexed_metadata_hash") == search_metadata_hash(row)
+        and _transcript_path(row) is None
+    )
 
 
 def _state_is_current(row: Any) -> bool:
@@ -1072,7 +1094,7 @@ class _BackfillRun:
             if row["session_id"] in self.attempted:
                 continue
             self.scanned += 1
-            if _state_is_current(row):
+            if _state_is_current(row) or _is_settled_without_file(row):
                 self.skipped += 1
                 continue
             if self.must_stop_before_row():
@@ -1123,13 +1145,17 @@ class _BackfillRun:
 
         path = _transcript_path(row)
         if path is None:
+            # The file may have moved to an archive or another disk. The text
+            # indexed from it is then the only searchable copy: keep it.
             self.missing += 1
-            replace_session_search_index(
+            _replace_session_search_documents(
                 conn,
-                row["session_id"],
-                transcript_path=None,
+                row,
+                transcript_source=None,
                 transcript_status="missing",
+                artifact_hash=None,
                 last_error="No readable source_path or shared_path",
+                keep_transcript=True,
             )
             return
         try:

@@ -2702,6 +2702,9 @@ def migrate_db(conn: sqlite3.Connection) -> None:
         # beside an empty FTS term index. Canonical search data is derived, so
         # discard it and let the bounded sync backfill rebuild session by
         # session rather than running one uninterruptible whole-index rebuild.
+        # Text whose transcript is no longer on this machine cannot be derived
+        # again, so it is set aside first and put back afterwards.
+        _set_aside_unrebuildable_text(conn)
         set_meta(conn, "search_fts_generation", f"rebuilding:{SEARCH_INDEX_VERSION}")
         set_meta(conn, "search_refresh_pending", "1")
         conn.commit()
@@ -2724,10 +2727,74 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     from .search import ensure_search_checkpoint_columns  # search imports db
 
     ensure_search_checkpoint_columns(conn)
+    _put_back_unrebuildable_text(conn)
     set_meta(conn, "search_fts_generation", str(SEARCH_INDEX_VERSION))
     search_version = get_meta(conn, "search_index_version")
     if reset_search_storage or search_version != str(SEARCH_INDEX_VERSION):
         set_meta(conn, "search_refresh_pending", "1")
+
+
+def _has_columns(conn: sqlite3.Connection, table: str, columns: set[str]) -> bool:
+    return columns <= {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _set_aside_unrebuildable_text(conn: sqlite3.Connection) -> None:
+    """Copy the indexed text of sessions without a local file out of harm's way.
+
+    The caller commits this together with its reset marker. If the reset is
+    interrupted, the copy stays, and the next migration adds to it before it
+    drops the index again.
+    """
+    if not _has_columns(
+        conn,
+        "session_search_documents",
+        {"session_id", "field_label", "chunk_index", "transcript_text"},
+    ):
+        return
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_search_kept (
+            session_id      TEXT NOT NULL,
+            field_label     TEXT NOT NULL,
+            chunk_index     INTEGER NOT NULL,
+            transcript_text TEXT NOT NULL,
+            PRIMARY KEY (session_id, field_label, chunk_index)
+        )
+        """
+    )
+    without_file = [
+        (row[0],)
+        for row in conn.execute(
+            "SELECT session_id, shared_path, source_path FROM sessions"
+        ).fetchall()
+        if not any(path and os.path.isfile(path) for path in row[1:])
+    ]
+    conn.executemany(
+        """
+        INSERT OR IGNORE INTO session_search_kept
+        SELECT session_id, field_label, chunk_index, transcript_text
+        FROM session_search_documents
+        WHERE session_id = ? AND transcript_text IS NOT NULL
+        """,
+        without_file,
+    )
+
+
+def _put_back_unrebuildable_text(conn: sqlite3.Connection) -> None:
+    """Return the text set aside before a reset, then drop the copy."""
+    if not _has_columns(conn, "session_search_kept", {"transcript_text"}):
+        return
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO session_search_documents (
+            session_id, field_label, chunk_index, transcript_text
+        )
+        SELECT kept.session_id, field_label, chunk_index, transcript_text
+        FROM session_search_kept AS kept
+        JOIN sessions ON sessions.session_id = kept.session_id
+        """
+    )
+    conn.execute("DROP TABLE session_search_kept")
 
 
 class _StorageTransactionConnection(sqlite3.Connection):

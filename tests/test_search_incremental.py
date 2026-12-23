@@ -1169,6 +1169,80 @@ class SearchBackfillTests(unittest.TestCase):
         self.assertEqual(_checkpoint(self.conn, "a"), (None, None, None, None))
         self.assertTrue(search_sessions(self.conn, "kept goal"))
 
+    def test_indexed_text_outlives_the_transcript(self):
+        path = self._session("a", "alpha needle", goal="old goal")
+        self._session("b", "bravo")
+        backfill_search_index(self.conn)
+        path.unlink()
+        self.conn.execute("UPDATE sessions SET session_goal = 'new goal'")
+        stats = backfill_search_index(self.conn)
+        self.assertEqual((stats.missing, stats.indexed), (1, 1))
+        for phrase in ("alpha needle", "new goal"):
+            found = {row["session_id"] for row in search_sessions(self.conn, phrase)}
+            self.assertIn("a", found)
+        self.assertEqual(search_sessions(self.conn, "old goal"), [])
+        _assert_fts_consistent(self.conn)
+
+        # Later runs and a verification pass leave it alone.
+        settled = _ids(self.conn, "a")
+        self._age_verification()
+        stats = backfill_search_index(self.conn)
+        self.assertEqual((stats.missing, stats.indexed), (0, 0))
+        self.assertEqual(_ids(self.conn, "a"), settled)
+
+        # A transcript that comes back is indexed again.
+        path.write_bytes(_line(_user("charlie returned")))
+        stats = backfill_search_index(self.conn)
+        self.assertEqual((stats.missing, stats.indexed), (0, 1))
+        self.assertTrue(search_sessions(self.conn, "charlie returned"))
+        self.assertEqual(search_sessions(self.conn, "alpha needle"), [])
+        self.assertTrue(_is_current(self.conn, "a"))
+
+    def test_an_index_reset_keeps_text_it_cannot_rebuild(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                db_path = self.root / f"reset-{interrupted}.db"
+                init_db(db_path)
+                gone = self.root / f"gone-{interrupted}.jsonl"
+                here = self.root / f"here-{interrupted}.jsonl"
+                gone.write_bytes(_line(_user("alpha moved")) + _line(_assistant("ok")))
+                here.write_bytes(_line(_user("bravo stays")))
+                with get_db(db_path) as conn:
+                    for name, path in (("gone", gone), ("here", here)):
+                        _insert_session(conn, name, path=path, goal=f"{name} goal")
+                        _set_revision(conn, name, scan_transcript(path))
+                    backfill_search_index(conn)
+                    before = _documents(conn, "gone")
+                    set_meta(conn, "search_fts_generation", "0")
+                gone.unlink()
+                if interrupted:
+                    with (
+                        mock.patch(
+                            "logpile.db._put_back_unrebuildable_text",
+                            side_effect=KeyboardInterrupt,
+                        ),
+                        self.assertRaises(KeyboardInterrupt),
+                    ):
+                        init_db(db_path)
+                init_db(db_path)
+                with get_db(db_path) as conn:
+                    stats = backfill_search_index(conn)
+                    self.assertEqual((stats.missing, stats.indexed), (1, 1))
+                    self.assertEqual(_documents(conn, "gone"), before)
+                    for phrase in ("alpha moved", "bravo stays", "gone goal"):
+                        self.assertTrue(search_sessions(conn, phrase), phrase)
+                    self.assertEqual(
+                        get_meta(conn, "search_fts_generation"),
+                        str(SEARCH_INDEX_VERSION),
+                    )
+                    self.assertIsNone(
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master "
+                            "WHERE name = 'session_search_kept'"
+                        ).fetchone()
+                    )
+                    _assert_fts_consistent(conn)
+
 
 # Mutations applied through ordinary SQL, with every trigger intact.
 MUTATIONS = st.lists(
