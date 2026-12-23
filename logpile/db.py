@@ -2723,6 +2723,7 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     from .search import (  # search imports db
         ensure_search_checkpoint_columns,
         forget_revisions_of_failed_rows,
+        recheck_unproven_text,
         shelve_all_search_text,
     )
 
@@ -2766,6 +2767,10 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     _replace_drifted_schema_objects(conn, "trigger")
     _ensure_column(conn, "session_search_state", "artifact_hash", "TEXT")
     ensure_search_checkpoint_columns(conn)
+    if get_meta(conn, "search_text_rechecked") is None:
+        if recheck_unproven_text(conn):
+            set_meta(conn, "search_refresh_pending", "1")
+        set_meta(conn, "search_text_rechecked", "1")
     set_meta(conn, "search_fts_generation", str(SEARCH_INDEX_VERSION))
     search_version = get_meta(conn, "search_index_version")
     if reset_search_storage or search_version != str(SEARCH_INDEX_VERSION):

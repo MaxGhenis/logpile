@@ -387,6 +387,17 @@ def _shelved(conn, session_id):
     ]
 
 
+def _texts(conn, session_id):
+    return [
+        row[0]
+        for row in conn.execute(
+            "SELECT transcript_text FROM session_search_documents "
+            "WHERE session_id = ? AND transcript_text IS NOT NULL ORDER BY id",
+            (session_id,),
+        )
+    ]
+
+
 def _assert_fts_consistent(conn):
     conn.execute(
         "INSERT INTO session_search_fts(session_search_fts) VALUES('integrity-check')"
@@ -1287,6 +1298,205 @@ class SearchBackfillTests(unittest.TestCase):
         self.assertEqual(backfill_search_index(self.conn).indexed, 3)
         for name in ("a", "b", "c"):
             self.assertTrue(search_sessions(self.conn, f"{name} needle"))
+
+    def test_a_grown_file_without_a_right_size_still_gives_its_revision(self):
+        for number, size in enumerate((None, 0, 1, 9999)):
+            path = self._session(f"s{number}", f"needle{number}", "second line")
+            path.write_bytes(path.read_bytes() + _line(_user("not recorded yet")))
+            self.conn.execute(
+                "UPDATE sessions SET file_size = ? WHERE session_id = ?",
+                (size, f"s{number}"),
+            )
+        self.assertEqual(backfill_search_index(self.conn).indexed, 4)
+        for number in range(4):
+            self.assertTrue(search_sessions(self.conn, f"needle{number}"))
+        self.assertEqual(len(search_sessions(self.conn, "second line")), 4)
+        self.assertEqual(search_sessions(self.conn, "not recorded yet"), [])
+
+    def test_a_file_rewritten_in_place_after_its_scan_replaces_nothing(self):
+        real = search.scan_transcript
+
+        def scan_then_rewrite(scanned, **options):
+            found = real(scanned, **options)
+            scanned.write_bytes(scanned.read_bytes().replace(b"goodword", b"badxword"))
+            return found
+
+        for start in ("new", "on the shelf", "without a checkpoint", "grown"):
+            with self.subTest(start):
+                path = self._session(start, "first line", "goodword")
+                kept = ["first line", "goodword"]
+                if start == "new":
+                    kept = []
+                elif start == "grown":
+                    whole = path.read_bytes()
+                    path.write_bytes(_line(_user("first line")))
+                    _index(self.conn, start, path)
+                    path.write_bytes(whole)
+                    _set_revision(self.conn, start, scan_transcript(path))
+                    kept = ["first line"]
+                else:
+                    backfill_search_index(self.conn)
+                if start == "on the shelf":
+                    self._reset()
+                elif start == "without a checkpoint":
+                    self._as_an_older_logpile_left_it(start)
+                with mock.patch.object(search, "scan_transcript", scan_then_rewrite):
+                    stats = backfill_search_index(self.conn)
+                self.assertGreaterEqual(stats.errors, 1)
+                self.assertEqual(search_sessions(self.conn, "badxword"), [])
+                self.assertEqual(
+                    [*_shelved(self.conn, start), *_texts(self.conn, start)], kept
+                )
+                path.write_bytes(path.read_bytes().replace(b"badxword", b"goodword"))
+                backfill_search_index(self.conn)
+                self.assertTrue(_is_current(self.conn, start))
+                self.assertEqual(_texts(self.conn, start), ["first line", "goodword"])
+                self.assertEqual(_shelved(self.conn, start), [])
+
+    def _as_an_older_logpile_left_it(self, *session_ids):
+        """Complete, under the recorded hash, with no checkpoint to prove it."""
+        for session_id in session_ids:
+            self.conn.execute(
+                "UPDATE session_search_state SET transcript_offset = NULL, "
+                "transcript_prefix_sha256 = NULL, user_chunks = NULL, "
+                "assistant_chunks = NULL WHERE session_id = ?",
+                (session_id,),
+            )
+        set_meta(self.conn, "search_text_rechecked", None)
+        self.conn.commit()
+        migrate_db(self.conn)
+
+    def test_an_upgrade_compares_unproven_text_with_its_file_once(self):
+        for name in ("gone", "proven", "same", "wrong"):
+            self._session(name, f"{name} needle")
+        backfill_search_index(self.conn)
+        for name in ("wrong", "gone"):
+            self.conn.execute(
+                "UPDATE session_search_documents SET transcript_text = ? "
+                "WHERE session_id = ? AND transcript_text IS NOT NULL",
+                (f"{name} older text", name),
+            )
+        gone = self.root / "gone.jsonl"
+        content = gone.read_bytes()
+        gone.unlink()
+        before = {name: _ids(self.conn, name) for name in ("proven", "same")}
+        self._as_an_older_logpile_left_it("gone", "same", "wrong")
+        self.assertTrue(_is_current(self.conn, "proven"))
+        # Nothing stops being searchable in the meantime.
+        for phrase in ("same needle", "wrong older text", "gone older text"):
+            self.assertTrue(search_sessions(self.conn, phrase))
+
+        stats = backfill_search_index(self.conn)
+        self.assertEqual((stats.indexed, stats.missing, stats.errors), (2, 0, 0))
+        for name in ("proven", "same", "wrong"):
+            self.assertTrue(search_sessions(self.conn, f"{name} needle"), name)
+            self.assertTrue(_is_current(self.conn, name))
+        self.assertEqual(search_sessions(self.conn, "wrong older text"), [])
+        # Text that was right all along is not written again.
+        for name, ids in before.items():
+            self.assertEqual(_ids(self.conn, name), ids)
+        # Without a file, the text stays as it is, and costs nothing more.
+        self.assertTrue(search_sessions(self.conn, "gone older text"))
+        self.assertEqual(backfill_search_index(self.conn).indexed, 0)
+        gone.write_bytes(content)
+        self.assertEqual(backfill_search_index(self.conn).indexed, 1)
+        self.assertTrue(search_sessions(self.conn, "gone needle"))
+        self.assertEqual(search_sessions(self.conn, "gone older text"), [])
+        _assert_fts_consistent(self.conn)
+
+        # The comparison happens once.
+        migrate_db(self.conn)
+        self.assertEqual(backfill_search_index(self.conn).indexed, 0)
+
+    def test_an_upgrade_and_a_reset_together_still_compare_the_text(self):
+        path = self._session("a", "alpha recorded")
+        content = path.read_bytes()
+        backfill_search_index(self.conn)
+        self.conn.execute(
+            "UPDATE session_search_documents SET transcript_text = 'bravo stale' "
+            "WHERE transcript_text IS NOT NULL"
+        )
+        path.unlink()
+        self._as_an_older_logpile_left_it("a")
+        self._reset()
+        backfill_search_index(self.conn)
+        self.assertTrue(search_sessions(self.conn, "bravo stale"))
+        path.write_bytes(content)
+        backfill_search_index(self.conn)
+        self.assertTrue(search_sessions(self.conn, "alpha recorded"))
+        self.assertEqual(search_sessions(self.conn, "bravo stale"), [])
+
+    def test_waiting_sessions_take_turns_however_many_there_are(self):
+        contents = {}
+        for name in "abcdefg":
+            path = self._session(name, f"{name} needle")
+            contents[path] = path.read_bytes()
+            path.unlink()
+        backfill_search_index(self.conn)
+        for path, content in contents.items():
+            path.write_bytes(content)
+        with mock.patch.object(search, "_BACKFILL_CHUNK", 3):
+            turns = [backfill_search_index(self.conn) for _ in range(3)]
+        self.assertEqual([turn.indexed for turn in turns], [3, 3, 1])
+        self.assertEqual([turn.deferred for turn in turns], [4, 1, 0])
+        for name in "abcdefg":
+            self.assertTrue(_is_current(self.conn, name))
+
+    def test_an_upgrade_reads_the_right_file_beside_a_stale_copy(self):
+        self._session("a", "alpha recorded")
+        stale = self.root / "stale.jsonl"
+        stale.write_bytes(_line(_user("bravo stale")))
+        backfill_search_index(self.conn)
+        self.conn.execute("UPDATE sessions SET shared_path = ?", (str(stale),))
+        # An older Logpile read the copy and recorded the session's own hash.
+        self.conn.execute(
+            "UPDATE session_search_documents SET transcript_text = 'bravo stale'"
+        )
+        found = scan_transcript(stale)
+        self.conn.execute(
+            "UPDATE session_search_state SET transcript_offset = ?, "
+            "transcript_prefix_sha256 = ?",
+            (found.line_end, found.line_end_sha256),
+        )
+        self._as_an_older_logpile_left_it()
+        self.assertEqual(backfill_search_index(self.conn).indexed, 1)
+        self.assertTrue(search_sessions(self.conn, "alpha recorded"))
+        self.assertEqual(search_sessions(self.conn, "bravo stale"), [])
+
+    def test_files_that_cannot_be_used_keep_no_other_session_waiting(self):
+        for name in ("a", "b"):
+            path = self._session(name, f"{name} first")
+            older = path.read_bytes()
+            path.write_bytes(_line(_user(f"{name} second")))
+            _set_revision(self.conn, name, scan_transcript(path))
+            backfill_search_index(self.conn)
+            path.write_bytes(older)
+        self.conn.execute("UPDATE sessions SET session_goal = 'renamed'")
+        expired = time.monotonic() - 1
+        for _ in range(3):
+            backfill_search_index(self.conn, deadline=expired)
+        self._session("c", "charlie new")
+        stats = backfill_search_index(self.conn, deadline=expired)
+        self.assertEqual((stats.indexed, stats.deferred), (1, 2))
+        self.assertTrue(search_sessions(self.conn, "charlie new"))
+        # They take turns, and neither holds up a due verification.
+        for name in ("a", "b"):
+            path = self.root / f"{name}.jsonl"
+            path.write_bytes(_line(_user(f"{name} second")))
+        for _ in range(2):
+            backfill_search_index(self.conn, deadline=expired)
+        self.assertTrue(all(_is_current(self.conn, name) for name in ("a", "b", "c")))
+
+    def test_a_verification_ends_beside_files_that_cannot_be_used(self):
+        for name in ("a", "b", "c", "d"):
+            path = self._session(name, f"{name} text")
+            path.write_bytes(_line(_user("another revision")))
+        backfill_search_index(self.conn)
+        self._age_verification()
+        aged = get_meta(self.conn, "search_full_verify_at")
+        for _ in range(5):
+            backfill_search_index(self.conn, deadline=time.monotonic() - 1)
+        self.assertNotEqual(get_meta(self.conn, "search_full_verify_at"), aged)
 
     def test_a_stale_copy_does_not_hide_the_source(self):
         path = self._session("a", "alpha recorded")

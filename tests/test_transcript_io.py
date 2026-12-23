@@ -8,7 +8,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from logpile.parsers import _iter_jsonl, file_hash
-from logpile.transcript_io import open_text_range, scan_transcript
+from logpile.transcript_io import find_revision, open_text_range, scan_transcript
 
 # Bytes that exercise every newline style, multibyte UTF-8 and invalid UTF-8.
 ALPHABET = [b"\n", b"\r", b"\r\n", b"a", b"{", b"}", b'"', b"\xc3\xa9", b"\xff", b" "]
@@ -56,6 +56,48 @@ class TranscriptScanTests(unittest.TestCase):
                 scan.prefix_sha256s[offset], hashlib.sha256(data[:offset]).hexdigest()
             )
         self.assertEqual(scan.sha256, hashlib.sha256(data).hexdigest())
+
+    @settings(max_examples=300, suppress_health_check=[HealthCheck.too_slow])
+    @given(data=blobs, cut=st.integers(min_value=0, max_value=250))
+    def test_a_hash_carries_on_from_any_offset_over_the_bytes_read(self, data, cut):
+        self.path.write_bytes(data)
+        scan = scan_transcript(self.path, prefix_offsets=[cut])
+        start = min(cut, len(data))
+        digest = scan.hash_from(start) if start == cut else hashlib.sha256(data)
+        with (
+            open(self.path, "rb") as handle,
+            open_text_range(handle, start, len(data), digest=digest) as text,
+        ):
+            text.read()
+        self.assertEqual(digest.hexdigest(), scan.sha256)
+
+    def test_a_hashed_range_is_read_once_in_order(self):
+        self.path.write_bytes(b"one\ntwo\n")
+        with (
+            open(self.path, "rb") as handle,
+            open_text_range(handle, 0, 8, digest=hashlib.sha256()) as text,
+        ):
+            text.read()
+            text.seek(0)
+            with self.assertRaises(OSError):
+                text.read()
+
+    @given(data=blobs, cut=st.integers(min_value=1, max_value=250))
+    def test_a_revision_is_found_at_a_line_end_or_the_end(self, data, cut):
+        self.path.write_bytes(data)
+        wanted = hashlib.sha256(data[:cut]).hexdigest()
+        found = find_revision(self.path, lambda sha256: sha256 == wanted)
+        end = min(cut, len(data))
+        tried = end == len(data) or data[:end].endswith(b"\n")
+        self.assertEqual(found, end if tried else None)
+
+    def test_a_revision_is_found_across_read_chunks(self):
+        first = b"x" * (1024 * 1024 - 1) + b"\n"
+        data = first + b"y" * (2 * 1024 * 1024) + b"\n" + b"tail"
+        self.path.write_bytes(data)
+        for end in (len(first), len(data) - 4, len(data)):
+            wanted = hashlib.sha256(data[:end]).hexdigest()
+            self.assertEqual(find_revision(self.path, wanted.__eq__), end)
 
     def test_prefix_matches_requires_same_offset_and_digest(self):
         self.path.write_bytes(b'{"a":1}\n{"b":2}\n')

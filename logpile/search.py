@@ -7,7 +7,9 @@ import os
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable
+from bisect import bisect_right
+from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,7 +21,12 @@ from .parsers import (
     clean_search_text,
     iter_session_search_text,
 )
-from .transcript_io import TranscriptScan, open_text_range, scan_transcript
+from .transcript_io import (
+    TranscriptScan,
+    find_revision,
+    open_text_range,
+    scan_transcript,
+)
 
 STRUCTURED_FIELDS = (
     ("session_goal", "session_goal", True),
@@ -76,6 +83,8 @@ _FULL_VERIFY_AT_KEY = "search_full_verify_at"
 _FULL_VERIFY_VERSION_KEY = "search_full_verify_version"
 # "<version>:<session id>" while a verification pass is under way.
 _FULL_VERIFY_CURSOR_KEY = "search_full_verify_cursor"
+# The last session whose file could not be used that had its turn again.
+_WAITING_CURSOR_KEY = "search_waiting_cursor"
 # Session rows loaded per backfill chunk, so a deadline can stop between
 # loads: loading all 94k rows of the profiling copy took 45.6 s cold, so a
 # chunk is about 1 s cold.
@@ -256,41 +265,101 @@ def _sync_structured_documents(conn: sqlite3.Connection, row: Any) -> None:
     _insert_structured_documents(conn, row)
 
 
-def _index_transcript_range(
-    conn: sqlite3.Connection,
+def _transcript_documents(
     row: Any,
     handle: IO[bytes],
     start: int,
     end: int,
     counters: dict[str, int],
-) -> None:
-    """Append documents for bytes [start, end), continuing ``counters``.
+    digest: Any,
+) -> Iterator[tuple[str, int, str]]:
+    """The documents of bytes [start, end), continuing ``counters``.
 
     ``start`` sits on a line boundary, and extraction is stateless per
     record, so the documents of consecutive ranges concatenate to exactly
-    the documents of the whole span.
+    the documents of the whole span. ``digest`` takes in every byte read.
     """
     if end <= start:
         return
-    session_id = row["session_id"]
-    with open_text_range(handle, start, end) as stream:
+    with open_text_range(handle, start, end, digest=digest) as stream:
         for role, text in iter_session_search_text(stream, row["source"]):
             chunk_index = counters[role]
             counters[role] += 1
-            _insert_document(
-                conn,
-                session_id=session_id,
-                field_label=f"transcript_{role}",
-                chunk_index=chunk_index,
-                transcript_text=text,
-            )
+            yield f"transcript_{role}", chunk_index, text
         # The range reader returns EOF early when the file is shorter than
         # the scan said; that would silently index a different revision.
         consumed = stream.buffer.raw.tell()
     if consumed != end - start:
         raise SearchTranscriptReadError(
             f"Transcript shorter than its scan ({start + consumed} < {end} bytes): "
-            f"{getattr(handle, 'name', session_id)}"
+            f"{getattr(handle, 'name', row['session_id'])}"
+        )
+
+
+def _check_read(digest: Any, scan: TranscriptScan, handle: IO[bytes]) -> None:
+    """Refuse text from bytes other than the scanned ones.
+
+    A file can be rewritten in place, at the same length, after its scan.
+    """
+    if digest.hexdigest() != scan.sha256:
+        raise SearchTranscriptReadError(
+            f"Transcript rewritten while indexing: {getattr(handle, 'name', '')}"
+        )
+
+
+def _already_indexed(
+    conn: sqlite3.Connection, row: Any, handle: IO[bytes], scan: TranscriptScan
+) -> dict[str, int] | None:
+    """The settled document counts, if the index holds exactly this text.
+
+    An older Logpile left no checkpoint, so its text is compared once. Writing
+    it again unchanged would rewrite most of a large index for nothing.
+    """
+    counters = {"user": 0, "assistant": 0}
+    digest = scan.hash_from(0)
+    settled: dict[str, int] = {}
+    # Closed on every way out: an open read would block the next checkpoint.
+    with closing(
+        conn.execute(
+            """
+            SELECT field_label, chunk_index, transcript_text
+            FROM session_search_documents
+            WHERE session_id = ? AND transcript_text IS NOT NULL ORDER BY id
+            """,
+            (row["session_id"],),
+        )
+    ) as stored:
+        for start, end in ((0, scan.line_end), (scan.line_end, scan.size)):
+            for document in _transcript_documents(
+                row, handle, start, end, counters, digest
+            ):
+                if tuple(stored.fetchone() or ()) != document:
+                    return None
+            settled = settled or dict(counters)
+        if stored.fetchone() is not None:
+            return None
+    _check_read(digest, scan, handle)
+    return settled
+
+
+def _index_range(
+    conn: sqlite3.Connection,
+    row: Any,
+    handle: IO[bytes],
+    start: int,
+    end: int,
+    counters: dict[str, int],
+    digest: Any,
+) -> None:
+    for label, chunk_index, text in _transcript_documents(
+        row, handle, start, end, counters, digest
+    ):
+        _insert_document(
+            conn,
+            session_id=row["session_id"],
+            field_label=label,
+            chunk_index=chunk_index,
+            transcript_text=text,
         )
 
 
@@ -498,6 +567,33 @@ def forget_revisions_of_failed_rows(conn: sqlite3.Connection) -> None:
         )
         """
     )
+
+
+def recheck_unproven_text(conn: sqlite3.Connection) -> int:
+    """Have text that an older Logpile indexed compared with its file once.
+
+    It indexed whatever file it found and recorded the session's file_hash
+    beside it, right or wrong. Only a checkpoint, the hash of the bytes the text
+    came from, can prove the text, and does if it is that very hash. Every other
+    row becomes 'missing': it stays searchable as it is, and the backfill reads
+    its file again once there is one. Returns how many such rows there are.
+    """
+    return conn.execute(
+        """
+        UPDATE session_search_state
+        SET transcript_status = 'missing',
+            last_error = 'Text not yet compared with its file'
+        WHERE transcript_status = 'complete' AND artifact_hash IS NULL
+          AND NOT COALESCE(
+            transcript_prefix_sha256 = file_hash
+            OR (
+                length(file_hash) = 16
+                AND substr(transcript_prefix_sha256, 1, 16) = file_hash
+            ),
+            0
+          )
+        """
+    ).rowcount
 
 
 def shelve_all_search_text(conn: sqlite3.Connection) -> None:
@@ -819,7 +915,13 @@ def _update_session_search_documents(
     conn.execute("SAVEPOINT replace_session_search_index")
     try:
         resume = _resumable_checkpoint(conn, session_id, scan)
-        if resume is None:
+        same = None
+        if resume is None and _indexed_revision(conn, session_id) is not _NO_TEXT:
+            same = _already_indexed(conn, row, handle, scan)
+        if same is not None:
+            _sync_structured_documents(conn, row)
+            counters = same
+        elif resume is None:
             conn.execute(
                 "DELETE FROM session_search_documents WHERE session_id = ?",
                 (session_id,),
@@ -849,17 +951,21 @@ def _update_session_search_documents(
             start = resume.offset
 
         _discard_shelved_text(conn, session_id)
-        _index_transcript_range(conn, row, handle, start, scan.line_end, counters)
+        if same is None:
+            digest = scan.hash_from(start)
+            _index_range(conn, row, handle, start, scan.line_end, counters, digest)
         checkpoint = _SearchCheckpoint(
             offset=scan.line_end,
             prefix_sha256=scan.line_end_sha256,
             user_chunks=counters["user"],
             assistant_chunks=counters["assistant"],
         )
-        # A final line without its terminator is indexed now, like a full
-        # replacement would, but past the checkpoint so the next update
-        # retracts it and reads the completed line instead.
-        _index_transcript_range(conn, row, handle, scan.line_end, scan.size, counters)
+        if same is None:
+            # A final line without its terminator is indexed now, like a full
+            # replacement would, but past the checkpoint so the next update
+            # retracts it and reads the completed line instead.
+            _index_range(conn, row, handle, scan.line_end, scan.size, counters, digest)
+            _check_read(digest, scan, handle)
 
         _write_search_state(
             conn,
@@ -925,6 +1031,20 @@ def update_session_search_index(
         return _update_session_search_documents(conn, row, handle=handle, scan=scan)
 
 
+def _recorded_sizes(row: Any, path: Path) -> Iterator[int | None]:
+    """How many bytes of the file to try as the session's recorded revision."""
+    recorded = row["file_hash"]
+    if not recorded:
+        yield None
+        return
+    if row["file_size"] is not None:
+        yield row["file_size"]
+    # An old row's size can be missing or wrong, and the file may have grown.
+    found = find_revision(path, lambda sha256: _same_revision(recorded, sha256))
+    if found is not None:
+        yield found
+
+
 def _index_backfill_transcript(conn: sqlite3.Connection, row: Any, path: Path) -> bool:
     """Index exactly the session's recorded revision from ``path``, if it is there.
 
@@ -934,8 +1054,7 @@ def _index_backfill_transcript(conn: sqlite3.Connection, row: Any, path: Path) -
     and the text it would replace may be the only one of the newer. Sync
     indexes such a file once it has recorded it.
     """
-    size = row["file_size"] if row["file_hash"] else None
-    for limit in dict.fromkeys((size, None)):  # An old row's size may be wrong.
+    for limit in _recorded_sizes(row, path):
         with open(path, "rb") as handle:
             opened = os.fstat(handle.fileno())
             scan = scan_transcript(
@@ -1152,19 +1271,41 @@ def _stale_candidate_ids(conn: sqlite3.Connection) -> list[str]:
 
 
 def _candidate_rows(conn: sqlite3.Connection, session_ids: list[str]) -> list[Any]:
-    rows: list[Any] = []
-    # Ids are sorted, so per-chunk ordering keeps the whole list in order.
+    rows: dict[str, Any] = {}
     for start in range(0, len(session_ids), _SQL_IN_CHUNK):
         batch = session_ids[start : start + _SQL_IN_CHUNK]
         placeholders = ", ".join("?" for _ in batch)
-        rows.extend(
-            conn.execute(
-                f"{_BACKFILL_ROWS_SQL} WHERE s.session_id IN ({placeholders}) "
-                "ORDER BY s.session_id",
-                batch,
-            ).fetchall()
+        for row in conn.execute(
+            f"{_BACKFILL_ROWS_SQL} WHERE s.session_id IN ({placeholders})", batch
+        ):
+            rows[row["session_id"]] = row
+    return [rows[session_id] for session_id in session_ids if session_id in rows]
+
+
+def _waiting_ids(conn: sqlite3.Connection) -> list[str]:
+    """Sessions that wait for a usable file, starting after the last turn's.
+
+    Their file was missing, wrong or unreadable, or their text was never
+    compared with it. A change to the session itself turns such a row 'stale'.
+    Until then only its file can change, so it waits behind everything else.
+    """
+    waiting = [
+        row[0]
+        for row in conn.execute(
+            """
+            SELECT st.session_id FROM session_search_state AS st
+            WHERE st.search_version = ?
+              AND st.transcript_status IN ('missing', 'error')
+              AND EXISTS (
+                SELECT 1 FROM sessions AS s WHERE s.session_id = st.session_id
+              )
+            ORDER BY st.session_id
+            """,
+            (SEARCH_INDEX_VERSION,),
         )
-    return rows
+    ]
+    turn = bisect_right(waiting, get_meta(conn, _WAITING_CURSOR_KEY) or "")
+    return waiting[turn:] + waiting[:turn]
 
 
 def _id_range_sql(column: str, after: str | None, through: str | None) -> str:
@@ -1308,7 +1449,8 @@ class _BackfillRun:
         self.deadline = deadline
         self.should_stop = should_stop
         self.scanned = self.indexed = self.skipped = self.missing = 0
-        self.errors = self.indexed_bytes = self.deferred = 0
+        self.errors = self.indexed_bytes = 0
+        self.left: set[str] = set()
         self.attempted_since_commit = 0
         # Rows already attempted by this call; a row left 'missing' or
         # 'error' is not current, and verification must not retry it.
@@ -1334,10 +1476,8 @@ class _BackfillRun:
         self.attempted_since_commit = 0
 
     def _defer_rest(self, rows: list[Any], start: int) -> None:
-        self.deferred += sum(
-            1
-            for rest in rows[start:]
-            if rest["session_id"] not in self.attempted and not _state_is_current(rest)
+        self.left.update(
+            rest["session_id"] for rest in rows[start:] if not _state_is_current(rest)
         )
 
     def process(self, rows: list[Any]) -> int | None:
@@ -1374,6 +1514,31 @@ class _BackfillRun:
                     flush=True,
                 )
         return None
+
+    def process_ids(self, session_ids: list[str]) -> int | None:
+        """``process`` these sessions, loaded _BACKFILL_CHUNK at a time."""
+        for start in range(0, len(session_ids), _BACKFILL_CHUNK):
+            end = start + _BACKFILL_CHUNK
+            stopped = self.process(_candidate_rows(self.conn, session_ids[start:end]))
+            if stopped is not None:
+                # None of the ids is current, so the unloaded ones are left too.
+                self.left.update(session_ids[end:])
+                return stopped
+        return None
+
+    def process_waiting(self, session_ids: list[str]) -> None:
+        """Give the first _BACKFILL_CHUNK of these their turn.
+
+        There can be very many, and most have no file, so no call loads all.
+        """
+        self.left.update(session_ids)
+        rows = _candidate_rows(self.conn, session_ids[:_BACKFILL_CHUNK])
+        stopped = self.process(rows)
+        last = len(rows) - 1 if stopped is None else stopped
+        if last >= 0:
+            self.left.difference_update(row["session_id"] for row in rows[: last + 1])
+            set_meta(self.conn, _WAITING_CURSOR_KEY, rows[last]["session_id"])
+            self.conn.commit()
 
     def _index_row(self, row: Any) -> None:
         conn = self.conn
@@ -1453,8 +1618,9 @@ def backfill_search_index(
 ) -> SearchBackfillStats:
     """Resume the extracted-text index across every durable session row.
 
-    First the rows _stale_candidate_ids selects are indexed, loaded
-    _BACKFILL_CHUNK at a time. Then, every
+    First the rows _stale_candidate_ids selects are indexed, except those that
+    wait for a usable file (_waiting_ids). They come last and take turns, so
+    they never keep a new session waiting. In between, every
     SEARCH_FULL_VERIFY_INTERVAL or after a SEARCH_INDEX_VERSION change, a
     verification pass re-checks every row in session id order, _BACKFILL_CHUNK
     rows at a time, and heals orphans in each chunk's id range; its cursor
@@ -1477,16 +1643,11 @@ def backfill_search_index(
         deadline=deadline,
         should_stop=should_stop,
     )
-    candidates = _stale_candidate_ids(conn)
-    stopped = None
-    for start in range(0, len(candidates), _BACKFILL_CHUNK):
-        stopped = run.process(
-            _candidate_rows(conn, candidates[start : start + _BACKFILL_CHUNK])
-        )
-        if stopped is not None:
-            # Every candidate is stale, so the unloaded ones are deferred too.
-            run.deferred += len(candidates[start + _BACKFILL_CHUNK :])
-            break
+    waiting = _waiting_ids(conn)
+    known = set(waiting)
+    stopped = run.process_ids(
+        [name for name in _stale_candidate_ids(conn) if name not in known]
+    )
     in_progress, cursor = _verification_cursor(conn)
     if (
         stopped is None
@@ -1519,6 +1680,10 @@ def backfill_search_index(
             run.commit()
             if stopped is not None or run.deadline_passed():
                 break
+    if stopped is None:
+        run.process_waiting(waiting)
+    else:
+        run.left.update(waiting)
     if run.attempted_since_commit:
         run.commit()
 
@@ -1530,7 +1695,7 @@ def backfill_search_index(
         errors=run.errors,
         indexed_bytes=run.indexed_bytes,
         elapsed_seconds=time.monotonic() - started,
-        deferred=run.deferred,
+        deferred=len(run.left - run.attempted),
     )
 
 
