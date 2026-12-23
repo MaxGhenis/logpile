@@ -36,13 +36,14 @@ empty list, or a directive this module does not know, stops the run.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -94,6 +95,12 @@ _NEUTRAL_PREFIXES = (
 )
 _UUID = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+# A folder longer than any real path. Its end may lie beyond the piece that is
+# being read, so it is unsure. Two pieces share at least a quarter of
+# _SCAN_OVERLAP; what this matches, and every shorter folder, fits in that.
+_LONG_CWD = re.compile(
+    rb'"(?:cwd|workdir)"(?:\s{64}|\s*:\s{64}|\s*:\s*"(?:[^"\\]|\\.){1024})'
+)
 _PATH_REST = rb"/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
 _TILDE_PATH = re.compile(rb"(?<![\w~/.-])~" + _PATH_REST)
 # What the text check cannot judge: pictures and documents inside a transcript,
@@ -396,18 +403,23 @@ def _judge_facts(rules: Rules, session: IndexedSession) -> str:
     return ALLOW if all(rules.allows_path(folder) for folder in folders) else UNSURE
 
 
-def _judge_touched(rules: Rules, paths: Iterable[str]) -> str:
+def _judge_path(rules: Rules, text: str) -> str:
+    if rules.excludes_text(text):
+        return EXCLUDED
+    expanded = os.path.expanduser(text)
+    if os.path.isabs(expanded):
+        return ALLOW if rules.tolerates_path(expanded) else UNSURE
+    # Relative paths stay in the working folder unless they climb out.
+    return UNSURE if ".." in Path(text).parts else ALLOW
+
+
+def _judge_touched(judge: Callable[[str], str], paths: Iterable[str]) -> str:
     verdict = ALLOW
     for text in paths:
-        if rules.excludes_text(text):
+        found = judge(text)
+        if found == EXCLUDED:
             return EXCLUDED
-        expanded = os.path.expanduser(text)
-        if not os.path.isabs(expanded):
-            # Relative paths stay in the working folder unless they climb out.
-            if ".." in Path(text).parts:
-                verdict = UNSURE
-            continue
-        if not rules.tolerates_path(expanded):
+        if found == UNSURE:
             verdict = UNSURE
     return verdict
 
@@ -496,6 +508,7 @@ def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) ->
             b"\0" in window
             or _IMAGE.search(window)
             or _CONNECTED.search(window)
+            or _LONG_CWD.search(window)
             or (doubts and doubts.search(folded))
         ):
             verdict = UNSURE
@@ -592,10 +605,12 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
             worsen(session, UNSURE)  # Two sessions in one file, or no main session.
     # An unsure family is still checked for excluded paths: a transcript that
     # names an excluded session is excluded too, so that list must be whole.
+    # The same few paths come back in millions of rows, so answers are kept.
+    judge = functools.lru_cache(maxsize=1 << 18)(functools.partial(_judge_path, rules))
     for session in sessions:
         if verdicts[family_of[session.session_id]] != EXCLUDED:
             worsen(
-                session, _judge_touched(rules, touched_paths(conn, session.session_id))
+                session, _judge_touched(judge, touched_paths(conn, session.session_id))
             )
         if verdicts[family_of[session.session_id]] == ALLOW:
             tools = used_tools(conn, session.session_id)

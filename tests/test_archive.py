@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
-from hypothesis import event, given, settings
+from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
 
 from logpile import archive, archive_cli
@@ -1582,6 +1582,41 @@ def test_a_longer_word_across_the_real_chunk_edge_is_not_the_listed_one(world):
     text = b" " * (policy._SCAN_CHUNK - len(b"mailtool")) + b"mailtoolbox"
     chunks = policy.file_chunks(io.BytesIO(text))
     assert policy.scan(rules, frozenset(), chunks) == policy.ALLOW
+
+
+@pytest.mark.parametrize("filler", [b"x ", b"x", b"\\\\"])
+@pytest.mark.parametrize("before", [100, 5_000, 9_000, 13_000, 17_000, 30_000])
+def test_a_folder_too_long_for_one_piece_is_unsure(world, filler, before):
+    rules = policy.load_rules(world.policy)
+    text = b" " * (policy._SCAN_CHUNK - before)
+    text += b'{"cwd":"/outside/' + filler * (18_000 // len(filler)) + b'"}'
+    for chunks in ([text], policy.file_chunks(io.BytesIO(text))):
+        assert policy.scan(rules, frozenset(), chunks) == policy.UNSURE
+
+
+@settings(
+    max_examples=60,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    length=st.integers(0, 1_100),
+    before=st.integers(0, 20_000),
+    filler=st.sampled_from([b"x ", b"x", b"\\\\", b"/y"]),
+    space=st.integers(0, 70),
+    noise=st.sampled_from([b" ", b"z", b"zz\n"]),
+)
+def test_a_folder_is_judged_the_same_wherever_the_text_is_cut(
+    world, length, before, filler, space, noise
+):
+    rules = policy.load_rules(world.policy)
+    size = 40_000
+    text = (noise * size)[: size - before]
+    text += b'{"cwd"' + b" " * space + b":" + b" " * space + b'"/outside/'
+    text += filler * length + b'"}' + (noise * size)[:size]
+    pieces = [text[i : i + size] for i in range(0, len(text), size)]
+    assert policy.scan(rules, frozenset(), [text]) == policy.UNSURE
+    assert policy.scan(rules, frozenset(), pieces) == policy.UNSURE
 
 
 def test_the_scan_sees_across_chunk_edges(world):
