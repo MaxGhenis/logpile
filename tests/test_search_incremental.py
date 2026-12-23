@@ -14,7 +14,7 @@ its orphan heal, and the deadline.
 """
 
 import contextlib
-import io
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -373,6 +373,18 @@ def _reference_documents(path, *, source="claudecode", goal="", size=None):
         _insert_session(conn, "reference", source=source, path=copy, goal=goal)
         replace_session_search_index(conn, "reference", transcript_path=copy)
         return _documents(conn, "reference")
+
+
+@contextlib.contextmanager
+def _public_copy(content, *, then=None):
+    """What open_verified_public_artifact yields; ``then`` rewrites it in place."""
+    with tempfile.NamedTemporaryFile() as file:
+        file.write(content)
+        file.flush()
+        with open(file.name, encoding="utf-8", errors="replace") as stream:
+            if then is not None:
+                Path(file.name).write_bytes(then)
+            yield stream
 
 
 def _shelved(conn, session_id):
@@ -863,9 +875,11 @@ class IncrementalSearchUpdateTests(unittest.TestCase):
         self.path.write_bytes(_line(_user("private transcript needle")))
         _index(self.conn, "s", self.path)
         self.assertIsNotNone(search_checkpoint_offset(self.conn, "s"))
+        reviewed = _line(_user("reviewed artifact needle"))
         self.conn.execute(
-            "UPDATE sessions SET visibility = 'public', reviewed_sha256 = 'reviewed'"
-            " WHERE session_id = 's'"
+            "UPDATE sessions SET visibility = 'public', reviewed_sha256 = ?"
+            " WHERE session_id = 's'",
+            (hashlib.sha256(reviewed).hexdigest(),),
         )
         scan = scan_transcript(self.path)
         with self.assertRaisesRegex(SearchTranscriptReadError, "shared directory"):
@@ -874,11 +888,11 @@ class IncrementalSearchUpdateTests(unittest.TestCase):
             )
 
         seen = []
+        rewritten = None
 
-        @contextlib.contextmanager
         def artifact(row, *, shared_dir):
             seen.append((row["session_id"], shared_dir))
-            yield io.StringIO(_line(_user("reviewed artifact needle")).decode())
+            return _public_copy(reviewed, then=rewritten)
 
         with mock.patch("logpile.publish.open_verified_public_artifact", artifact):
             update_session_search_index(
@@ -890,10 +904,22 @@ class IncrementalSearchUpdateTests(unittest.TestCase):
             )
         self.assertEqual(seen, [("s", self.root)])
         state = _state(self.conn, "s")
-        self.assertEqual(state["artifact_hash"], "reviewed")
+        self.assertEqual(state["artifact_hash"], hashlib.sha256(reviewed).hexdigest())
         self.assertEqual(_checkpoint(self.conn, "s"), (None, None, None, None))
         self.assertTrue(search_sessions(self.conn, "reviewed artifact needle"))
         self.assertEqual(search_sessions(self.conn, "private transcript needle"), [])
+
+        # Rewritten in place after its hash was checked: nothing is replaced.
+        rewritten = _line(_user("unreviewed artifact text"))
+        with (
+            mock.patch("logpile.publish.open_verified_public_artifact", artifact),
+            self.assertRaisesRegex(SearchTranscriptReadError, "rewritten"),
+        ):
+            search.replace_session_search_index(
+                self.conn, "s", transcript_path=None, shared_dir=self.root
+            )
+        self.assertEqual(search_sessions(self.conn, "unreviewed artifact text"), [])
+        self.assertTrue(search_sessions(self.conn, "reviewed artifact needle"))
 
         # Back to private: artifact-derived documents are never resumed.
         self.conn.execute(
@@ -1353,6 +1379,79 @@ class SearchBackfillTests(unittest.TestCase):
                 self.assertEqual(_texts(self.conn, start), ["first line", "goodword"])
                 self.assertEqual(_shelved(self.conn, start), [])
 
+    def test_an_older_logpile_finds_no_text_it_would_delete(self):
+        """It rewrites every row that isn't complete, with or without a file."""
+
+        def would_rewrite():
+            return {
+                row[0]
+                for row in self.conn.execute(
+                    "SELECT session_id FROM session_search_state "
+                    "WHERE transcript_status IS NOT 'complete'"
+                )
+            }
+
+        for name in ("gone", "wrong", "shut"):
+            self._session(name, f"{name} needle")
+        backfill_search_index(self.conn)
+        (self.root / "gone.jsonl").unlink()
+        (self.root / "wrong.jsonl").write_bytes(_line(_user("another revision")))
+        real = search.scan_transcript
+
+        def scan(path, **options):
+            if path.name == "shut.jsonl":
+                raise PermissionError("shut")
+            return real(path, **options)
+
+        with mock.patch.object(search, "scan_transcript", scan):
+            for prepare in (
+                lambda: self._as_an_older_logpile_left_it("gone", "wrong", "shut"),
+                lambda: self.conn.execute("UPDATE sessions SET session_goal = 'new'"),
+                self._reset,
+            ):
+                prepare()
+                for _ in range(2):
+                    backfill_search_index(self.conn)
+                    self.assertEqual(would_rewrite(), set())
+                    for name in ("gone", "wrong", "shut"):
+                        self.assertTrue(search_sessions(self.conn, f"{name} needle"))
+        # Each is still waiting for its own file, and says why.
+        for name, reason in (("gone", "No readable"), ("wrong", "No file at")):
+            self.assertIn(reason, _state(self.conn, name)["last_error"])
+        self.assertIn("shut", _state(self.conn, "shut")["last_error"])
+        backfill_search_index(self.conn)
+        self.assertIsNone(_state(self.conn, "shut")["last_error"])
+
+    def test_a_backfill_tells_how_much_text_is_still_to_be_compared(self):
+        names = "abcde"
+        paths = [self._session(name, f"{name} needle") for name in names]
+        backfill_search_index(self.conn)
+        for path in paths[:2]:
+            path.unlink()
+        self._as_an_older_logpile_left_it(*names)
+        with mock.patch.object(search, "_BACKFILL_CHUNK", 2):
+            turns = [backfill_search_index(self.conn) for _ in range(4)]
+        self.assertEqual([turn.uncompared for turn in turns], [3, 1, 0, 0])
+        self.assertEqual([turn.deferred for turn in turns], [0, 0, 0, 0])
+        # Those whose file is gone cost nothing more.
+        self.assertEqual((turns[3].indexed, turns[3].missing), (0, 0))
+
+    def test_a_session_made_public_just_before_its_turn_stops_nothing(self):
+        for name in ("a", "b"):
+            self._session(name, f"{name} needle").unlink()
+        real = search._transcript_paths
+
+        def publish_then_look(row):
+            self.conn.execute(
+                "UPDATE sessions SET visibility = 'public' WHERE session_id = 'a'"
+            )
+            return real(row)
+
+        with mock.patch.object(search, "_transcript_paths", publish_then_look):
+            stats = backfill_search_index(self.conn)
+        self.assertEqual((stats.errors, stats.missing), (1, 1))
+        self.assertEqual(_state(self.conn, "a")["transcript_status"], "error")
+
     def _as_an_older_logpile_left_it(self, *session_ids):
         """Complete, under the recorded hash, with no checkpoint to prove it."""
         for session_id in session_ids:
@@ -1387,7 +1486,7 @@ class SearchBackfillTests(unittest.TestCase):
             self.assertTrue(search_sessions(self.conn, phrase))
 
         stats = backfill_search_index(self.conn)
-        self.assertEqual((stats.indexed, stats.missing, stats.errors), (2, 0, 0))
+        self.assertEqual((stats.indexed, stats.missing, stats.errors), (2, 1, 0))
         for name in ("proven", "same", "wrong"):
             self.assertTrue(search_sessions(self.conn, f"{name} needle"), name)
             self.assertTrue(_is_current(self.conn, name))
@@ -1438,7 +1537,8 @@ class SearchBackfillTests(unittest.TestCase):
         with mock.patch.object(search, "_BACKFILL_CHUNK", 3):
             turns = [backfill_search_index(self.conn) for _ in range(3)]
         self.assertEqual([turn.indexed for turn in turns], [3, 3, 1])
-        self.assertEqual([turn.deferred for turn in turns], [4, 1, 0])
+        # Those past a call's turn weren't cut off by its deadline.
+        self.assertEqual([turn.deferred for turn in turns], [0, 0, 0])
         for name in "abcdefg":
             self.assertTrue(_is_current(self.conn, name))
 
@@ -1684,18 +1784,16 @@ class TextRetentionPropertyTests(unittest.TestCase):
         def write(number):
             path.write_bytes(_line(_user(f"needle revision{number}")))
 
-        def edit():
-            write(revision)
-            _set_revision(
-                conn, "a", scan_transcript(path), reviewed_sha256=f"review{revision}"
-            )
-
         def redacted(number):
             return f"redacted revision{number}"
 
-        @contextlib.contextmanager
+        def edit():
+            write(revision)
+            reviewed = hashlib.sha256(_line(_user(redacted(revision)))).hexdigest()
+            _set_revision(conn, "a", scan_transcript(path), reviewed_sha256=reviewed)
+
         def artifact(row, *, shared_dir):
-            yield io.StringIO(_line(_user(redacted(revision))).decode())
+            return _public_copy(_line(_user(redacted(revision))))
 
         def index():
             nonlocal shown
