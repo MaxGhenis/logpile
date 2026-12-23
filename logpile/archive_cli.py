@@ -24,6 +24,17 @@ from .archive_policy import (
 
 STATE = Path.home() / ".logpile-archive"
 TRIAL = 25
+# What makes a check fail.
+BAD = (
+    "missing",
+    "wrong size",
+    "downloaded and different",
+    "catalog parts missing",
+    "catalog parts damaged",
+    "catalog parts unknown here",
+    "catalog gaps",
+    "not in the stored catalog yet",
+)
 
 RECOVERY_NOTE = b"""Encrypted archive of agent sessions, made by Logpile.
 
@@ -228,14 +239,11 @@ def archive_push(policy, db, limit, settle_days):
             sealed_key = _own_key(folder, recipient).read_bytes()
             store = _store()
             check_ready(store, catalog, recipient)
-            if not catalog.setting("opened"):
+            on_trial = not catalog.setting("opened")
+            if on_trial:
                 # Nothing shows the owner can open real objects until one was.
-                known = len(catalog.names())
-                if known >= TRIAL:
-                    raise ArchiveError(
-                        "The owner must first run 'archive verify --open'."
-                    )
-                limit = min(limit or TRIAL, TRIAL - known)
+                left = max(0, TRIAL - len(catalog.names()))
+                limit = min(left if limit is None else limit, left)
             store_recovery(store, recipient, sealed_key, RECOVERY_NOTE)
             result = push(
                 store,
@@ -248,6 +256,9 @@ def archive_push(policy, db, limit, settle_days):
                 say=click.echo,
             )
             number, sha256 = catalog.chain()
+            if on_trial and not left and not result.unlisted:
+                # The push above still stored what an earlier one left unlisted.
+                raise ArchiveError("The owner must first run 'archive verify --open'.")
     except (ArchiveError, PolicyError) as exc:
         _fail(exc)
     for reason, count in sorted(result.counts.items()):
@@ -289,17 +300,13 @@ def archive_verify(sample, everything, with_key):
     except ArchiveError as exc:
         _fail(exc)
     for reason, count in sorted(counts.items()):
-        click.echo(f"{reason}: {count}")
+        if count:
+            click.echo(f"{reason}: {count}")
     if not everything:
         click.echo(f"Downloaded a random sample of up to {sample}, not everything.")
-    bad = (
-        "missing",
-        "wrong size",
-        "downloaded and different",
-        "catalog parts missing",
-        "catalog parts damaged",
-    )
-    if any(counts[reason] for reason in bad):
+    if counts["catalog parts unknown here"]:
+        click.echo("This machine's catalog is behind. Run 'archive rebuild'.")
+    if any(counts[reason] for reason in BAD):
         raise SystemExit(1)
 
 
@@ -357,35 +364,39 @@ def archive_rebuild(head, key):
         load_identity,
         rebuild_catalog,
         recipient_of,
+        single_run,
     )
 
     folder, store = _state(), _store()
     try:
-        catalog = Catalog(folder / "catalog.db")
-        source = key
-        if source is None and (known := catalog.setting("checked_recipient")):
-            source = _own_key(folder, known)
-        if source is None:
-            source = folder / "from-bucket.age"
-            names = [n for n, _ in store.sizes(RECOVERY_PREFIX) if n.endswith(".age")]
-            if len(names) != 1:
-                raise ArchiveError(
-                    f"The archive has {len(names)} key files. Download yours; use --key."
-                )
-            source.write_bytes(b"".join(store.get(names[0])))
-            source.chmod(0o600)
-        identity = load_identity(source)
-        recipient = recipient_of(identity)
-        check_owner_key(recipient, identity)
-        found = rebuild_catalog(store, catalog, identity, head)
-        # Install the file that was just tested, under its own key's name.
-        sealed, own = source.read_bytes(), folder / key_file_name(recipient)
-        if own.exists() and own.read_bytes() != sealed:
-            own.rename(folder / f"earlier-{time.time_ns()}.age")
-        if not own.exists():
-            own.write_bytes(sealed)
-            own.chmod(0o600)
-        catalog.set("checked_recipient", recipient)
+        with single_run(folder):
+            catalog = Catalog(folder / "catalog.db")
+            source = key
+            if source is None and (known := catalog.setting("checked_recipient")):
+                source = _own_key(folder, known)
+            if source is None:
+                source = folder / "from-bucket.age"
+                names = [
+                    n for n, _ in store.sizes(RECOVERY_PREFIX) if n.endswith(".age")
+                ]
+                if len(names) != 1:
+                    raise ArchiveError(
+                        f"The archive has {len(names)} key files. Download yours; use --key."
+                    )
+                source.write_bytes(b"".join(store.get(names[0])))
+                source.chmod(0o600)
+            identity = load_identity(source)
+            recipient = recipient_of(identity)
+            check_owner_key(recipient, identity)
+            found = rebuild_catalog(store, catalog, identity, head)
+            # Install the file that was just tested, under its own key's name.
+            sealed, own = source.read_bytes(), folder / key_file_name(recipient)
+            if own.exists() and own.read_bytes() != sealed:
+                own.rename(folder / f"earlier-{time.time_ns()}.age")
+            if not own.exists():
+                own.write_bytes(sealed)
+                own.chmod(0o600)
+            catalog.set("checked_recipient", recipient)
     except ArchiveError as exc:
         _fail(exc)
     number, _, sha256 = found.head.partition(" ")
@@ -394,8 +405,15 @@ def archive_rebuild(head, key):
         click.echo(f"{found.set_aside} catalog parts could not be read; set aside.")
     if found.missing:
         click.echo(f"{found.missing} of those objects are not in the bucket.")
+    if found.unnamed:
+        click.echo(
+            f"{found.unnamed} objects are in no catalog part. An upload that was cut "
+            "off leaves one; many mean that a part was lost."
+        )
     if found.broken:
-        click.echo("Parts of the catalog are missing. Restores work; uploads stop.")
+        click.echo(
+            "Parts of the catalog are missing or damaged. Restores work; uploads stop."
+        )
     if found.broken or found.missing:
         raise SystemExit(3)
     if head is None:

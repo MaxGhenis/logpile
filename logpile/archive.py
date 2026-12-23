@@ -703,7 +703,7 @@ def _read_members(plain: BinaryIO, keep: Callable | None = None) -> dict[str, tu
 # --- The local record of what has been uploaded ----------------------------
 
 _CATALOG_SQL = """
-CREATE TABLE IF NOT EXISTS objects (
+CREATE TABLE objects (
     name TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     source TEXT,
@@ -721,18 +721,25 @@ CREATE TABLE IF NOT EXISTS objects (
     verified_at TEXT,
     segment TEXT
 );
-CREATE INDEX IF NOT EXISTS objects_session ON objects(session_id);
-CREATE TABLE IF NOT EXISTS scans (
+CREATE INDEX objects_session ON objects(session_id);
+CREATE TABLE scans (
     fingerprint TEXT PRIMARY KEY, rules TEXT NOT NULL, verdict TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS same_content (
+CREATE TABLE same_content (
     fingerprint TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (fingerprint, name)
 );
-CREATE TABLE IF NOT EXISTS segments (
-    name TEXT PRIMARY KEY, number INTEGER, sha256 TEXT, cipher_sha256 TEXT,
-    state TEXT NOT NULL CHECK (state IN ('sending', 'stored', 'set aside'))
+CREATE TABLE segments (
+    name TEXT PRIMARY KEY,
+    number INTEGER,
+    previous TEXT,
+    sha256 TEXT,
+    cipher_sha256 TEXT,
+    -- 'sending' may or may not have arrived. 'damaged' was read once, and was
+    -- missing or different at its last check. 'set aside' was never readable.
+    state TEXT NOT NULL
+        CHECK (state IN ('sending', 'stored', 'damaged', 'set aside'))
 );
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 _ROW = (
     "name",
@@ -764,11 +771,21 @@ class Catalog:
             # On a Mac, only this makes the drive itself write before we go on.
             self.conn.execute("PRAGMA fullfsync = 1")
             sound = self.conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-            self.conn.executescript(_CATALOG_SQL)
+            made_by = self.conn.execute("PRAGMA user_version").fetchone()[0]
+            new = not self.conn.execute("SELECT 1 FROM sqlite_master").fetchone()
+            if new:
+                self.conn.executescript(
+                    f"BEGIN; {_CATALOG_SQL} PRAGMA user_version = {FORMAT}; COMMIT;"
+                )
         except sqlite3.DatabaseError:
             sound = False
         if not sound:
             raise ArchiveError("The local catalog is damaged. Move it and rebuild.")
+        if not new and made_by != FORMAT:
+            raise ArchiveError(
+                "The local catalog is from another version of Logpile. "
+                "Move it and rebuild."
+            )
 
     def setting(self, key: str) -> str | None:
         row = self.conn.execute(
@@ -863,18 +880,53 @@ class Catalog:
             ),
         )
 
-    def chain(self) -> tuple[int, str]:
-        """Number and hash of the newest catalog segment."""
+    def _chain(self) -> tuple[list[str], bool]:
+        """Hashes of the parts that follow one another, and if that is all of them.
 
-        head = self.setting("chain") or f"0 {_GENESIS}"
-        number, _, sha256 = head.partition(" ")
-        return int(number), sha256
+        Worked out from every part this machine ever learned of, so nothing a
+        bucket leaves out later can hide a gap that was seen before.
+        """
+
+        known: dict[int, set[tuple[str, str]]] = {}
+        claimed = []
+        for part in self.conn.execute("SELECT * FROM segments"):
+            if part["state"] in ("stored", "damaged"):
+                link = (part["previous"], part["sha256"])
+                known.setdefault(part["number"], set()).add(link)
+            elif part["state"] == "set aside":
+                claimed.append(_part_number(part["name"]))
+        hashes = [_GENESIS]
+        while len(links := known.get(len(hashes), set())) == 1:
+            ((previous, sha256),) = links
+            if previous != hashes[-1]:
+                break
+            hashes.append(sha256)
+        # An unreadable part that says it comes later may be the rest of the
+        # chain, so adding to the chain here could split it.
+        whole = set(known) == set(range(1, len(hashes))) and all(
+            number < len(hashes) for number in claimed
+        )
+        return hashes, whole
+
+    def chain(self) -> tuple[int, str]:
+        """Number and hash of the newest catalog segment that nothing contradicts."""
+
+        hashes, _ = self._chain()
+        return len(hashes) - 1, hashes[-1]
+
+    def has_gaps(self) -> bool:
+        return not self._chain()[1]
 
     def check_chain(self, in_bucket: set[str]) -> None:
         """Refuse to add to a chain that this machine or the bucket has wrong."""
 
-        if self.setting("broken"):
+        if self.has_gaps():
             raise ArchiveError("The archive's catalog has gaps. Nothing more is added.")
+        if self.segment_names("damaged"):
+            raise ArchiveError(
+                "A part of the archive's catalog failed its last check. "
+                "Nothing more is added."
+            )
         if in_bucket - self.segment_names():
             # Going on would start a second chain beside the one already there.
             raise ArchiveError(
@@ -885,14 +937,6 @@ class Catalog:
             raise ArchiveError(
                 "The bucket lacks catalog parts stored there earlier. "
                 "Nothing more is added."
-            )
-        newest = self.conn.execute(
-            "SELECT number, sha256 FROM segments WHERE state = 'stored' "
-            "ORDER BY number DESC LIMIT 1"
-        ).fetchone()
-        if self.chain() != (tuple(newest) if newest else (0, _GENESIS)):
-            raise ArchiveError(
-                "The local catalog contradicts itself. Run 'archive rebuild'."
             )
 
     def unlisted(self) -> list[dict]:
@@ -915,24 +959,29 @@ class Catalog:
         if not rows:
             return None
         number, previous = self.chain()
-        first = {"segment": number + 1, "previous": previous, "rows": len(rows)}
+        first = {
+            "format": FORMAT,
+            "segment": number + 1,
+            "previous": previous,
+            "rows": len(rows),
+        }
         segment = {
             "number": number + 1,
+            "previous": previous,
             "names": [row["name"] for row in rows],
             "lines": [json.dumps(line, sort_keys=True) for line in [first, *rows]],
         }
         self.set("pending", json.dumps(segment))
         return segment
 
-    def sending(self, name: str, number: int, sha256: str) -> None:
+    def sending(self, name: str, segment: dict, sha256: str) -> None:
         self.conn.execute(
-            "INSERT INTO segments VALUES (?, ?, ?, NULL, 'sending')",
-            (name, number, sha256),
+            "INSERT INTO segments VALUES (?, ?, ?, ?, NULL, 'sending')",
+            (name, segment["number"], segment["previous"], sha256),
         )
 
-    def listed(self, segment: dict, name: str, sha256: str, cipher: str) -> None:
+    def listed(self, segment: dict, name: str, cipher: str) -> None:
         self.conn.execute("BEGIN IMMEDIATE")
-        self.set("chain", f"{segment['number']} {sha256}")
         self.conn.execute("DELETE FROM settings WHERE key = 'pending'")
         self.conn.execute(
             "UPDATE segments SET state = 'stored', cipher_sha256 = ? WHERE name = ?",
@@ -950,6 +999,13 @@ class Catalog:
         )
         return {row["name"] for row in rows}
 
+    def object_sizes(self) -> dict[str, int]:
+        return dict(
+            self.conn.execute(
+                "SELECT name, cipher_size FROM objects WHERE state != 'uploading'"
+            ).fetchall()
+        )
+
     def names(self) -> list[str]:
         rows = self.conn.execute("SELECT name FROM objects WHERE state = 'verified'")
         return [row["name"] for row in rows]
@@ -961,6 +1017,47 @@ class Catalog:
             "UPDATE objects SET state = ? WHERE name = ?",
             ("verified" if passed else "failed", name),
         )
+
+    def part_checked(self, name: str, passed: bool) -> None:
+        self.conn.execute(
+            "UPDATE segments SET state = ? WHERE name = ?",
+            ("stored" if passed else "damaged", name),
+        )
+
+    def learn(self, parts: list[Segment], unreadable: list[str]) -> None:
+        """Add what a rebuild read to what this machine knew, and forget nothing."""
+
+        facts = {
+            row["name"]: row["sha256"]
+            for row in self.conn.execute("SELECT name, sha256 FROM segments")
+        }
+        # A part never changes. One that reads differently now was replaced.
+        replaced = [p.name for p in parts if facts.get(p.name) not in (None, p.sha256)]
+        for part in parts:
+            if part.name in replaced:
+                continue
+            self.conn.execute(
+                "INSERT OR REPLACE INTO segments VALUES (?, ?, ?, ?, ?, 'stored')",
+                (
+                    part.name,
+                    part.number,
+                    part.previous,
+                    part.sha256,
+                    part.cipher_sha256,
+                ),
+            )
+            for row in part.rows:
+                self.add_from_archive(row, part.name)
+        self.conn.executemany(
+            "INSERT INTO segments VALUES (?, NULL, NULL, NULL, NULL, 'set aside') "
+            "ON CONFLICT(name) DO UPDATE SET state = "
+            "CASE state WHEN 'stored' THEN 'damaged' ELSE state END",
+            [(name,) for name in [*unreadable, *replaced]],
+        )
+        pending = self.setting("pending")
+        if pending and json.loads(pending)["number"] <= self.chain()[0]:
+            # The bucket has that part, so what is still unlisted goes in the next.
+            self.conn.execute("DELETE FROM settings WHERE key = 'pending'")
 
     def add_from_archive(self, row: dict, segment: str) -> None:
         # The archive's catalog says what was stored then, not what is there now.
@@ -1165,7 +1262,7 @@ def publish_catalog(store: Store, catalog: Catalog, recipient: str) -> int:
         member = f"catalog-{segment['number']:06d}.jsonl"
         sha256 = hashlib.sha256(data).hexdigest()
         name = f"{CATALOG_PREFIX}{segment['number']:06d}-{secrets.token_hex(8)}"
-        catalog.sending(name, segment["number"], sha256)
+        catalog.sending(name, segment, sha256)
 
         def write(out: BinaryIO, member=member, data=data) -> None:
             with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
@@ -1176,7 +1273,7 @@ def publish_catalog(store: Store, catalog: Catalog, recipient: str) -> int:
         cipher, _ = _store_and_check(
             store, name, write, recipient, lambda want=want: want
         )
-        catalog.listed(segment, name, sha256, cipher)
+        catalog.listed(segment, name, cipher)
         total += len(segment["names"])
     return total
 
@@ -1289,7 +1386,9 @@ def verify(
     downloaded object and compares every file with the catalog. An object that
     fails is sent again by the next push. Until a good version replaces it, every
     later check tries it again and reports it again. The archive's own catalog
-    is always checked in full.
+    is always checked in full, and what a new machine could not learn from it is
+    reported too. Every failure is recorded at once, so a check that is stopped
+    keeps what it found.
     """
 
     _same_bucket(store, catalog)
@@ -1301,12 +1400,17 @@ def verify(
     ).fetchall()
     counts: Counter = Counter()
     good, again, bad = [], [], []
+
+    def fail(row: sqlite3.Row, reason: str) -> None:
+        catalog.checked(row["name"], False)
+        bad.append((row, reason))
+
     for row in rows:
         size = stored.pop(row["name"], None)
         if size == row["cipher_size"]:
             counts["listed"] += 1
         if size not in (None, row["cipher_size"]):
-            bad.append((row, "wrong size"))
+            fail(row, "wrong size")
         elif size is None or row["state"] == "failed":
             again.append(row)  # Ask for it by name before believing it is gone.
         else:
@@ -1321,14 +1425,12 @@ def verify(
             elif not _intact(store, row["name"], row["cipher_sha256"]):
                 raise IntegrityError("The stored object has changed.")
         except Missing:
-            bad.append((row, "missing"))
+            fail(row, "missing")
         except IntegrityError:
-            bad.append((row, "downloaded and different"))
+            fail(row, "downloaded and different")
         else:
             counts["opened and equal" if identity else "downloaded and equal"] += 1
             catalog.checked(row["name"], True)
-    for row, _ in bad:
-        catalog.checked(row["name"], False)
     for row, reason in bad:
         replaced = any(
             other["state"] == "verified" and _covers(other, json.loads(row["files"]))
@@ -1343,17 +1445,23 @@ def _verify_segments(
     store: Store, catalog: Catalog, identity: bytes | None, counts: Counter
 ) -> None:
     for part in catalog.conn.execute(
-        "SELECT * FROM segments WHERE state = 'stored'"
+        "SELECT * FROM segments WHERE state IN ('stored', 'damaged')"
     ).fetchall():
         try:
             same = _intact(store, part["name"], part["cipher_sha256"])
         except Missing:
-            counts["catalog parts missing"] += 1
-            continue
-        if same and identity:
-            read = _read_segment(store, part["name"], identity)
-            same = (read.number, read.sha256) == (part["number"], part["sha256"])
-        counts["catalog parts equal" if same else "catalog parts damaged"] += 1
+            found = "missing"
+        else:
+            if same and identity:
+                read = _read_segment(store, part["name"], identity)
+                same = (read.number, read.sha256) == (part["number"], part["sha256"])
+            found = "equal" if same else "damaged"
+        catalog.part_checked(part["name"], found == "equal")
+        counts[f"catalog parts {found}"] += 1
+    listed = {name for name, _ in store.sizes(CATALOG_PREFIX)}
+    counts["catalog parts unknown here"] = len(listed - catalog.segment_names())
+    counts["catalog gaps"] = int(catalog.has_gaps())
+    counts["not in the stored catalog yet"] = len(catalog.unlisted())
 
 
 # --- Recovery --------------------------------------------------------------
@@ -1406,8 +1514,9 @@ class Rebuilt:
     sessions: int
     head: str
     set_aside: int  # Parts this key does not open, or that are not catalog parts.
-    broken: bool  # Parts are missing or contradict each other.
+    broken: bool  # Parts are missing, damaged or contradict each other.
     missing: int = 0  # Known objects that the bucket does not list.
+    unnamed: int = 0  # Objects that no part names: cut-off uploads, or a lost part.
 
 
 @dataclass(frozen=True)
@@ -1428,6 +1537,8 @@ def _read_segment(store: Store, name: str, identity: bytes) -> Segment:
     if len(seen) != 1:
         raise ArchiveError("That is not a catalog part.")
     first, *rows = [json.loads(line) for line in kept.getvalue().splitlines()]
+    if first["format"] != FORMAT:
+        raise ArchiveError("Another version of Logpile wrote that catalog part.")
     if first["rows"] != len(rows) or any(set(row) != set(_ROW) for row in rows):
         raise ArchiveError("That is not a catalog part.")
     ((_, sha256),) = seen.values()
@@ -1443,70 +1554,62 @@ def rebuild_catalog(
 
     Everything readable is loaded, so one damaged or foreign object never
     stands between the owner and the rest. Gaps are reported, and stop later
-    uploads but not restores. A download that fails stops the rebuild, and
-    nothing here ever makes this machine forget a part it already knew.
+    uploads but not restores. What is read is added to what this machine knew.
+    A request that fails stops the rebuild and changes nothing.
     """
 
     _same_bucket(store, catalog)
-    chain: dict[int, set[tuple[str, str]]] = {}
     loaded: list[Segment] = []
     aside: list[str] = []
-    for name, _ in store.sizes(CATALOG_PREFIX):
+    listed = [name for name, _ in store.sizes(CATALOG_PREFIX)]
+    for name in listed:
         try:
-            part = _read_segment(store, name, identity)
+            loaded.append(_read_segment(store, name, identity))
         except TransferError:
             raise
         except (ArchiveError, ValueError, KeyError, TypeError):
             aside.append(name)
-            continue
-        chain.setdefault(part.number, set()).add((part.previous, part.sha256))
-        loaded.append(part)
     if aside and not loaded:
-        raise ArchiveError("This key opens none of the archive's catalog.")
-    links = [chain.get(number, set()) for number in range(1, max(chain, default=0) + 1)]
-    broken = any(len(link) != 1 for link in links)
-    hashes = [_GENESIS]
-    for link in [] if broken else links:
-        ((previous, sha256),) = link
-        broken = broken or previous != hashes[-1]
-        hashes.append(sha256)
-    # An unreadable part that could follow the newest readable one may be the
-    # rest of the chain, so adding to the chain here could split it.
-    broken = broken or any(_part_number(name) > max(chain, default=0) for name in aside)
-    known_number, known_sha256 = catalog.chain()
-    if known_number and known_sha256 not in {s for _, s in chain.get(known_number, ())}:
         raise ArchiveError(
-            "The bucket shows less than this machine already knows. Nothing changed."
+            "Nothing in the archive's catalog could be read with this key and "
+            "this version of Logpile."
         )
     if head is not None:
         number, _, start = head.strip().removeprefix("HEAD ").partition(" ")
         if not number.isdigit() or len(start) < 16:
             raise ArchiveError("--head is a number and at least 16 characters.")
-        known = {sha256 for _, sha256 in chain.get(int(number), ())}
-        if not any(sha256.startswith(start) for sha256 in known):
+        if not any(
+            part.number == int(number) and part.sha256.startswith(start)
+            for part in loaded
+        ):
             raise IntegrityError("The archive lacks the catalog part you noted.")
-    newest = f"{len(hashes) - 1} {hashes[-1]}"
-    catalog.conn.execute("BEGIN IMMEDIATE")
-    for part in loaded:
-        catalog.conn.execute(
-            "INSERT OR REPLACE INTO segments VALUES (?, ?, ?, ?, 'stored')",
-            (part.name, part.number, part.sha256, part.cipher_sha256),
-        )
-        for row in part.rows:
-            catalog.add_from_archive(row, part.name)
-    catalog.conn.executemany(
-        "INSERT OR REPLACE INTO segments VALUES (?, NULL, NULL, NULL, 'set aside')",
-        [(name,) for name in aside],
-    )
-    catalog.set("place", store.place)
-    catalog.set("chain", newest)
-    catalog.set("broken", "yes" if broken else "")
-    catalog.conn.execute("DELETE FROM settings WHERE key = 'pending'")
-    catalog.conn.execute("COMMIT")
-    sizes = {row["name"]: row["cipher_size"] for part in loaded for row in part.rows}
     there = dict(store.sizes(SESSION_PREFIX))
-    missing = sum(there.get(name) != size for name, size in sizes.items())
-    return Rebuilt(len(sizes), newest, len(aside), broken, missing)
+    catalog.conn.execute("BEGIN IMMEDIATE")
+    try:
+        catalog.learn(loaded, aside)
+        sizes = catalog.object_sizes()
+        missing = [name for name, size in sizes.items() if there.get(name) != size]
+        # Look again before calling these archived, whatever was seen earlier.
+        catalog.conn.executemany(
+            "UPDATE objects SET state = 'unchecked' "
+            "WHERE name = ? AND state = 'verified'",
+            [(name,) for name in missing],
+        )
+        catalog.set("place", store.place)
+        catalog.conn.execute("COMMIT")
+    except BaseException:
+        catalog.conn.execute("ROLLBACK")
+        raise
+    damaged = catalog.segment_names("damaged")
+    unseen = catalog.segment_names("stored") - set(listed)
+    return Rebuilt(
+        sessions=len(sizes),
+        head="{} {}".format(*catalog.chain()),
+        set_aside=len(aside),
+        broken=bool(damaged or unseen or catalog.has_gaps()),
+        missing=len(missing),
+        unnamed=len(there.keys() - sizes.keys()),
+    )
 
 
 def _part_number(name: str) -> int:
@@ -1540,6 +1643,9 @@ def restore_session(
     original = PurePosixPath(row["source_path"])
     records = {_safe_name(r["name"]): r for r in json.loads(row["files"])}
     if dest is not None:
+        # The owner chose this folder, so a link in its own path is followed
+        # (a Mac's /tmp is one). Below it, no link is.
+        dest = dest.resolve()
         dest.mkdir(parents=True, exist_ok=True)
         anchor = base = folder = dest
     elif row["home"] and original.is_relative_to(row["home"]):

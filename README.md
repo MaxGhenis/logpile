@@ -417,7 +417,11 @@ the bucket holds the sealed key and instructions for age, zstd and tar.
 
 `verify` checks every object's size, a random sample of contents (`--all` for
 all of them) and the archive's own catalog. An object that fails is reported
-every time until it passes again or `push` has replaced it.
+every time until it passes again or `push` has replaced it. A check fails too
+when a catalog part is missing, damaged or unknown to this machine. `push` then
+adds nothing until a later `verify` or `rebuild` finds the catalog whole, while
+restores go on working. Keep the HEAD line that `push` prints: only
+`rebuild --head` can show a new machine that the newest part was removed.
 
 Sizes, upload times and the number of sessions stay visible to the storage
 provider. A restore brings back bytes, times and ordinary permissions. Empty

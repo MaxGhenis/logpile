@@ -10,12 +10,15 @@ import shutil
 import sqlite3
 import subprocess
 import tarfile
+import tempfile
 import time
 import uuid
+from collections import Counter
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
-from hypothesis import given, settings
+from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
 from logpile import archive, archive_cli
@@ -560,12 +563,14 @@ def test_nothing_is_added_over_a_gap_or_a_contradiction(world):
     with pytest.raises(ArchiveError, match="lacks catalog parts"):
         world.push()
     world.store.objects[name] = part
-    head = world.catalog.setting("chain")
-    world.catalog.set("chain", "0 " + "0" * 64)
-    with pytest.raises(ArchiveError, match="contradicts"):
-        world.push()
+    for column, wrong in (("number", 0), ("number", 2), ("previous", "f" * 64)):
+        with world.catalog.conn as conn:
+            (right,) = conn.execute(f"SELECT {column} FROM segments").fetchone()
+            conn.execute(f"UPDATE segments SET {column} = ?", (wrong,))
+        with pytest.raises(ArchiveError, match="gaps"):
+            world.push()
+        world.catalog.conn.execute(f"UPDATE segments SET {column} = ?", (right,))
     assert world.store.objects == {**before, name: part}
-    world.catalog.set("chain", head)
     assert world.push().counts == {"already archived": 1, "uploaded": 1}
 
 
@@ -590,15 +595,113 @@ def test_a_failed_download_stops_a_rebuild_and_changes_nothing(world, tmp_path):
     # What this machine already knows is never forgotten.
     known = world.catalog.chain()
     world.store.sizes, real = (lambda prefix: iter(())), world.store.sizes
-    with pytest.raises(ArchiveError, match="already knows"):
-        archive.rebuild_catalog(world.store, world.catalog, world.key.identity)
+    assert archive.rebuild_catalog(
+        world.store, world.catalog, world.key.identity
+    ).broken
     assert world.catalog.chain() == known
     world.store.sizes = real
 
     # An unreadable newest part may be the rest of the chain.
+    good = world.store.objects[names[1]]
     world.store.objects[names[1]] = b"unreadable"
     found = archive.rebuild_catalog(world.store, fresh, world.key.identity)
     assert (found.set_aside, found.broken) == (1, True)
+    assert archive.verify(world.store, fresh, None)["catalog gaps"] == 1
+
+    # A listing that leaves that part out does not make the gap go away.
+    world.store.sizes = lambda prefix: (n for n in real(prefix) if n[0] != names[1])
+    assert archive.rebuild_catalog(world.store, fresh, world.key.identity).broken
+    world.store.sizes = real
+    fresh.set("checked_recipient", world.key.recipient)
+    world.catalog = fresh
+    with pytest.raises(ArchiveError, match="gaps"):
+        world.push()
+    world.store.objects[names[1]] = good
+    assert not archive.rebuild_catalog(world.store, fresh, world.key.identity).broken
+    assert world.push().counts == {"already archived": 2}
+
+
+def test_a_rebuild_that_fails_at_its_last_request_changes_nothing(world, tmp_path):
+    world.add()
+    world.push()
+    fresh, real = Catalog(tmp_path / "new.db"), world.store.sizes
+
+    def fail(prefix):
+        if prefix == archive.SESSION_PREFIX:
+            raise archive.TransferError("no reply")
+        return real(prefix)
+
+    world.store.sizes = fail
+    with pytest.raises(archive.TransferError):
+        archive.rebuild_catalog(world.store, fresh, world.key.identity)
+    assert fresh.chain()[0] == 0 and not fresh.segment_names()
+
+
+@pytest.mark.parametrize("damage", [b"unreadable", None])
+def test_known_catalog_damage_is_kept_and_stops_uploads(world, damage):
+    for index in range(2):
+        world.add(text=str(index))
+    world.push(catalog_every=1)
+    known = world.catalog.chain()
+    names = [n for n, _ in world.store.sizes(archive.CATALOG_PREFIX)]
+    good = world.store.objects[names[0]]
+    # Unreadable, or replaced by a different part that this key opens too.
+    world.store.objects[names[0]] = damage or world.store.objects[names[1]]
+    world.add(text="new")
+    for look in (
+        lambda: archive.verify(world.store, world.catalog, None),
+        lambda: archive.rebuild_catalog(world.store, world.catalog, world.key.identity),
+    ):
+        look()
+        assert world.catalog.chain() == known
+        with pytest.raises(ArchiveError, match="failed its last check"):
+            world.push()
+        counts = archive.verify(world.store, world.catalog, None, world.key.identity)
+        assert counts["catalog parts damaged"] == 1
+    world.store.objects[names[0]] = good
+    assert archive.verify(world.store, world.catalog, None)["catalog parts equal"] == 2
+    assert world.push().counts == {"already archived": 2, "uploaded": 1}
+
+
+def test_a_check_that_is_cut_off_keeps_what_it_found(world):
+    for index in range(2):
+        world.add(text=str(index))
+    world.push()
+    first, second = (
+        row["name"]
+        for row in world.catalog.conn.execute("SELECT name FROM objects ORDER BY rowid")
+    )
+    world.store.objects[first] = world.store.objects[first][:-5]
+
+    def fail(name, data):
+        if name == second:
+            raise OSError("reset")
+        return data
+
+    world.store.on_get = fail
+    with pytest.raises(OSError):
+        archive.verify(world.store, world.catalog, None)
+    world.store.on_get = lambda name, data: data
+    assert world.push().counts == {"already archived": 1, "uploaded": 1}
+
+
+def test_verify_never_passes_without_the_archives_whole_catalog(world, owner, tmp_path):
+    world.add()
+    owner("push")
+    assert owner("verify", "--all").exit_code == 0
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(archive_cli, "STATE", tmp_path / "empty")
+        result = owner("verify", "--all")
+        assert result.exit_code == 1 and "archive rebuild" in result.output
+
+
+def test_a_link_in_the_chosen_folders_own_path_is_followed(world, tmp_path):
+    session_id, _ = world.add()
+    world.push()
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    path = world.restore(session_id, dest=tmp_path / "link" / "new")
+    assert path.parent == (tmp_path / "real" / "new").resolve()
 
 
 @pytest.mark.parametrize("length", [64, 16, 8, 0])
@@ -644,6 +747,33 @@ def test_a_segment_whose_reply_was_lost_is_sent_again_unchanged(world, tmp_path)
     fresh = Catalog(tmp_path / "new.db")
     found = archive.rebuild_catalog(world.store, fresh, world.key.identity)
     assert (found.sessions, found.broken, found.set_aside) == (2, False, 0)
+
+
+def test_another_versions_catalog_is_refused_by_name(world, tmp_path, monkeypatch):
+    world.add()
+    monkeypatch.setattr(archive, "FORMAT", 0)
+    world.catalog = Catalog(tmp_path / "old.db")
+    world.catalog.set("checked_recipient", world.key.recipient)
+    world.push()
+    world.catalog.close()
+    monkeypatch.undo()
+    with pytest.raises(ArchiveError, match="another version"):
+        Catalog(tmp_path / "old.db")
+    fresh = Catalog(tmp_path / "new.db")
+    with pytest.raises(ArchiveError, match="this version"):
+        archive.rebuild_catalog(world.store, fresh, world.key.identity)
+    assert not fresh.segment_names()
+    # Another version's part after ours may continue the chain, so uploads stop.
+    ours = MemoryStore()
+    world.store, theirs = ours, world.store
+    world.catalog = fresh
+    monkeypatch.setenv("HOME", str(world.home))
+    fresh.set("checked_recipient", world.key.recipient)
+    world.push()
+    (part,) = [n for n, _ in theirs.sizes(archive.CATALOG_PREFIX)]
+    ours.objects[part.replace("000001", "000002")] = theirs.objects[part]
+    found = archive.rebuild_catalog(ours, fresh, world.key.identity)
+    assert found.broken and found.set_aside == 1 and found.sessions == 1
 
 
 def test_a_damaged_local_catalog_stops_everything(tmp_path):
@@ -799,6 +929,8 @@ def test_a_tampered_catalog_is_noticed(world, tmp_path, monkeypatch, attack):
     if attack == "tail":
         with pytest.raises(IntegrityError):
             archive.rebuild_catalog(world.store, fresh, world.key.identity, head)
+        found = archive.rebuild_catalog(world.store, fresh, world.key.identity)
+        assert (found.broken, found.unnamed) == (False, 1)
         return
     assert archive.rebuild_catalog(world.store, fresh, world.key.identity).broken
     states = fresh.conn.execute("SELECT DISTINCT state FROM objects").fetchall()
@@ -807,6 +939,276 @@ def test_a_tampered_catalog_is_noticed(world, tmp_path, monkeypatch, attack):
     fresh.set("checked_recipient", world.key.recipient)
     with pytest.raises(ArchiveError, match="gaps"):
         world.push()
+
+
+class Stopped(BaseException):
+    """The process was killed at this point."""
+
+
+class ShakyStore(MemoryStore):
+    """Fails on demand, and can lose, damage and give back what it holds."""
+
+    def __init__(self):
+        super().__init__()
+        self.countdown = None  # Requests left before one is cut off.
+        self.failure: type[BaseException] = Stopped
+        self.hidden: str | None = None  # Left out of the next listing.
+        self.originals: dict[str, bytes] = {}  # What was harmed, as it was.
+        self.noticed: set[str] = set()  # Harm the current machine has met.
+
+    def _request(self, then=lambda: None):
+        if self.countdown is not None:
+            self.countdown -= 1
+            if self.countdown < 0:
+                self.countdown = None
+                then()
+                raise self.failure("cut off")
+        then()
+
+    def put(self, name, body):
+        data = body.read()
+        # Half of the cut-off uploads arrive although no answer comes back.
+        arrives = len(data) % 2 or self.countdown != 0
+        self._request(lambda: self.objects.update({name: data} if arrives else {}))
+
+    def get(self, name):
+        self._request()
+        if name in self.originals:
+            self.noticed.add(name)
+        yield from super().get(name)
+
+    def sizes(self, prefix):
+        self._request()
+        hidden, self.hidden = self.hidden, None
+        yield from (item for item in super().sizes(prefix) if item[0] != hidden)
+
+    def harm(self, prefix, number, gone):
+        names = sorted(n for n in self.objects if n.startswith(prefix))
+        if names:
+            name = names[-1 - number % len(names)]
+            whole = self.originals.setdefault(name, self.objects.pop(name))
+            if not gone:
+                self.objects[name] = whole[:-1] + bytes([whole[-1] ^ 1])
+
+    def heal(self):
+        self.objects.update(self.originals)
+        self.originals.clear()
+        self.noticed.clear()
+
+    def as_if_healed(self, but=()):
+        """A steady copy in which only the harm in ``but`` is left."""
+        copy = MemoryStore()
+        kept = {n: data for n, data in self.originals.items() if n not in but}
+        copy.objects = {**self.objects, **kept}
+        return copy
+
+
+def without_encryption(patch):
+    """Swap age and zstd for a checksum, so thousands of runs take seconds."""
+
+    class Sealed(io.BytesIO):
+        def __init__(self, write_plain, recipients):
+            plain = archive._Kept()
+            write_plain(plain)
+            data = hashlib.sha256(plain.getvalue()).digest() + plain.getvalue()
+            super().__init__(data)
+            self.size, self.digest = len(data), hashlib.sha256(data).hexdigest()
+
+        def sha256(self):
+            return self.digest
+
+    @contextlib.contextmanager
+    def opened(chunks, identity):
+        data = b"".join(chunks)
+        good = hashlib.sha256(data[32:]).digest() == data[:32]
+
+        def received():
+            return hashlib.sha256(data).hexdigest(), len(data)
+
+        def finish():
+            if not good:
+                raise ArchiveError("cannot be opened")
+            return received()
+
+        yield io.BytesIO(data[32:] if good else b""), received, finish
+
+    patch.setattr(archive, "_Sealed", Sealed)
+    patch.setattr(archive, "_opened", opened)
+    key = OneTimeKey("made-up", b"made-up")
+    patch.setattr(OneTimeKey, "like", classmethod(lambda cls, recipient: key))
+    patch.setattr(archive, "recipient_of", lambda identity: "made-up")
+
+
+TROUBLE = st.lists(
+    st.tuples(
+        st.sampled_from(
+            [
+                *("add and push", "add and push", "add and push", "push", "verify"),
+                *("rebuild", "new machine", "other machine", "hide"),
+                *("cut off", "no answer", "no answer"),
+                *("harm a session", "harm the catalog", "harm the catalog", "heal"),
+            ]
+        ),
+        st.integers(0, 11),
+    ),
+    max_size=30,
+)
+
+
+@settings(max_examples=int(os.environ.get("TROUBLE_RUNS", "500")), deadline=None)
+@given(steps=TROUBLE)
+def test_no_order_of_trouble_makes_the_archive_claim_what_it_lacks(steps):
+    with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory() as td:
+        without_encryption(patch)
+        _live_through(Path(td), steps)
+
+
+def _live_through(root, steps):
+    """Take each step, and hold what the archive says against what is there."""
+
+    store, machines, units = ShakyStore(), [], []
+    rules = policy.Rules((), digest="made up")
+
+    def open_catalog(name):
+        found = Catalog(root / name)
+        found.conn.execute("PRAGMA synchronous = OFF")
+        found.conn.execute("PRAGMA journal_mode = MEMORY")
+        return found
+
+    def machine():
+        found = open_catalog(f"machine-{len(machines)}.db")
+        found.set("checked_recipient", "made-up")
+        # What each machine has met of the harm that is not healed yet.
+        machines.append((found, set()))
+        return machines[-1]
+
+    def add(text):
+        session_id = f"made-up-{len(units)}"
+        path = root / f"{session_id}.jsonl"
+        path.write_text(f"{session_id} {text}")
+        os.utime(path, ns=(OLD_NS, OLD_NS))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        facts = {"source": "claudecode", "source_path": str(path), "file_hash": digest}
+        units.append(policy.Unit(policy.IndexedSession(session_id, facts)))
+
+    def push(every):
+        result = archive.push(
+            store,
+            catalog,
+            policy.Selection(list(units), Counter(), rules, frozenset()),
+            "made-up",
+            settle_days=14,
+            still_allowed=lambda: True,
+            catalog_every=every,
+        )
+        return (
+            not result.stopped
+            and not result.unlisted
+            and set(result.counts) <= {"uploaded", "already archived"}
+        )
+
+    def verify(key):
+        counts = archive.verify(store, catalog, None, key)
+        return not any(counts[reason] for reason in archive_cli.BAD)
+
+    def restorable(bucket):
+        """What a new machine finds and brings back from this bucket."""
+        fresh, whole = open_catalog("fresh.db"), set()
+        found = archive.rebuild_catalog(bucket, fresh, b"made-up")
+        assert not found.broken
+        for (session_id,) in fresh.conn.execute("SELECT session_id FROM objects"):
+            for version in range(1, len(fresh.find(session_id)) + 1):
+                target = root / "restored"
+                with contextlib.suppress(ArchiveError):
+                    archive.restore_session(
+                        bucket,
+                        fresh,
+                        session_id,
+                        b"made-up",
+                        dest=target,
+                        version=version,
+                    )
+                    whole.add(session_id)
+                shutil.rmtree(target, ignore_errors=True)
+        fresh.close()
+        (root / "fresh.db").unlink()
+        return whole
+
+    catalog, store.noticed = machine()
+    # Once all harm is healed, one rebuild must be enough to go on.
+    ending = [("heal", 0), ("rebuild", 0), ("push", 0), ("verify", 1)]
+    for turn, (step, number) in enumerate([*steps, *ending]):
+        clean = False
+        steady = store.countdown is None and store.hidden is None
+        try:
+            if step == "add and push":
+                add(number)
+            if step.endswith("push"):
+                # Nothing can show a push that the bucket hides or has lost a
+                # last part this machine never knew. The HEAD line is for that.
+                store.hidden = None
+                last = max(map(archive._part_number, store.objects), default=0)
+                clean = not any(
+                    archive._part_number(name) > last
+                    for name in store.originals.keys()
+                    - store.objects.keys()
+                    - catalog.segment_names()
+                ) and push(1 + number % 3)
+            elif step == "verify":
+                clean = verify(b"made-up" if number % 2 else None)
+            elif step in ("rebuild", "new machine"):
+                if step == "new machine":
+                    catalog, store.noticed = machine()
+                # A rebuild that stops changes nothing, so it notices nothing.
+                noticed, store.noticed = store.noticed, set()
+                try:
+                    archive.rebuild_catalog(store, catalog, b"made-up")
+                    gone = store.originals.keys() - store.objects.keys()
+                    noticed |= gone & catalog.object_sizes().keys() | store.noticed
+                finally:
+                    store.noticed = noticed
+            elif step == "other machine":
+                catalog, store.noticed = machines[number % len(machines)]
+            elif step in ("cut off", "no answer"):
+                store.countdown = number
+                store.failure = Stopped if step == "cut off" else archive.TransferError
+            elif step == "hide":
+                names = sorted(n for n in store.objects if "/catalog/" in n)
+                store.hidden = names[number % len(names)] if names else None
+            elif step == "harm a session":
+                store.harm(archive.SESSION_PREFIX, number // 4, gone=bool(number % 2))
+            elif step == "harm the catalog":
+                store.harm(archive.CATALOG_PREFIX, number // 4, gone=bool(number % 2))
+            elif step == "heal":
+                for _, noticed in machines:
+                    noticed.clear()
+                store.heal()
+                store.countdown = store.hidden = None
+        except (ArchiveError, Stopped):
+            assert turn < len(steps), f"{step} still refused once all was healed"
+        if step not in ("cut off", "no answer"):
+            store.countdown = None
+
+        # Nothing ever starts a second chain beside the first.
+        healed, parts = store.as_if_healed(), {}
+        for name, data in healed.objects.items():
+            if name.startswith(archive.CATALOG_PREFIX):
+                parts.setdefault(archive._part_number(name), set()).add(data[32:])
+        assert all(len(contents) == 1 for contents in parts.values())
+        if turn >= len(steps) and step != "heal" and step != "rebuild":
+            assert clean, f"{step} still complains once all was healed"
+        if clean and steady:
+            # A check answers for the bucket as it is. A push answers for all
+            # but the harm that this machine has never met.
+            as_is = step == "verify"
+            left = store.originals if as_is else store.noticed
+            claimed = catalog.conn.execute(
+                "SELECT session_id FROM objects WHERE state = 'verified'"
+            )
+            claimed = {session_id for (session_id,) in claimed}
+            assert claimed <= restorable(store.as_if_healed(but=left))
+            assert as_is or claimed == {unit.main.session_id for unit in units}
+            event(f"{step} was clean with{'' if left else 'out'} harm left")
 
 
 def test_junk_in_the_catalog_does_not_block_recovery(world, tmp_path):
@@ -1092,6 +1494,32 @@ def test_push_stops_after_the_trial_until_the_owner_opened_an_object(world, owne
     assert rest.exit_code == 0 and "uploaded: 3" in rest.output, rest.output
     for text in secrets:
         assert text not in first.output + again.output + opened.output + rest.output
+
+
+def test_the_trial_limit_never_leaves_checked_sessions_unlisted(
+    world, owner, tmp_path, monkeypatch
+):
+    for index in range(3):
+        world.add(text=str(index))
+    real = archive.publish_catalog
+    calls = []
+
+    def stop(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(*args)
+
+    monkeypatch.setattr(archive, "publish_catalog", stop)
+    assert owner("push").exit_code == 1
+    monkeypatch.setattr(archive, "publish_catalog", real)
+    result = owner("verify")
+    assert result.exit_code == 1 and "not in the stored catalog yet: 2" in result.output
+    assert "verify --open" in owner("push").output
+    assert owner("verify").exit_code == 0
+    fresh = Catalog(tmp_path / "new.db")
+    found = archive.rebuild_catalog(world.store, fresh, world.key.identity)
+    assert found.sessions == 2
 
 
 def test_push_reports_a_session_it_could_not_read(world, owner, monkeypatch):
