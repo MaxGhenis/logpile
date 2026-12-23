@@ -380,6 +380,7 @@ def _shelved(conn, session_id):
         row[0]
         for row in conn.execute(
             "SELECT transcript_text FROM session_search_shelf "
+            "JOIN session_search_shelf_state USING (shelf_key) "
             "WHERE session_id = ? AND transcript_text IS NOT NULL ORDER BY id",
             (session_id,),
         )
@@ -1203,6 +1204,7 @@ class SearchBackfillTests(unittest.TestCase):
 
         # A transcript that comes back is indexed again.
         path.write_bytes(_line(_user("charlie returned")))
+        _set_revision(self.conn, "a", scan_transcript(path))
         stats = backfill_search_index(self.conn)
         self.assertEqual((stats.missing, stats.indexed), (0, 1))
         self.assertTrue(search_sessions(self.conn, "charlie returned"))
@@ -1231,17 +1233,96 @@ class SearchBackfillTests(unittest.TestCase):
         self.assertTrue(search_sessions(self.conn, "alpha first"))
         self.assertEqual(_shelved(self.conn, "a"), [])
 
+    def _reset(self):
+        set_meta(self.conn, "search_fts_generation", "0")
+        self.conn.commit()
+        migrate_db(self.conn)
+
+    def test_an_older_file_that_comes_back_replaces_nothing(self):
+        path = self._session("a", "alpha first")
+        backfill_search_index(self.conn)
+        first = path.read_bytes()
+        path.write_bytes(_line(_user("bravo second")))
+        second = scan_transcript(path)
+        _set_revision(self.conn, "a", second)
+        backfill_search_index(self.conn)
+        for prepare in (self._reset, lambda: None, self._reset):
+            prepare()
+            path.write_bytes(first)
+            stats = backfill_search_index(self.conn)
+            self.assertEqual((stats.missing, stats.errors), (1, 0))
+            self.assertTrue(search_sessions(self.conn, "bravo second"))
+            self.assertEqual(search_sessions(self.conn, "alpha first"), [])
+            path.unlink()
+            backfill_search_index(self.conn)
+            self.assertTrue(search_sessions(self.conn, "bravo second"))
+
+        # Once sync has recorded the older file as the session's, it is indexed.
+        path.write_bytes(first)
+        _index(self.conn, "a", path)
+        self.assertTrue(search_sessions(self.conn, "alpha first"))
+        self.assertEqual(search_sessions(self.conn, "bravo second"), [])
+
+    def test_a_file_that_grew_after_its_sync_waits_for_the_next(self):
+        path = self._session("a", "alpha first")
+        backfill_search_index(self.conn)
+        path.write_bytes(path.read_bytes() + _line(_user("bravo later")))
+        self.conn.execute("UPDATE sessions SET session_goal = 'renamed'")
+        self.assertEqual(backfill_search_index(self.conn).missing, 1)
+        for phrase in ("alpha first", "renamed"):
+            self.assertTrue(search_sessions(self.conn, phrase))
+        _index(self.conn, "a", path)
+        for phrase in ("alpha first", "bravo later", "renamed"):
+            self.assertTrue(search_sessions(self.conn, phrase))
+
+    def test_an_old_sixteen_character_hash_names_the_same_revision(self):
+        path = self._session("a", "alpha first")
+        backfill_search_index(self.conn)
+        self.conn.execute("UPDATE sessions SET file_hash = substr(file_hash, 1, 16)")
+        self.assertEqual(backfill_search_index(self.conn).indexed, 1)
+        self.conn.execute(
+            "UPDATE sessions SET file_hash = ?", (scan_transcript(path).sha256,)
+        )
+        path.unlink()
+        backfill_search_index(self.conn)
+        self.assertTrue(search_sessions(self.conn, "alpha first"))
+
+    def test_an_upgrade_distrusts_the_revision_an_old_error_recorded(self):
+        for session_id in ("other", "same"):
+            self._session(session_id, f"{session_id} needle")
+        backfill_search_index(self.conn)
+        path = self.root / "other.jsonl"
+        path.write_bytes(_line(_user("newer text")))
+        _set_revision(self.conn, "other", scan_transcript(path))
+        # What an older Logpile left after a failed read.
+        self.conn.execute(
+            "UPDATE session_search_state SET transcript_status = 'error', "
+            "last_error = 'busy', file_hash = (SELECT file_hash FROM sessions "
+            "WHERE sessions.session_id = session_search_state.session_id)"
+        )
+        set_meta(self.conn, "search_text_revisions_tracked", None)
+        self.conn.commit()
+        for session_id in ("other", "same"):
+            (self.root / f"{session_id}.jsonl").unlink()
+        for prepare in (lambda: migrate_db(self.conn), self._reset, self._reset):
+            prepare()
+            backfill_search_index(self.conn)
+            self.assertEqual(search_sessions(self.conn, "other needle"), [])
+            self.assertEqual(_shelved(self.conn, "other"), ["other needle"])
+            # Its checkpoint proves that this one's text is of that revision.
+            self.assertTrue(search_sessions(self.conn, "same needle"))
+
     def test_deleted_and_orphaned_sessions_leave_nothing_on_the_shelf(self):
         for session_id in ("a", "b"):
             self._session(session_id, f"{session_id} text").unlink()
             self.conn.execute(
-                "INSERT INTO session_search_shelf (session_id, field_label, "
+                "INSERT INTO session_search_shelf (shelf_key, field_label, "
                 "chunk_index, transcript_text) VALUES (?, 'transcript_user', 0, 'x')",
-                (session_id,),
+                (f"key {session_id}",),
             )
             self.conn.execute(
-                "INSERT INTO session_search_shelf_state VALUES (?, 'old')",
-                (session_id,),
+                "INSERT INTO session_search_shelf_state VALUES (?, ?, 'old')",
+                (f"key {session_id}", session_id),
             )
         self.conn.execute("DELETE FROM sessions WHERE session_id = 'a'")
         self.assertEqual(_shelved(self.conn, "a"), [])
@@ -1277,12 +1358,14 @@ RETENTION_STEPS = st.lists(
             "edit and lose",
             "lose",
             "return",
+            "older file",
             "retitle",
             "error",
             "publish",
             "unpublish",
             "reset",
             "stopped reset",
+            "index",
             "index",
             "index",
         ]
@@ -1292,14 +1375,14 @@ RETENTION_STEPS = st.lists(
 
 
 class TextRetentionPropertyTests(unittest.TestCase):
-    """Whatever happens to its file, a session's last indexed text survives.
+    """Whatever happens to its file, a session's text survives.
 
-    It is searchable exactly while it belongs to the session's current
-    revision, and it goes only when the session's own file is indexed again.
+    It is searchable exactly while it belongs to the session's recorded
+    revision, and it goes only when the file of that revision is indexed.
     """
 
     @settings(
-        max_examples=200,
+        max_examples=300,
         deadline=None,
         suppress_health_check=[HealthCheck.too_slow],
     )
@@ -1311,7 +1394,9 @@ class TextRetentionPropertyTests(unittest.TestCase):
     def _run(self, root, steps):
         conn = _connect()
         path = root / "a.jsonl"
-        revision, indexed = 0, None
+        revision = 0
+        # The text the index must still hold, by revision, and what it shows.
+        held, shown = {}, None
 
         def public():
             # A migration turns a public session without a review record back.
@@ -1321,23 +1406,36 @@ class TextRetentionPropertyTests(unittest.TestCase):
                 ).fetchone()
             )
 
+        def write(number):
+            path.write_bytes(_line(_user(f"needle revision{number}")))
+
         def edit():
-            path.write_bytes(_line(_user(f"needle revision{revision}")))
+            write(revision)
             _set_revision(
                 conn, "a", scan_transcript(path), reviewed_sha256=f"review{revision}"
             )
 
+        def redacted(number):
+            return f"redacted revision{number}"
+
         @contextlib.contextmanager
         def artifact(row, *, shared_dir):
-            yield io.StringIO(_line(_user(f"redacted {row['file_hash']}")).decode())
+            yield io.StringIO(_line(_user(redacted(revision))).decode())
 
         def index():
-            nonlocal indexed
+            nonlocal shown
             with mock.patch("logpile.publish.open_verified_public_artifact", artifact):
                 stats = backfill_search_index(conn, shared_dir=root)
             self.assertEqual(stats.errors, 0)
-            if path.exists() and not public():
-                indexed = revision
+            if public():
+                shown = redacted(revision)
+                held.setdefault(revision, shown)
+                return
+            own = f"needle revision{revision}"
+            if path.exists() and own in path.read_text():
+                held.clear()
+                held[revision] = own
+            shown = held.get(revision)
 
         def reset():
             set_meta(conn, "search_fts_generation", "0")
@@ -1364,6 +1462,8 @@ class TextRetentionPropertyTests(unittest.TestCase):
                 path.unlink(missing_ok=True)
             elif step == "return":
                 edit()
+            elif step == "older file":
+                write(max(0, revision - 1))
             elif step == "retitle":
                 conn.execute(
                     "UPDATE sessions SET session_goal = ?", (f"goal {number}",)
@@ -1392,17 +1492,17 @@ class TextRetentionPropertyTests(unittest.TestCase):
                 migrate_db(conn)
             elif step == "index":
                 index()
-            if indexed is not None:
-                self.assertIn(f"needle revision{indexed}", kept(), step)
+            self.assertLessEqual(set(held.values()), kept(), step)
 
         for number in range(revision + 1):
-            found = bool(search_sessions(conn, f"needle revision{number}"))
-            searchable = not public() and number == revision == indexed
-            self.assertEqual(found, searchable, number)
-        if path.exists() and not public():
-            self.assertEqual(_shelved(conn, "a"), [])
+            for text in (f"needle revision{number}", redacted(number)):
+                found = bool(search_sessions(conn, text))
+                self.assertEqual(found, text == shown, text)
         _assert_fts_consistent(conn)
-        event(f"file {'here' if path.exists() else 'gone'}, public {public()}")
+        event(
+            f"file {'here' if path.exists() else 'gone'}, public {public()}, "
+            f"{len(held)} revisions held"
+        )
 
 
 # Mutations applied through ordinary SQL, with every trigger intact.

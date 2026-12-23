@@ -563,18 +563,22 @@ CREATE TABLE IF NOT EXISTS session_search_state (
 -- and text of an older revision whose file is gone. No query reads it.
 CREATE TABLE IF NOT EXISTS session_search_shelf (
     id              INTEGER PRIMARY KEY,
-    session_id      TEXT NOT NULL,
+    shelf_key       TEXT NOT NULL,
     field_label     TEXT NOT NULL,
     chunk_index     INTEGER NOT NULL,
     structured_text TEXT,
     transcript_text TEXT,
-    UNIQUE (session_id, field_label, chunk_index)
+    UNIQUE (shelf_key, field_label, chunk_index)
 );
 
+-- One row per revision on the shelf; a session can have several.
 CREATE TABLE IF NOT EXISTS session_search_shelf_state (
-    session_id        TEXT PRIMARY KEY,
+    shelf_key         TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL,
     file_hash         TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_session_search_shelf_state_session
+    ON session_search_shelf_state(session_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS session_search_fts USING fts5(
     structured_text,
@@ -614,7 +618,11 @@ CREATE TRIGGER IF NOT EXISTS sessions_search_cleanup
 AFTER DELETE ON sessions BEGIN
     DELETE FROM session_search_documents WHERE session_id = old.session_id;
     DELETE FROM session_search_state WHERE session_id = old.session_id;
-    DELETE FROM session_search_shelf WHERE session_id = old.session_id;
+    DELETE FROM session_search_shelf
+    WHERE shelf_key = old.session_id OR shelf_key IN (
+        SELECT shelf_key FROM session_search_shelf_state
+        WHERE session_id = old.session_id
+    );
     DELETE FROM session_search_shelf_state WHERE session_id = old.session_id;
 END;
 
@@ -2714,9 +2722,13 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     # which can replace the sessions table and drop table-bound triggers.
     from .search import (  # search imports db
         ensure_search_checkpoint_columns,
+        forget_revisions_of_failed_rows,
         shelve_all_search_text,
     )
 
+    if get_meta(conn, "search_text_revisions_tracked") is None:
+        forget_revisions_of_failed_rows(conn)
+        set_meta(conn, "search_text_revisions_tracked", "1")
     search_generation = get_meta(conn, "search_fts_generation")
     reset_search_storage = not search_index_existed or search_generation != str(
         SEARCH_INDEX_VERSION

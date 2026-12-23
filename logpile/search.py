@@ -6,6 +6,7 @@ import hashlib
 import os
 import sqlite3
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -341,92 +342,168 @@ def _write_search_state(
 
 # A session's transcript text is in one of two places. Indexed text is
 # searchable and belongs to the revision in session_search_state. Shelved text
-# is not searchable and belongs to the revision in session_search_shelf_state.
-# Text is deleted only once the session's own file has been indexed again, or
-# with the session: the file may have moved to an archive or another disk, and
-# then this is the only copy that search can use.
+# is not searchable. The shelf can hold several revisions of a session, each
+# under its own key in session_search_shelf_state. Text is deleted only once
+# the session's own file has been indexed again, or with the session: the file
+# may have moved to an archive or another disk, and then this is the only copy
+# that search can use. A revision of NULL means nobody knows which it is.
 _NO_TEXT = object()
 _SHELVE_BATCH = 50
 
 
-def _text_revision(
-    conn: sqlite3.Connection, session_id: str, *, shelved: bool = False
-) -> Any:
-    """The file_hash a session's text was read from, or _NO_TEXT."""
-    documents, state = (
-        ("session_search_shelf", "session_search_shelf_state")
-        if shelved
-        else ("session_search_documents", "session_search_state")
-    )
+def _same_revision(first: str | None, second: str | None) -> bool:
+    """Compare two file hashes, one of which may be an old row's 16 characters."""
+    if first is None or second is None:
+        return first is second
+    short, long = sorted((first, second), key=len)
+    return short == long or (len(short) >= 16 and long.startswith(short))
+
+
+def _indexed_revision(conn: sqlite3.Connection, session_id: str) -> Any:
+    """The file_hash a session's indexed text was read from, or _NO_TEXT."""
     found = conn.execute(
-        f"""
-        SELECT st.file_hash FROM {state} AS st
-        WHERE st.session_id = ? AND EXISTS (
-            SELECT 1 FROM {documents} AS d
-            WHERE d.session_id = st.session_id AND d.transcript_text IS NOT NULL
+        """
+        SELECT (SELECT file_hash FROM session_search_state WHERE session_id = :id)
+        WHERE EXISTS (
+            SELECT 1 FROM session_search_documents
+            WHERE session_id = :id AND transcript_text IS NOT NULL
         )
         """,
-        (session_id,),
+        {"id": session_id},
     ).fetchone()
     return _NO_TEXT if found is None else found[0]
 
 
+def _shelved_revisions(conn: sqlite3.Connection, session_id: str) -> dict[str, Any]:
+    """The revisions of a session on the shelf, by the key their text is under."""
+    return {
+        key: file_hash
+        for key, file_hash in conn.execute(
+            """
+            SELECT st.shelf_key, st.file_hash FROM session_search_shelf_state AS st
+            WHERE st.session_id = ? AND EXISTS (
+                SELECT 1 FROM session_search_shelf AS d
+                WHERE d.shelf_key = st.shelf_key AND d.transcript_text IS NOT NULL
+            )
+            """,
+            (session_id,),
+        )
+    }
+
+
+def _shelf_key_for(conn: sqlite3.Connection, row: Any) -> str | None:
+    """Where the shelf has the text of the row's own revision, if it does."""
+    return next(
+        (
+            key
+            for key, file_hash in _shelved_revisions(conn, row["session_id"]).items()
+            if _same_revision(file_hash, row["file_hash"])
+        ),
+        None,
+    )
+
+
 def _discard_shelved_text(conn: sqlite3.Connection, session_id: str) -> None:
-    for table in ("session_search_shelf", "session_search_shelf_state"):
-        conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+    conn.execute(
+        """
+        DELETE FROM session_search_shelf WHERE shelf_key = :id OR shelf_key IN (
+            SELECT shelf_key FROM session_search_shelf_state WHERE session_id = :id
+        )
+        """,
+        {"id": session_id},
+    )
+    conn.execute(
+        "DELETE FROM session_search_shelf_state WHERE session_id = ?", (session_id,)
+    )
 
 
 def _shelve_text(conn: sqlite3.Connection, session_id: str) -> None:
     """Copy a session's indexed transcript text to the shelf.
 
-    The caller deletes the indexed documents. Text already on the shelf stays.
-    Indexing a session's own file clears its shelf, so text indexed since then
-    can only come from a reviewed public artifact, which may hold less.
+    The caller deletes the indexed documents. If the shelf has that revision,
+    its copy stays. Indexing a session's own file clears its shelf, so text
+    indexed since then can only come from a reviewed public artifact, which may
+    hold less.
     """
-    revision = _text_revision(conn, session_id)
-    if (
-        revision is _NO_TEXT
-        or _text_revision(conn, session_id, shelved=True) is not _NO_TEXT
+    revision = _indexed_revision(conn, session_id)
+    if revision is _NO_TEXT:
+        return
+    if revision is not None and any(
+        _same_revision(revision, shelved)
+        for shelved in _shelved_revisions(conn, session_id).values()
     ):
         return
-    _discard_shelved_text(conn, session_id)
+    key = f"{session_id} {uuid.uuid4().hex}"
     conn.execute(
         """
         INSERT INTO session_search_shelf (
-            session_id, field_label, chunk_index, transcript_text
+            shelf_key, field_label, chunk_index, transcript_text
         )
-        SELECT session_id, field_label, chunk_index, transcript_text
+        SELECT ?, field_label, chunk_index, transcript_text
         FROM session_search_documents
         WHERE session_id = ? AND transcript_text IS NOT NULL
         ORDER BY id
         """,
-        (session_id,),
+        (key, session_id),
     )
     conn.execute(
-        "INSERT INTO session_search_shelf_state (session_id, file_hash) VALUES (?, ?)",
-        (session_id, revision),
+        "INSERT INTO session_search_shelf_state (shelf_key, session_id, file_hash) "
+        "VALUES (?, ?, ?)",
+        (key, session_id, revision),
     )
 
 
 def _unshelve_text(conn: sqlite3.Connection, row: Any) -> None:
-    """Index the shelved text again if it belongs to the row's revision."""
-    session_id = row["session_id"]
-    revision = _text_revision(conn, session_id, shelved=True)
-    if revision is not _NO_TEXT and revision != row["file_hash"]:
+    """Index the text of the row's own revision again, if the shelf has it."""
+    key = _shelf_key_for(conn, row)
+    if key is None:
         return
     conn.execute(
         """
         INSERT INTO session_search_documents (
             session_id, field_label, chunk_index, transcript_text
         )
-        SELECT session_id, field_label, chunk_index, transcript_text
+        SELECT ?, field_label, chunk_index, transcript_text
         FROM session_search_shelf
-        WHERE session_id = ? AND transcript_text IS NOT NULL
+        WHERE shelf_key = ? AND transcript_text IS NOT NULL
         ORDER BY id
         """,
-        (session_id,),
+        (row["session_id"], key),
     )
-    _discard_shelved_text(conn, session_id)
+    for table in ("session_search_shelf", "session_search_shelf_state"):
+        conn.execute(f"DELETE FROM {table} WHERE shelf_key = ?", (key,))
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def forget_revisions_of_failed_rows(conn: sqlite3.Connection) -> None:
+    """Mark text as of unknown revision where an older Logpile lost track of it.
+
+    A failed read used to record the new file_hash beside the old text. Only a
+    checkpoint that ends at that very hash shows that the text belongs to it.
+    """
+    columns = _columns(conn, "session_search_state")
+    if not {"file_hash", "last_error"} <= columns or not _columns(
+        conn, "session_search_documents"
+    ):
+        return
+    proven = (
+        "transcript_prefix_sha256 IS NOT NULL AND transcript_prefix_sha256 = file_hash"
+        if "transcript_prefix_sha256" in columns
+        else "0"
+    )
+    conn.execute(
+        f"""
+        UPDATE session_search_state SET file_hash = NULL
+        WHERE last_error IS NOT NULL AND NOT ({proven}) AND EXISTS (
+            SELECT 1 FROM session_search_documents AS d
+            WHERE d.session_id = session_search_state.session_id
+              AND d.transcript_text IS NOT NULL
+        )
+        """
+    )
 
 
 def shelve_all_search_text(conn: sqlite3.Connection) -> None:
@@ -436,42 +513,44 @@ def shelve_all_search_text(conn: sqlite3.Connection) -> None:
     the search triggers. Every step here is committed on its own, so a reset
     that is stopped anywhere carries on when it runs again.
     """
-
-    def columns(table: str) -> set[str]:
-        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-
     if not (
         {"id", "session_id", "field_label", "chunk_index", "transcript_text"}
-        <= columns("session_search_documents")
-        and {"session_id", "file_hash"} <= columns("session_search_state")
+        <= _columns(conn, "session_search_documents")
+        and {"session_id", "file_hash"} <= _columns(conn, "session_search_state")
     ):
         return
     if (
-        "transcript_text" not in columns("session_search_shelf")
+        "shelf_key" not in _columns(conn, "session_search_shelf")
         or conn.execute("SELECT 1 FROM session_search_shelf LIMIT 1").fetchone() is None
     ):
-        # Nothing to merge with, so the old table becomes the shelf. That
-        # copies no text, however large the index is.
+        # Nothing to merge with, so the old table becomes the shelf, with each
+        # session's id as its key. That copies no text, however large it is.
         conn.executescript(
             """
             BEGIN IMMEDIATE;
             DROP TABLE IF EXISTS session_search_shelf;
             DROP TABLE IF EXISTS session_search_shelf_state;
             CREATE TABLE session_search_shelf_state (
-                session_id        TEXT PRIMARY KEY,
+                shelf_key         TEXT PRIMARY KEY,
+                session_id        TEXT NOT NULL,
                 file_hash         TEXT
             );
             INSERT INTO session_search_shelf_state
-                SELECT session_id, file_hash FROM session_search_state;
+                SELECT session_id, session_id, file_hash FROM session_search_state;
             DROP INDEX IF EXISTS idx_session_search_documents_session;
             ALTER TABLE session_search_documents RENAME TO session_search_shelf;
+            ALTER TABLE session_search_shelf RENAME COLUMN session_id TO shelf_key;
             DROP TABLE session_search_state;
             COMMIT;
             """
         )
         return
     session_ids = [
-        row[0] for row in conn.execute("SELECT session_id FROM session_search_state")
+        row[0]
+        for row in conn.execute(
+            "SELECT session_id FROM session_search_state "
+            "UNION SELECT session_id FROM session_search_documents"
+        )
     ]
     for start in range(0, len(session_ids), _SHELVE_BATCH):
         for session_id in session_ids[start : start + _SHELVE_BATCH]:
@@ -603,8 +682,9 @@ def _replace_session_search_documents(
     try:
         stays = (
             transcript_source is None
-            and _text_revision(conn, session_id) == row["file_hash"]
-            and _text_revision(conn, session_id, shelved=True) != row["file_hash"]
+            and _indexed_revision(conn, session_id) is not _NO_TEXT
+            and _same_revision(_indexed_revision(conn, session_id), row["file_hash"])
+            and _shelf_key_for(conn, row) is None
         )
         if not (stays or from_own_file):
             _shelve_text(conn, session_id)
@@ -851,8 +931,14 @@ def update_session_search_index(
         return _update_session_search_documents(conn, row, handle=handle, scan=scan)
 
 
-def _index_backfill_transcript(conn: sqlite3.Connection, row: Any, path: Path) -> None:
-    """Scan ``path`` and index exactly the scanned bytes, resuming if able."""
+def _index_backfill_transcript(conn: sqlite3.Connection, row: Any, path: Path) -> bool:
+    """Scan ``path`` and index exactly the scanned bytes, resuming if able.
+
+    Returns False, with nothing changed, when the file is not the session's
+    recorded revision: a disk can come back with an older copy, and the text it
+    would replace may be the only one of the newer. Sync indexes such a file
+    once it has recorded it.
+    """
     with open(path, "rb") as handle:
         opened = os.fstat(handle.fileno())
         scan = scan_transcript(
@@ -864,7 +950,10 @@ def _index_backfill_transcript(conn: sqlite3.Connection, row: Any, path: Path) -
             raise SearchTranscriptReadError(
                 f"Transcript replaced while indexing: {path}"
             )
+        if row["file_hash"] and not _same_revision(row["file_hash"], scan.sha256):
+            return False
         _update_session_search_documents(conn, row, handle=handle, scan=scan)
+    return True
 
 
 def _record_search_error(
@@ -1303,24 +1392,27 @@ class _BackfillRun:
             return
 
         path = _transcript_path(row)
-        if path is None:
-            self.missing += 1
-            replace_session_search_index(
-                conn,
-                row["session_id"],
-                transcript_path=None,
-                transcript_status="missing",
-                last_error="No readable source_path or shared_path",
-            )
-            return
-        try:
-            _index_backfill_transcript(conn, row, path)
-        except (OSError, SearchTranscriptReadError) as exc:
-            self.errors += 1
-            _record_search_error(conn, row, status="error", error=str(exc))
-        else:
-            self.indexed += 1
-            self.indexed_bytes += max(0, int(row["file_size"] or 0))
+        reason = "No readable source_path or shared_path"
+        if path is not None:
+            try:
+                indexed = _index_backfill_transcript(conn, row, path)
+            except (OSError, SearchTranscriptReadError) as exc:
+                self.errors += 1
+                _record_search_error(conn, row, status="error", error=str(exc))
+                return
+            if indexed:
+                self.indexed += 1
+                self.indexed_bytes += max(0, int(row["file_size"] or 0))
+                return
+            reason = "The file at its path is not the session's recorded revision"
+        self.missing += 1
+        replace_session_search_index(
+            conn,
+            row["session_id"],
+            transcript_path=None,
+            transcript_status="missing",
+            last_error=reason,
+        )
 
 
 def backfill_search_index(
