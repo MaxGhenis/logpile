@@ -206,7 +206,8 @@ def snapshot(folder):
 
 
 def test_round_trip_restores_every_byte_time_and_mode(world):
-    big = random.Random(1).randbytes(3_000_000).replace(b"\0", b"\1")
+    big = random.Random(1).randbytes(3_000_000)
+    big = big.translate(bytes(range(256)), b"\0~")  # Neither binary nor a home path.
     session_id, path = world.add(side=[*SIDE, ("tool-results/big.bin", big)])
     path.chmod(0o640)
     before = snapshot(world.home)
@@ -912,6 +913,7 @@ def test_one_excluded_session_keeps_its_whole_family_home(parents, bad):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(policy, "load_sessions", lambda conn: rows)
         patch.setattr(policy, "touched_paths", lambda conn, session_id: [])
+        patch.setattr(policy, "used_tools", lambda conn, session_id: set())
         chosen = policy.select(None, rules)
     assert {unit.main.session_id for unit in chosen.allowed} == expected
 

@@ -453,6 +453,9 @@ def _opened(chunks: Iterable[bytes], identity: bytes) -> Iterator[tuple]:
 
     try:
         yield zstd.stdout, received, finish
+    except ArchiveError:
+        received()  # If the download failed, say that instead.
+        raise
     finally:
         for process in (age, zstd):
             if process.poll() is None:
@@ -1371,8 +1374,6 @@ def _open_archived(
         try:
             seen = _read_members(plain, sink)
             finish()
-        except TransferError:
-            raise
         except ArchiveError:
             if received()[0] == row["cipher_sha256"]:
                 raise
