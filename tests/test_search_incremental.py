@@ -1263,17 +1263,75 @@ class SearchBackfillTests(unittest.TestCase):
         self.assertTrue(search_sessions(self.conn, "alpha first"))
         self.assertEqual(search_sessions(self.conn, "bravo second"), [])
 
-    def test_a_file_that_grew_after_its_sync_waits_for_the_next(self):
+    def test_a_file_that_grew_since_its_sync_is_indexed_as_it_was_recorded(self):
         path = self._session("a", "alpha first")
-        backfill_search_index(self.conn)
         path.write_bytes(path.read_bytes() + _line(_user("bravo later")))
-        self.conn.execute("UPDATE sessions SET session_goal = 'renamed'")
-        self.assertEqual(backfill_search_index(self.conn).missing, 1)
-        for phrase in ("alpha first", "renamed"):
-            self.assertTrue(search_sessions(self.conn, phrase))
+        for goal in ("named", "renamed"):  # Before and after its first index.
+            self.conn.execute("UPDATE sessions SET session_goal = ?", (goal,))
+            stats = backfill_search_index(self.conn)
+            self.assertEqual((stats.indexed, stats.missing), (1, 0))
+            for phrase in ("alpha first", goal):
+                self.assertTrue(search_sessions(self.conn, phrase))
+            self.assertEqual(search_sessions(self.conn, "bravo later"), [])
+            self.assertTrue(_is_current(self.conn, "a"))
         _index(self.conn, "a", path)
         for phrase in ("alpha first", "bravo later", "renamed"):
             self.assertTrue(search_sessions(self.conn, phrase))
+
+    def test_a_wrong_recorded_size_does_not_hide_the_recorded_revision(self):
+        for name, size in (("a", None), ("b", 3), ("c", 9999)):
+            self._session(name, f"{name} needle")
+            self.conn.execute(
+                "UPDATE sessions SET file_size = ? WHERE session_id = ?", (size, name)
+            )
+        self.assertEqual(backfill_search_index(self.conn).indexed, 3)
+        for name in ("a", "b", "c"):
+            self.assertTrue(search_sessions(self.conn, f"{name} needle"))
+
+    def test_a_stale_copy_does_not_hide_the_source(self):
+        path = self._session("a", "alpha recorded")
+        stale = self.root / "stale.jsonl"
+        stale.write_bytes(_line(_user("bravo stale")))
+        self.conn.execute("UPDATE sessions SET shared_path = ?", (str(stale),))
+        self.assertEqual(backfill_search_index(self.conn).indexed, 1)
+        self.assertTrue(search_sessions(self.conn, "alpha recorded"))
+        self.assertEqual(search_sessions(self.conn, "bravo stale"), [])
+
+        # Nor does one that cannot be read.
+        self._reset()
+        real = search.scan_transcript
+
+        def scan(path, **options):
+            if path == stale:
+                raise OSError("busy")
+            return real(path, **options)
+
+        with mock.patch.object(search, "scan_transcript", scan):
+            stats = backfill_search_index(self.conn)
+        self.assertEqual((stats.indexed, stats.errors), (1, 0))
+        self.assertTrue(search_sessions(self.conn, "alpha recorded"))
+        self.assertTrue(path.exists())
+
+    def test_a_session_without_a_hash_keeps_the_text_it_has(self):
+        path = self._session("a", "alpha first")
+        older = path.read_bytes()
+        path.write_bytes(_line(_user("bravo second")))
+        self.conn.execute("UPDATE sessions SET file_hash = NULL, file_size = NULL")
+        self.assertEqual(backfill_search_index(self.conn).indexed, 1)
+        path.write_bytes(older)
+        for prepare in (
+            self._reset,
+            lambda: self.conn.execute("UPDATE sessions SET session_goal = 'renamed'"),
+            self._reset,
+        ):
+            prepare()
+            backfill_search_index(self.conn)
+            self.assertTrue(search_sessions(self.conn, "bravo second"))
+            self.assertEqual(search_sessions(self.conn, "alpha first"), [])
+            self.assertEqual(backfill_search_index(self.conn).scanned, 0)
+        _index(self.conn, "a", path)
+        self.assertTrue(search_sessions(self.conn, "alpha first"))
+        self.assertEqual(search_sessions(self.conn, "bravo second"), [])
 
     def test_an_old_sixteen_character_hash_names_the_same_revision(self):
         path = self._session("a", "alpha first")
@@ -1290,9 +1348,14 @@ class SearchBackfillTests(unittest.TestCase):
     def test_an_upgrade_distrusts_the_revision_an_old_error_recorded(self):
         for session_id in ("other", "same"):
             self._session(session_id, f"{session_id} needle")
+        # A last line without its end is indexed past the checkpoint, so even a
+        # checkpoint that matches the new hash proves nothing about the text.
+        with (self.root / "other.jsonl").open("ab") as handle:
+            handle.write(_line(_user("other tail")).rstrip())
+        _set_revision(self.conn, "other", scan_transcript(self.root / "other.jsonl"))
         backfill_search_index(self.conn)
         path = self.root / "other.jsonl"
-        path.write_bytes(_line(_user("newer text")))
+        path.write_bytes(_line(_user("other needle")))
         _set_revision(self.conn, "other", scan_transcript(path))
         # What an older Logpile left after a failed read.
         self.conn.execute(
@@ -1302,14 +1365,15 @@ class SearchBackfillTests(unittest.TestCase):
         )
         set_meta(self.conn, "search_text_revisions_tracked", None)
         self.conn.commit()
-        for session_id in ("other", "same"):
-            (self.root / f"{session_id}.jsonl").unlink()
+        path.unlink()
         for prepare in (lambda: migrate_db(self.conn), self._reset, self._reset):
             prepare()
             backfill_search_index(self.conn)
-            self.assertEqual(search_sessions(self.conn, "other needle"), [])
-            self.assertEqual(_shelved(self.conn, "other"), ["other needle"])
-            # Its checkpoint proves that this one's text is of that revision.
+            self.assertEqual(search_sessions(self.conn, "other tail"), [])
+            self.assertEqual(
+                _shelved(self.conn, "other"), ["other needle", "other tail"]
+            )
+            # This one's file is still there to read again.
             self.assertTrue(search_sessions(self.conn, "same needle"))
 
     def test_deleted_and_orphaned_sessions_leave_nothing_on_the_shelf(self):
@@ -1359,6 +1423,7 @@ RETENTION_STEPS = st.lists(
             "lose",
             "return",
             "older file",
+            "grow",
             "retitle",
             "error",
             "publish",
@@ -1464,6 +1529,9 @@ class TextRetentionPropertyTests(unittest.TestCase):
                 edit()
             elif step == "older file":
                 write(max(0, revision - 1))
+            elif step == "grow" and path.exists():
+                with path.open("ab") as handle:
+                    handle.write(_line(_user("not recorded yet")))
             elif step == "retitle":
                 conn.execute(
                     "UPDATE sessions SET session_goal = ?", (f"goal {number}",)
@@ -1495,7 +1563,11 @@ class TextRetentionPropertyTests(unittest.TestCase):
             self.assertLessEqual(set(held.values()), kept(), step)
 
         for number in range(revision + 1):
-            for text in (f"needle revision{number}", redacted(number)):
+            for text in (
+                f"needle revision{number}",
+                redacted(number),
+                "not recorded yet",
+            ):
                 found = bool(search_sessions(conn, text))
                 self.assertEqual(found, text == shown, text)
         _assert_fts_consistent(conn)

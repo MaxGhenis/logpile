@@ -55,9 +55,12 @@ def _last_terminator_end(chunk: bytes) -> int:
 
 
 def scan_transcript(
-    path: Path, *, prefix_offsets: Iterable[int | None] = ()
+    path: Path,
+    *,
+    prefix_offsets: Iterable[int | None] = (),
+    limit: int | None = None,
 ) -> TranscriptScan:
-    """Hash exactly the bytes present at open time.
+    """Hash exactly the bytes present at open time, or the first ``limit``.
 
     The size is taken from ``fstat`` on the open descriptor, and the read
     stops there even if the writer appends meanwhile, so ``sha256`` always
@@ -70,7 +73,7 @@ def scan_transcript(
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise OSError(errno.EINVAL, f"not a regular file: {path}")
-        size = info.st_size
+        size = info.st_size if limit is None else min(info.st_size, limit)
         whole = hashlib.sha256()
         prefixes: dict[int, str] = {}
         if wanted and wanted[0] == 0:

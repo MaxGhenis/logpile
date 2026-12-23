@@ -481,23 +481,17 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
 def forget_revisions_of_failed_rows(conn: sqlite3.Connection) -> None:
     """Mark text as of unknown revision where an older Logpile lost track of it.
 
-    A failed read used to record the new file_hash beside the old text. Only a
-    checkpoint that ends at that very hash shows that the text belongs to it.
+    A failed read used to record the new file_hash beside the old text, and
+    nothing in such a row shows which of the two the text belongs to.
     """
-    columns = _columns(conn, "session_search_state")
-    if not {"file_hash", "last_error"} <= columns or not _columns(
-        conn, "session_search_documents"
-    ):
+    if not {"file_hash", "last_error"} <= _columns(
+        conn, "session_search_state"
+    ) or not _columns(conn, "session_search_documents"):
         return
-    proven = (
-        "transcript_prefix_sha256 IS NOT NULL AND transcript_prefix_sha256 = file_hash"
-        if "transcript_prefix_sha256" in columns
-        else "0"
-    )
     conn.execute(
-        f"""
+        """
         UPDATE session_search_state SET file_hash = NULL
-        WHERE last_error IS NOT NULL AND NOT ({proven}) AND EXISTS (
+        WHERE last_error IS NOT NULL AND EXISTS (
             SELECT 1 FROM session_search_documents AS d
             WHERE d.session_id = session_search_state.session_id
               AND d.transcript_text IS NOT NULL
@@ -932,28 +926,41 @@ def update_session_search_index(
 
 
 def _index_backfill_transcript(conn: sqlite3.Connection, row: Any, path: Path) -> bool:
-    """Scan ``path`` and index exactly the scanned bytes, resuming if able.
+    """Index exactly the session's recorded revision from ``path``, if it is there.
 
-    Returns False, with nothing changed, when the file is not the session's
-    recorded revision: a disk can come back with an older copy, and the text it
-    would replace may be the only one of the newer. Sync indexes such a file
-    once it has recorded it.
+    A live transcript may have grown since sync recorded it, so only the
+    recorded number of bytes is read. Returns False, with nothing changed, when
+    those are not the recorded ones: a disk can come back with an older copy,
+    and the text it would replace may be the only one of the newer. Sync
+    indexes such a file once it has recorded it.
     """
-    with open(path, "rb") as handle:
-        opened = os.fstat(handle.fileno())
-        scan = scan_transcript(
-            path, prefix_offsets=[_value(row, "indexed_transcript_offset")]
-        )
-        # Read through the descriptor opened before the scan; if the path was
-        # swapped in between, the scanned bytes are not the ones we hold.
-        if (scan.dev, scan.ino) != (opened.st_dev, opened.st_ino):
-            raise SearchTranscriptReadError(
-                f"Transcript replaced while indexing: {path}"
+    size = row["file_size"] if row["file_hash"] else None
+    for limit in dict.fromkeys((size, None)):  # An old row's size may be wrong.
+        with open(path, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            scan = scan_transcript(
+                path,
+                prefix_offsets=[_value(row, "indexed_transcript_offset")],
+                limit=limit,
             )
-        if row["file_hash"] and not _same_revision(row["file_hash"], scan.sha256):
-            return False
-        _update_session_search_documents(conn, row, handle=handle, scan=scan)
-    return True
+            # Read through the descriptor opened before the scan; if the path
+            # was swapped in between, the scanned bytes are not the ones we hold.
+            if (scan.dev, scan.ino) != (opened.st_dev, opened.st_ino):
+                raise SearchTranscriptReadError(
+                    f"Transcript replaced while indexing: {path}"
+                )
+            if not row["file_hash"] or _same_revision(row["file_hash"], scan.sha256):
+                _update_session_search_documents(conn, row, handle=handle, scan=scan)
+                return True
+    return False
+
+
+def _holds_unverifiable_text(conn: sqlite3.Connection, row: Any) -> bool:
+    """Whether a session without a recorded hash has text no file can be checked for."""
+    return not row["file_hash"] and (
+        _indexed_revision(conn, row["session_id"]) is not _NO_TEXT
+        or _shelf_key_for(conn, row) is not None
+    )
 
 
 def _record_search_error(
@@ -995,18 +1002,20 @@ def _record_search_error(
     )
 
 
-def _transcript_path(row: Any) -> Path | None:
+def _transcript_paths(row: Any) -> list[Path]:
+    """The session's readable files: Logpile's own copy first, then the source."""
+    paths: list[Path] = []
     for column in ("shared_path", "source_path"):
         raw_path = _value(row, column)
         if not raw_path:
             continue
         path = Path(str(raw_path))
         try:
-            if path.is_file():
-                return path
+            if path.is_file() and path not in paths:
+                paths.append(path)
         except OSError:
             continue
-    return None
+    return paths
 
 
 def _is_settled_without_file(row: Any) -> bool:
@@ -1021,7 +1030,7 @@ def _is_settled_without_file(row: Any) -> bool:
         and _value(row, "indexed_search_version") == SEARCH_INDEX_VERSION
         and _value(row, "indexed_file_hash") == _value(row, "file_hash")
         and _value(row, "indexed_metadata_hash") == search_metadata_hash(row)
-        and _transcript_path(row) is None
+        and not _transcript_paths(row)
     )
 
 
@@ -1391,27 +1400,45 @@ class _BackfillRun:
                 self.indexed_bytes += max(0, int(row["file_size"] or 0))
             return
 
-        path = _transcript_path(row)
-        reason = "No readable source_path or shared_path"
-        if path is not None:
+        if _holds_unverifiable_text(conn, row):
+            # The file may be an older copy, and nothing recorded can tell. The
+            # text stays until sync has recorded the file, and then indexes it.
+            replace_session_search_index(
+                conn,
+                row["session_id"],
+                transcript_path=None,
+                transcript_status="complete",
+            )
+            self.indexed += 1
+            return
+
+        paths = _transcript_paths(row)
+        failure: Exception | None = None
+        for path in paths:
             try:
                 indexed = _index_backfill_transcript(conn, row, path)
             except (OSError, SearchTranscriptReadError) as exc:
-                self.errors += 1
-                _record_search_error(conn, row, status="error", error=str(exc))
-                return
+                failure = failure or exc
+                continue
             if indexed:
                 self.indexed += 1
                 self.indexed_bytes += max(0, int(row["file_size"] or 0))
                 return
-            reason = "The file at its path is not the session's recorded revision"
+        if failure is not None:
+            self.errors += 1
+            _record_search_error(conn, row, status="error", error=str(failure))
+            return
         self.missing += 1
         replace_session_search_index(
             conn,
             row["session_id"],
             transcript_path=None,
             transcript_status="missing",
-            last_error=reason,
+            last_error=(
+                "No file at its paths is the session's recorded revision"
+                if paths
+                else "No readable source_path or shared_path"
+            ),
         )
 
 
