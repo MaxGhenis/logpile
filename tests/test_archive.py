@@ -1619,6 +1619,18 @@ def test_a_folder_is_judged_the_same_wherever_the_text_is_cut(
     assert policy.scan(rules, frozenset(), pieces) == policy.UNSURE
 
 
+def test_a_folder_broken_off_by_the_end_of_the_text_is_unsure(world):
+    rules = policy.load_rules(world.policy)
+    folder = json.dumps(str(world.repo))
+    whole = f'{{"n":1}}\n{{"cwd" : {folder}'
+    start = whole.index('"cwd"') + len('"cwd"')
+    for end in range(start, len(whole)):
+        assert policy.scan(rules, frozenset(), [whole[:end].encode()]) == policy.UNSURE
+    assert policy.scan(rules, frozenset(), [whole.encode()]) == policy.ALLOW
+    broken = b'{"cwd":"' + str(world.repo).encode() + b'\\\n"}'
+    assert policy.scan(rules, frozenset(), [broken]) == policy.UNSURE
+
+
 _SHORT = st.text("/ab-", max_size=9)
 
 

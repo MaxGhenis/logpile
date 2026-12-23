@@ -94,12 +94,17 @@ _NEUTRAL_PREFIXES = (
     "/var/folders/",
 )
 _UUID = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-_CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*"((?:[^"\\]|\\.)*)"')
-# A folder longer than any real path. Its end may lie beyond the piece that is
-# being read, so it is unsure. Two pieces share at least a quarter of
-# _SCAN_OVERLAP; what this matches, and every shorter folder, fits in that.
+# A working folder that wasn't read whole is unsure: one broken off by the end of
+# the text, or one longer than any real path.
+_CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*"((?:[^"\\]|\\.)*)"', re.DOTALL)
+_OPEN_CWD = re.compile(
+    rb'"(?:cwd|workdir)"\s*(?::\s*(?:"(?:[^"\\]|\\.)*\\?)?)?\Z', re.DOTALL
+)
+# Two pieces share at least a quarter of _SCAN_OVERLAP. What this matches, and
+# every shorter folder, fits in that, so no cut hides either.
 _LONG_CWD = re.compile(
-    rb'"(?:cwd|workdir)"(?:\s{64}|\s*:\s{64}|\s*:\s*"(?:[^"\\]|\\.){1024})'
+    rb'"(?:cwd|workdir)"(?:\s{64}|\s*:\s{64}|\s*:\s*"(?:[^"\\]|\\.){1024})',
+    re.DOTALL,
 )
 _PATH_REST = rb"/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
 _TILDE_PATH = re.compile(rb"(?<![\w~/.-])~" + _PATH_REST)
@@ -524,7 +529,7 @@ def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) ->
     """
 
     exact, words, doubts, home_paths = _text_patterns(rules)
-    verdict = ALLOW
+    verdict, window = ALLOW, b""
     for window in _windows(chunks):
         folded = window.lower().replace(b"\\/", b"/").replace(b"\\u002f", b"/")
         if any(item in folded for item in exact) or (words and words.search(folded)):
@@ -552,7 +557,7 @@ def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) ->
                 return EXCLUDED
             if not rules.tolerates_path(folder):
                 verdict = UNSURE
-    return verdict
+    return UNSURE if _OPEN_CWD.search(window) else verdict
 
 
 def file_chunks(handle) -> Iterator[bytes]:
