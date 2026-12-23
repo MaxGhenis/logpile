@@ -737,6 +737,8 @@ def test_a_later_folder_or_an_excluded_id_in_the_text_is_noticed(world):
         ("see {home}/code/open-repo/a.py.", policy.ALLOW),
         ("~/code/open-repo and a~/b and x/~/y", policy.ALLOW),
         ("ls {home}", policy.ALLOW),
+        ("\0 ~/chance", policy.ALLOW),
+        ("\0 {home}/elsewhere", policy.UNSURE),
         ("the hush project", policy.EXCLUDED),
         ("aGhushA0", policy.ALLOW),
         ("open {home}/code/open-repo/ahushb/x", policy.EXCLUDED),

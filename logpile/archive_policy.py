@@ -91,6 +91,8 @@ _NEUTRAL_PREFIXES = (
 )
 _UUID = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_PATH_REST = rb"/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
+_TILDE_PATH = re.compile(rb"(?<![\w~/.-])~" + _PATH_REST)
 _SCAN_CHUNK = 4 * 1024 * 1024
 _SCAN_OVERLAP = 16 * 1024
 
@@ -412,11 +414,7 @@ def _text_patterns(rules: Rules) -> tuple[list[bytes], re.Pattern | None, re.Pat
     return (
         [item.encode() for item in exact],
         re.compile(rb"(?<![a-z0-9])(?:" + word + rb")(?![a-z0-9])") if words else None,
-        re.compile(
-            rb"(?:"
-            + re.escape(home.encode())
-            + rb"|(?<![\w~/.-])~)/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
-        ),
+        re.compile(re.escape(home.encode()) + _PATH_REST),
     )
 
 
@@ -444,7 +442,11 @@ def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) ->
                 folders.add(json.loads(b'"' + raw + b'"'))
             except ValueError:
                 verdict = UNSURE
-        for raw in set(home_paths.findall(folded)):
+        found = set(home_paths.findall(folded))
+        if b"\0" not in window:
+            # In binary data, "~/" turns up by chance.
+            found.update(_TILDE_PATH.findall(folded))
+        for raw in found:
             folders.add(raw.rstrip(b"./").decode("utf-8", "replace"))
         for folder in folders:
             if rules.excludes_text(folder):
