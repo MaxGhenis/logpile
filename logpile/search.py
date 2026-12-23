@@ -339,8 +339,153 @@ def _write_search_state(
     )
 
 
+# A session's transcript text is in one of two places. Indexed text is
+# searchable and belongs to the revision in session_search_state. Shelved text
+# is not searchable and belongs to the revision in session_search_shelf_state.
+# Text is deleted only once the session's own file has been indexed again, or
+# with the session: the file may have moved to an archive or another disk, and
+# then this is the only copy that search can use.
+_NO_TEXT = object()
+_SHELVE_BATCH = 50
+
+
+def _text_revision(
+    conn: sqlite3.Connection, session_id: str, *, shelved: bool = False
+) -> Any:
+    """The file_hash a session's text was read from, or _NO_TEXT."""
+    documents, state = (
+        ("session_search_shelf", "session_search_shelf_state")
+        if shelved
+        else ("session_search_documents", "session_search_state")
+    )
+    found = conn.execute(
+        f"""
+        SELECT st.file_hash FROM {state} AS st
+        WHERE st.session_id = ? AND EXISTS (
+            SELECT 1 FROM {documents} AS d
+            WHERE d.session_id = st.session_id AND d.transcript_text IS NOT NULL
+        )
+        """,
+        (session_id,),
+    ).fetchone()
+    return _NO_TEXT if found is None else found[0]
+
+
+def _discard_shelved_text(conn: sqlite3.Connection, session_id: str) -> None:
+    for table in ("session_search_shelf", "session_search_shelf_state"):
+        conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+
+
+def _shelve_text(conn: sqlite3.Connection, session_id: str) -> None:
+    """Copy a session's indexed transcript text to the shelf.
+
+    The caller deletes the indexed documents. Text already on the shelf stays.
+    Indexing a session's own file clears its shelf, so text indexed since then
+    can only come from a reviewed public artifact, which may hold less.
+    """
+    revision = _text_revision(conn, session_id)
+    if (
+        revision is _NO_TEXT
+        or _text_revision(conn, session_id, shelved=True) is not _NO_TEXT
+    ):
+        return
+    _discard_shelved_text(conn, session_id)
+    conn.execute(
+        """
+        INSERT INTO session_search_shelf (
+            session_id, field_label, chunk_index, transcript_text
+        )
+        SELECT session_id, field_label, chunk_index, transcript_text
+        FROM session_search_documents
+        WHERE session_id = ? AND transcript_text IS NOT NULL
+        ORDER BY id
+        """,
+        (session_id,),
+    )
+    conn.execute(
+        "INSERT INTO session_search_shelf_state (session_id, file_hash) VALUES (?, ?)",
+        (session_id, revision),
+    )
+
+
+def _unshelve_text(conn: sqlite3.Connection, row: Any) -> None:
+    """Index the shelved text again if it belongs to the row's revision."""
+    session_id = row["session_id"]
+    revision = _text_revision(conn, session_id, shelved=True)
+    if revision is not _NO_TEXT and revision != row["file_hash"]:
+        return
+    conn.execute(
+        """
+        INSERT INTO session_search_documents (
+            session_id, field_label, chunk_index, transcript_text
+        )
+        SELECT session_id, field_label, chunk_index, transcript_text
+        FROM session_search_shelf
+        WHERE session_id = ? AND transcript_text IS NOT NULL
+        ORDER BY id
+        """,
+        (session_id,),
+    )
+    _discard_shelved_text(conn, session_id)
+
+
+def shelve_all_search_text(conn: sqlite3.Connection) -> None:
+    """Put the text of the whole index on the shelf before a reset drops it.
+
+    The caller has committed its reset marker and dropped the FTS table and
+    the search triggers. Every step here is committed on its own, so a reset
+    that is stopped anywhere carries on when it runs again.
+    """
+
+    def columns(table: str) -> set[str]:
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+    if not (
+        {"id", "session_id", "field_label", "chunk_index", "transcript_text"}
+        <= columns("session_search_documents")
+        and {"session_id", "file_hash"} <= columns("session_search_state")
+    ):
+        return
+    if (
+        "transcript_text" not in columns("session_search_shelf")
+        or conn.execute("SELECT 1 FROM session_search_shelf LIMIT 1").fetchone() is None
+    ):
+        # Nothing to merge with, so the old table becomes the shelf. That
+        # copies no text, however large the index is.
+        conn.executescript(
+            """
+            BEGIN IMMEDIATE;
+            DROP TABLE IF EXISTS session_search_shelf;
+            DROP TABLE IF EXISTS session_search_shelf_state;
+            CREATE TABLE session_search_shelf_state (
+                session_id        TEXT PRIMARY KEY,
+                file_hash         TEXT
+            );
+            INSERT INTO session_search_shelf_state
+                SELECT session_id, file_hash FROM session_search_state;
+            DROP INDEX IF EXISTS idx_session_search_documents_session;
+            ALTER TABLE session_search_documents RENAME TO session_search_shelf;
+            DROP TABLE session_search_state;
+            COMMIT;
+            """
+        )
+        return
+    session_ids = [
+        row[0] for row in conn.execute("SELECT session_id FROM session_search_state")
+    ]
+    for start in range(0, len(session_ids), _SHELVE_BATCH):
+        for session_id in session_ids[start : start + _SHELVE_BATCH]:
+            _shelve_text(conn, session_id)
+            conn.execute(
+                "DELETE FROM session_search_documents WHERE session_id = ?",
+                (session_id,),
+            )
+        conn.commit()
+
+
 def remove_session_search_index(conn: sqlite3.Connection, session_id: str) -> None:
     """Remove all search rows/state for one session using the B-tree index."""
+    _discard_shelved_text(conn, session_id)
     conn.execute(
         "DELETE FROM session_search_documents WHERE session_id = ?",
         (session_id,),
@@ -446,23 +591,33 @@ def _replace_session_search_documents(
     transcript_status: str,
     artifact_hash: str | None,
     last_error: str | None,
-    keep_transcript: bool = False,
 ) -> str:
     """Replace canonical documents after the transcript source is trusted.
 
-    ``keep_transcript`` leaves the transcript documents of the last index in
-    place, for a session whose file is no longer on this machine.
+    Without a source, the session keeps the text of its current revision.
     """
     session_id = row["session_id"]
+    from_own_file = transcript_source is not None and artifact_hash is None
 
     conn.execute("SAVEPOINT replace_session_search_index")
     try:
+        stays = (
+            transcript_source is None
+            and _text_revision(conn, session_id) == row["file_hash"]
+            and _text_revision(conn, session_id, shelved=True) != row["file_hash"]
+        )
+        if not (stays or from_own_file):
+            _shelve_text(conn, session_id)
         conn.execute(
             "DELETE FROM session_search_documents WHERE session_id = ?"
-            + (" AND transcript_text IS NULL" if keep_transcript else ""),
+            + (" AND transcript_text IS NULL" if stays else ""),
             (session_id,),
         )
         _insert_structured_documents(conn, row)
+        if from_own_file:
+            _discard_shelved_text(conn, session_id)
+        elif transcript_source is None and not stays:
+            _unshelve_text(conn, row)
 
         role_indexes = {"user": 0, "assistant": 0}
         if transcript_source is not None:
@@ -619,6 +774,7 @@ def _update_session_search_documents(
             }
             start = resume.offset
 
+        _discard_shelved_text(conn, session_id)
         _index_transcript_range(conn, row, handle, start, scan.line_end, counters)
         checkpoint = _SearchCheckpoint(
             offset=scan.line_end,
@@ -718,9 +874,9 @@ def _record_search_error(
     status: str,
     error: str,
 ) -> None:
-    # Documents are untouched (the failed replacement rolled back), so the
-    # append checkpoint columns keep describing them. Only an existing
-    # session gets a state row, so this can never create an orphan.
+    # Documents are untouched (the failed replacement rolled back), so
+    # file_hash and the append checkpoint columns keep describing them. Only
+    # an existing session gets a state row, so this can never create an orphan.
     conn.execute(
         """
         INSERT INTO session_search_state (
@@ -731,7 +887,6 @@ def _record_search_error(
         WHERE EXISTS (SELECT 1 FROM sessions WHERE session_id = ?)
         ON CONFLICT(session_id) DO UPDATE SET
             search_version = excluded.search_version,
-            file_hash = excluded.file_hash,
             artifact_hash = NULL,
             metadata_hash = excluded.metadata_hash,
             transcript_status = excluded.transcript_status,
@@ -1016,12 +1171,16 @@ def _heal_orphan_search_rows(
         row[0]
         for row in conn.execute(
             f"""
-            SELECT session_id FROM session_search_state
-            WHERE {_id_range_sql("session_id", after, through)}
-              AND NOT EXISTS (
-                SELECT 1 FROM sessions
-                WHERE sessions.session_id = session_search_state.session_id
-              )
+            SELECT session_id FROM (
+                SELECT session_id FROM session_search_state
+                WHERE {_id_range_sql("session_id", after, through)}
+                UNION ALL
+                SELECT session_id FROM session_search_shelf_state
+                WHERE {_id_range_sql("session_id", after, through)}
+            ) AS kept
+            WHERE NOT EXISTS (
+                SELECT 1 FROM sessions WHERE sessions.session_id = kept.session_id
+            )
             """,
             bounds,
         )
@@ -1145,17 +1304,13 @@ class _BackfillRun:
 
         path = _transcript_path(row)
         if path is None:
-            # The file may have moved to an archive or another disk. The text
-            # indexed from it is then the only searchable copy: keep it.
             self.missing += 1
-            _replace_session_search_documents(
+            replace_session_search_index(
                 conn,
-                row,
-                transcript_source=None,
+                row["session_id"],
+                transcript_path=None,
                 transcript_status="missing",
-                artifact_hash=None,
                 last_error="No readable source_path or shared_path",
-                keep_transcript=True,
             )
             return
         try:

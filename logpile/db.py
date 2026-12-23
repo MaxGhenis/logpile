@@ -558,6 +558,24 @@ CREATE TABLE IF NOT EXISTS session_search_state (
     indexed_at        TEXT NOT NULL
 );
 
+-- Transcript text that is not searchable now but may be the only copy left:
+-- what the index held before a reset, until each session is indexed again,
+-- and text of an older revision whose file is gone. No query reads it.
+CREATE TABLE IF NOT EXISTS session_search_shelf (
+    id              INTEGER PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    field_label     TEXT NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    structured_text TEXT,
+    transcript_text TEXT,
+    UNIQUE (session_id, field_label, chunk_index)
+);
+
+CREATE TABLE IF NOT EXISTS session_search_shelf_state (
+    session_id        TEXT PRIMARY KEY,
+    file_hash         TEXT
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS session_search_fts USING fts5(
     structured_text,
     transcript_text,
@@ -596,6 +614,8 @@ CREATE TRIGGER IF NOT EXISTS sessions_search_cleanup
 AFTER DELETE ON sessions BEGIN
     DELETE FROM session_search_documents WHERE session_id = old.session_id;
     DELETE FROM session_search_state WHERE session_id = old.session_id;
+    DELETE FROM session_search_shelf WHERE session_id = old.session_id;
+    DELETE FROM session_search_shelf_state WHERE session_id = old.session_id;
 END;
 
 -- Any direct mutation of indexed inputs invalidates the prior revision before
@@ -662,6 +682,7 @@ END;
 # when that text differs: a DROP + CREATE writes schema pages to the WAL and
 # bumps PRAGMA schema_version even when the definition is identical.
 _MANAGED_TRIGGERS = (
+    "sessions_search_cleanup",
     "sessions_search_stale",
     "sessions_message_claims_cleanup",
     "sessions_transcript_checkpoints_cleanup",
@@ -2691,6 +2712,11 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     _replace_drifted_schema_objects(conn, "view")
     # Create search triggers only after the optional legacy identity rebuild,
     # which can replace the sessions table and drop table-bound triggers.
+    from .search import (  # search imports db
+        ensure_search_checkpoint_columns,
+        shelve_all_search_text,
+    )
+
     search_generation = get_meta(conn, "search_fts_generation")
     reset_search_storage = not search_index_existed or search_generation != str(
         SEARCH_INDEX_VERSION
@@ -2699,12 +2725,10 @@ def migrate_db(conn: sqlite3.Connection) -> None:
         # Make the reset intent durable before touching the external-content
         # table. If creation is interrupted, the next migration sees this
         # marker and resets again instead of trusting complete session states
-        # beside an empty FTS term index. Canonical search data is derived, so
-        # discard it and let the bounded sync backfill rebuild session by
-        # session rather than running one uninterruptible whole-index rebuild.
-        # Text whose transcript is no longer on this machine cannot be derived
-        # again, so it is set aside first and put back afterwards.
-        _set_aside_unrebuildable_text(conn)
+        # beside an empty FTS term index. The bounded sync backfill rebuilds
+        # the index session by session rather than in one uninterruptible
+        # whole-index rebuild. The old text waits on the shelf until then: a
+        # session whose transcript has left this machine gets it back.
         set_meta(conn, "search_fts_generation", f"rebuilding:{SEARCH_INDEX_VERSION}")
         set_meta(conn, "search_refresh_pending", "1")
         conn.commit()
@@ -2716,6 +2740,11 @@ def migrate_db(conn: sqlite3.Connection) -> None:
             DROP TRIGGER IF EXISTS sessions_search_cleanup;
             DROP TRIGGER IF EXISTS sessions_search_stale;
             DROP TABLE IF EXISTS session_search_fts;
+            """
+        )
+        shelve_all_search_text(conn)
+        conn.executescript(
+            """
             DROP TABLE IF EXISTS session_search_documents;
             DROP TABLE IF EXISTS session_search_state;
             """
@@ -2724,77 +2753,11 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SESSION_TRIGGERS)
     _replace_drifted_schema_objects(conn, "trigger")
     _ensure_column(conn, "session_search_state", "artifact_hash", "TEXT")
-    from .search import ensure_search_checkpoint_columns  # search imports db
-
     ensure_search_checkpoint_columns(conn)
-    _put_back_unrebuildable_text(conn)
     set_meta(conn, "search_fts_generation", str(SEARCH_INDEX_VERSION))
     search_version = get_meta(conn, "search_index_version")
     if reset_search_storage or search_version != str(SEARCH_INDEX_VERSION):
         set_meta(conn, "search_refresh_pending", "1")
-
-
-def _has_columns(conn: sqlite3.Connection, table: str, columns: set[str]) -> bool:
-    return columns <= {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-
-
-def _set_aside_unrebuildable_text(conn: sqlite3.Connection) -> None:
-    """Copy the indexed text of sessions without a local file out of harm's way.
-
-    The caller commits this together with its reset marker. If the reset is
-    interrupted, the copy stays, and the next migration adds to it before it
-    drops the index again.
-    """
-    if not _has_columns(
-        conn,
-        "session_search_documents",
-        {"session_id", "field_label", "chunk_index", "transcript_text"},
-    ):
-        return
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS session_search_kept (
-            session_id      TEXT NOT NULL,
-            field_label     TEXT NOT NULL,
-            chunk_index     INTEGER NOT NULL,
-            transcript_text TEXT NOT NULL,
-            PRIMARY KEY (session_id, field_label, chunk_index)
-        )
-        """
-    )
-    without_file = [
-        (row[0],)
-        for row in conn.execute(
-            "SELECT session_id, shared_path, source_path FROM sessions"
-        ).fetchall()
-        if not any(path and os.path.isfile(path) for path in row[1:])
-    ]
-    conn.executemany(
-        """
-        INSERT OR IGNORE INTO session_search_kept
-        SELECT session_id, field_label, chunk_index, transcript_text
-        FROM session_search_documents
-        WHERE session_id = ? AND transcript_text IS NOT NULL
-        """,
-        without_file,
-    )
-
-
-def _put_back_unrebuildable_text(conn: sqlite3.Connection) -> None:
-    """Return the text set aside before a reset, then drop the copy."""
-    if not _has_columns(conn, "session_search_kept", {"transcript_text"}):
-        return
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO session_search_documents (
-            session_id, field_label, chunk_index, transcript_text
-        )
-        SELECT kept.session_id, field_label, chunk_index, transcript_text
-        FROM session_search_kept AS kept
-        JOIN sessions ON sessions.session_id = kept.session_id
-        """
-    )
-    conn.execute("DROP TABLE session_search_kept")
 
 
 class _StorageTransactionConnection(sqlite3.Connection):

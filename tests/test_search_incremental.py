@@ -375,6 +375,17 @@ def _reference_documents(path, *, source="claudecode", goal="", size=None):
         return _documents(conn, "reference")
 
 
+def _shelved(conn, session_id):
+    return [
+        row[0]
+        for row in conn.execute(
+            "SELECT transcript_text FROM session_search_shelf "
+            "WHERE session_id = ? AND transcript_text IS NOT NULL ORDER BY id",
+            (session_id,),
+        )
+    ]
+
+
 def _assert_fts_consistent(conn):
     conn.execute(
         "INSERT INTO session_search_fts(session_search_fts) VALUES('integrity-check')"
@@ -1198,50 +1209,193 @@ class SearchBackfillTests(unittest.TestCase):
         self.assertEqual(search_sessions(self.conn, "alpha needle"), [])
         self.assertTrue(_is_current(self.conn, "a"))
 
-    def test_an_index_reset_keeps_text_it_cannot_rebuild(self):
-        for interrupted in (False, True):
-            with self.subTest(interrupted=interrupted):
-                db_path = self.root / f"reset-{interrupted}.db"
-                init_db(db_path)
-                gone = self.root / f"gone-{interrupted}.jsonl"
-                here = self.root / f"here-{interrupted}.jsonl"
-                gone.write_bytes(_line(_user("alpha moved")) + _line(_assistant("ok")))
-                here.write_bytes(_line(_user("bravo stays")))
-                with get_db(db_path) as conn:
-                    for name, path in (("gone", gone), ("here", here)):
-                        _insert_session(conn, name, path=path, goal=f"{name} goal")
-                        _set_revision(conn, name, scan_transcript(path))
-                    backfill_search_index(conn)
-                    before = _documents(conn, "gone")
-                    set_meta(conn, "search_fts_generation", "0")
-                gone.unlink()
-                if interrupted:
+    def test_text_of_an_older_revision_is_kept_but_not_searchable(self):
+        path = self._session("a", "alpha first", goal="lasting goal")
+        backfill_search_index(self.conn)
+        first = path.read_bytes()
+        path.write_bytes(first + _line(_user("bravo second")))
+        _set_revision(self.conn, "a", scan_transcript(path))
+        row = search._session_row(self.conn, "a")
+        search._record_search_error(self.conn, row, status="error", error="busy")
+        path.unlink()
+        backfill_search_index(self.conn)
+        self.assertEqual(search_sessions(self.conn, "alpha first"), [])
+        self.assertTrue(search_sessions(self.conn, "lasting goal"))
+        self.assertEqual(_shelved(self.conn, "a"), ["alpha first"])
+
+        # The revision it belongs to makes it searchable again.
+        path.write_bytes(first)
+        _set_revision(self.conn, "a", scan_transcript(path))
+        path.unlink()
+        backfill_search_index(self.conn)
+        self.assertTrue(search_sessions(self.conn, "alpha first"))
+        self.assertEqual(_shelved(self.conn, "a"), [])
+
+    def test_deleted_and_orphaned_sessions_leave_nothing_on_the_shelf(self):
+        for session_id in ("a", "b"):
+            self._session(session_id, f"{session_id} text").unlink()
+            self.conn.execute(
+                "INSERT INTO session_search_shelf (session_id, field_label, "
+                "chunk_index, transcript_text) VALUES (?, 'transcript_user', 0, 'x')",
+                (session_id,),
+            )
+            self.conn.execute(
+                "INSERT INTO session_search_shelf_state VALUES (?, 'old')",
+                (session_id,),
+            )
+        self.conn.execute("DELETE FROM sessions WHERE session_id = 'a'")
+        self.assertEqual(_shelved(self.conn, "a"), [])
+        self.conn.execute("DROP TRIGGER sessions_search_cleanup")
+        self.conn.execute("DELETE FROM sessions WHERE session_id = 'b'")
+        self.assertEqual(_shelved(self.conn, "b"), ["x"])
+        backfill_search_index(self.conn)
+        self.assertEqual(_shelved(self.conn, "b"), [])
+
+    def test_a_reset_copies_no_text_and_the_cleanup_trigger_is_upgraded(self):
+        for index in range(3):
+            self._session(f"s{index}", f"text {index}")
+        backfill_search_index(self.conn)
+        self.conn.execute("DROP TRIGGER sessions_search_cleanup")
+        self.conn.execute(
+            "CREATE TRIGGER sessions_search_cleanup AFTER DELETE ON sessions BEGIN "
+            "DELETE FROM session_search_state WHERE session_id = old.session_id; END"
+        )
+        set_meta(self.conn, "search_fts_generation", "0")
+        self.conn.commit()
+        with mock.patch.object(search, "_shelve_text") as copied:
+            migrate_db(self.conn)
+        copied.assert_not_called()
+        self.assertEqual(_shelved(self.conn, "s1"), ["text 1"])
+        self.conn.execute("DELETE FROM sessions WHERE session_id = 's1'")
+        self.assertEqual(_shelved(self.conn, "s1"), [])
+
+
+RETENTION_STEPS = st.lists(
+    st.sampled_from(
+        [
+            "edit",
+            "edit and lose",
+            "lose",
+            "return",
+            "retitle",
+            "error",
+            "publish",
+            "unpublish",
+            "reset",
+            "stopped reset",
+            "index",
+            "index",
+        ]
+    ),
+    max_size=14,
+)
+
+
+class TextRetentionPropertyTests(unittest.TestCase):
+    """Whatever happens to its file, a session's last indexed text survives.
+
+    It is searchable exactly while it belongs to the session's current
+    revision, and it goes only when the session's own file is indexed again.
+    """
+
+    @settings(
+        max_examples=200,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(steps=RETENTION_STEPS)
+    def test_no_step_loses_the_only_text(self, steps):
+        with tempfile.TemporaryDirectory() as td:
+            self._run(Path(td), steps)
+
+    def _run(self, root, steps):
+        conn = _connect()
+        path = root / "a.jsonl"
+        revision, public, indexed = 0, False, None
+
+        def edit():
+            path.write_bytes(_line(_user(f"needle revision{revision}")))
+            _set_revision(
+                conn, "a", scan_transcript(path), reviewed_sha256=f"review{revision}"
+            )
+
+        @contextlib.contextmanager
+        def artifact(row, *, shared_dir):
+            yield io.StringIO(_line(_user(f"redacted {row['file_hash']}")).decode())
+
+        def index():
+            nonlocal indexed
+            with mock.patch("logpile.publish.open_verified_public_artifact", artifact):
+                stats = backfill_search_index(conn, shared_dir=root)
+            self.assertEqual(stats.errors, 0)
+            if path.exists() and not public:
+                indexed = revision
+
+        def reset():
+            set_meta(conn, "search_fts_generation", "0")
+            conn.commit()
+            migrate_db(conn)
+
+        def kept():
+            return {
+                row[0]
+                for table in ("session_search_documents", "session_search_shelf")
+                for row in conn.execute(
+                    f"SELECT transcript_text FROM {table} "
+                    "WHERE transcript_text IS NOT NULL"
+                )
+            }
+
+        _insert_session(conn, "a", path=path, goal="goal 0")
+        edit()
+        for number, step in enumerate([*steps, "index"]):
+            if step in ("edit", "edit and lose"):
+                revision += 1
+                edit()
+            if step in ("lose", "edit and lose"):
+                path.unlink(missing_ok=True)
+            elif step == "return":
+                edit()
+            elif step == "retitle":
+                conn.execute(
+                    "UPDATE sessions SET session_goal = ?", (f"goal {number}",)
+                )
+            elif step == "error":
+                row = search._session_row(conn, "a")
+                search._record_search_error(conn, row, status="error", error="x")
+            elif step in ("publish", "unpublish"):
+                public = step == "publish"
+                conn.execute(
+                    "UPDATE sessions SET visibility = ?, publication_state = 'reviewed'",
+                    ("public" if public else "private",),
+                )
+            elif step == "reset":
+                reset()
+            elif step == "stopped reset":
+                for stop in (
+                    "logpile.search.shelve_all_search_text",
+                    "logpile.search.ensure_search_checkpoint_columns",
+                ):
                     with (
-                        mock.patch(
-                            "logpile.db._put_back_unrebuildable_text",
-                            side_effect=KeyboardInterrupt,
-                        ),
+                        mock.patch(stop, side_effect=KeyboardInterrupt),
                         self.assertRaises(KeyboardInterrupt),
                     ):
-                        init_db(db_path)
-                init_db(db_path)
-                with get_db(db_path) as conn:
-                    stats = backfill_search_index(conn)
-                    self.assertEqual((stats.missing, stats.indexed), (1, 1))
-                    self.assertEqual(_documents(conn, "gone"), before)
-                    for phrase in ("alpha moved", "bravo stays", "gone goal"):
-                        self.assertTrue(search_sessions(conn, phrase), phrase)
-                    self.assertEqual(
-                        get_meta(conn, "search_fts_generation"),
-                        str(SEARCH_INDEX_VERSION),
-                    )
-                    self.assertIsNone(
-                        conn.execute(
-                            "SELECT 1 FROM sqlite_master "
-                            "WHERE name = 'session_search_kept'"
-                        ).fetchone()
-                    )
-                    _assert_fts_consistent(conn)
+                        reset()
+                    conn.rollback()
+                migrate_db(conn)
+            elif step == "index":
+                index()
+            if indexed is not None:
+                self.assertIn(f"needle revision{indexed}", kept(), step)
+
+        for number in range(revision + 1):
+            found = bool(search_sessions(conn, f"needle revision{number}"))
+            searchable = not public and number == revision == indexed
+            self.assertEqual(found, searchable, number)
+        if path.exists() and not public:
+            self.assertEqual(_shelved(conn, "a"), [])
+        _assert_fts_consistent(conn)
+        event(f"file {'here' if path.exists() else 'gone'}, public {public}")
 
 
 # Mutations applied through ordinary SQL, with every trigger intact.
