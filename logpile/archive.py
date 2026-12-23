@@ -45,7 +45,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Protocol
 
-from .archive_policy import ALLOW, EXCLUDED, Selection, Unit, file_chunks, scan
+from .archive_policy import ALLOW, EXCLUDED, Selection, Unit, scan
 
 PREFIX = "archive/v1/"
 SESSION_PREFIX = f"{PREFIX}sessions/"
@@ -1149,7 +1149,7 @@ def scan_members(
     for member in members:
         with _open_source(member) as handle:
             reader = _HashingReader(handle)
-            found = scan(selection.rules, selection.excluded_ids, file_chunks(reader))
+            found = scan(selection.rules, selection.excluded_ids, member.name, reader)
             while reader.read(_CHUNK):
                 pass
         hashes[member.name] = reader.digest.hexdigest()
