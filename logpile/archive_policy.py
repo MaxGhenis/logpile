@@ -94,18 +94,10 @@ _NEUTRAL_PREFIXES = (
     "/var/folders/",
 )
 _UUID = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-# A working folder that wasn't read whole is unsure: one broken off by the end of
-# the text, or one longer than any real path.
-_CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*"((?:[^"\\]|\\.)*)"', re.DOTALL)
-_OPEN_CWD = re.compile(
-    rb'"(?:cwd|workdir)"\s*(?::\s*(?:"(?:[^"\\]|\\.)*\\?)?)?\Z', re.DOTALL
-)
-# Two pieces share at least a quarter of _SCAN_OVERLAP. What this matches, and
-# every shorter folder, fits in that, so no cut hides either.
-_LONG_CWD = re.compile(
-    rb'"(?:cwd|workdir)"(?:\s{64}|\s*:\s{64}|\s*:\s*"(?:[^"\\]|\\.){1024})',
-    re.DOTALL,
-)
+# A working folder is a whole string, or null where a record has none. Anything
+# else after one of these keys could not be read, so it is unsure.
+_CWD_KEY = re.compile(rb'"(?:cwd|workdir)"\s*(?::|\Z)')
+_CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*(?:null\b|"((?:[^"\\]|\\.)+)")', re.DOTALL)
 _PATH_REST = rb"/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
 _TILDE_PATH = re.compile(rb"(?<![\w~/.-])~" + _PATH_REST)
 # What the text check cannot judge: pictures and documents inside a transcript,
@@ -114,8 +106,9 @@ _IMAGE = re.compile(rb'"type"\s*:\s*"base64"|data:[\w.+-]+/[\w.+-]+;base64,')
 _CONNECTED = re.compile(
     rb'"(?:name|namespace)"\s*:\s*"mcp__|"mcp_tool_call|\btools\.mcp__|codex_apps'
 )
-_SCAN_CHUNK = 4 * 1024 * 1024
-_SCAN_OVERLAP = 16 * 1024
+_SCAN_LIMIT = 256 * 1024 * 1024
+# Raise this when the rules below change, so no older answer is used again.
+_RULES_VERSION = b"2"
 
 
 class PolicyError(RuntimeError):
@@ -254,7 +247,7 @@ class Rules:
 def load_rules(policy_path: Path) -> Rules:
     """Read every list once. Any doubt raises ``PolicyError``."""
 
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(_RULES_VERSION)
     raw = "\n".join(_read_lines(policy_path, digest))
     try:
         config = json.loads(raw)
@@ -401,14 +394,14 @@ def touched_paths(conn: sqlite3.Connection, session_id: str) -> Iterator[str]:
         "SELECT raw_path, normalized_path FROM session_paths WHERE session_id = ?",
         (session_id,),
     ):
-        yield from (value for value in row if value)
+        yield from row
 
 
-def used_tools(conn: sqlite3.Connection, session_id: str) -> set[str]:
+def used_tools(conn: sqlite3.Connection, session_id: str) -> set[str | None]:
     rows = conn.execute(
         "SELECT DISTINCT tool_name FROM tool_calls WHERE session_id = ?", (session_id,)
     )
-    return {str(row[0]) for row in rows}
+    return {row[0] for row in rows}
 
 
 def _judge_facts(rules: Rules, session: IndexedSession) -> str:
@@ -426,6 +419,8 @@ def _judge_facts(rules: Rules, session: IndexedSession) -> str:
         return EXCLUDED
     if not session["workspace_root"] or not session["source_path"]:
         return UNSURE
+    if session["visibility"] not in ("unlisted", "public"):
+        return UNSURE
     # The index records no repository when a worktree was gone by sync time;
     # its folder still says which repository it belonged to.
     repo = session["repo_root"] or session["workspace_root"]
@@ -436,6 +431,8 @@ def _judge_facts(rules: Rules, session: IndexedSession) -> str:
 
 
 def _judge_path(rules: Rules, text: str) -> str:
+    if not text:
+        return UNSURE
     if rules.excludes_text(text):
         return EXCLUDED
     expanded = os.path.expanduser(text)
@@ -490,79 +487,77 @@ def _text_patterns(
     )
 
 
-def _windows(chunks: Iterable[bytes]) -> Iterator[bytes]:
-    """Overlapping pieces of a text whose edges cut no word or path in two.
+def _read_whole(handle) -> bytes | None:
+    """The file in one piece, so nothing hides at an edge; None if too long."""
 
-    Half of a word can look like an excluded word, and half of a path like a
-    folder that isn't allowed. So each piece starts and ends at a quote, space
-    or line end near its edge, and the next one repeats what was left over.
+    parts, size = [], 0
+    while part := handle.read(4 * 1024 * 1024):
+        parts.append(part)
+        size += len(part)
+        if size > _SCAN_LIMIT:
+            return None
+    return b"".join(parts)
+
+
+def _all_readable(name: str, text: bytes) -> bool:
+    """Whether every value the rules need from this text could be read.
+
+    Each line of a transcript must be a whole record, and one must name the
+    working folder. A workflow's journal is a list of results and names none.
     """
 
-    chunks = iter(chunks)
-    window, chunk = b"", next(chunks, None)
-    while chunk is not None:
-        window += chunk
-        chunk = next(chunks, None)
-        if chunk is None:
-            yield window
-            return
-        size = len(window)
-        if size <= _SCAN_OVERLAP:
-            continue
-        end = max(window.rfind(mark, size - _SCAN_OVERLAP // 2) for mark in b'" \n')
-        yield window if end < 0 else window[: end + 1]
-        first = size - _SCAN_OVERLAP
-        starts = [
-            window.find(mark, first, first + _SCAN_OVERLAP // 4) for mark in b'" \n'
-        ]
-        window = window[min((s for s in starts if s >= 0), default=first) :]
+    if b"\0" in text or len(_CWD_KEY.findall(text)) != len(_CWD.findall(text)):
+        return False
+    try:
+        text.decode()
+        if name.endswith(".jsonl"):
+            for line in text.split(b"\n"):
+                if line.strip():
+                    json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    transcript = name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
+    return any(_CWD.findall(text)) or not transcript
 
 
-def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) -> str:
+def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     """Judge an already allowed file by its own text, on this machine only.
 
     The index knows a session's first working folder but not later ones, does
     not know every fork, and does not see what a shell command read. This looks
     for any excluded path, name or session id, and for any working folder or
     path in the home folder that lies outside the allowed ones. What it cannot
-    read (binary files, pictures) or place (connected accounts) is unsure.
+    read whole (long, broken or binary files, pictures) or place (connected
+    accounts) is unsure.
     """
 
+    text = _read_whole(handle)
+    if text is None:
+        return UNSURE
     exact, words, doubts, home_paths = _text_patterns(rules)
-    verdict, window = ALLOW, b""
-    for window in _windows(chunks):
-        folded = window.lower().replace(b"\\/", b"/").replace(b"\\u002f", b"/")
-        if any(item in folded for item in exact) or (words and words.search(folded)):
+    folded = text.lower().replace(b"\\/", b"/").replace(b"\\u002f", b"/")
+    if any(item in folded for item in exact) or (words and words.search(folded)):
+        return EXCLUDED
+    if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
+        return EXCLUDED
+    certain = _all_readable(name, text) and not (
+        _IMAGE.search(text)
+        or _CONNECTED.search(text)
+        or (doubts and doubts.search(folded))
+    )
+    folders = set()
+    for raw in set(_CWD.findall(text)) - {b""}:
+        try:
+            folders.add(json.loads(b'"' + raw + b'"'))
+        except ValueError:
+            certain = False
+    for raw in {*home_paths.findall(folded), *_TILDE_PATH.findall(folded)}:
+        folders.add(raw.rstrip(b"./").decode("utf-8", "replace"))
+    for folder in folders:
+        if rules.excludes_text(folder):
             return EXCLUDED
-        if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
-            return EXCLUDED
-        if (
-            b"\0" in window
-            or _IMAGE.search(window)
-            or _CONNECTED.search(window)
-            or _LONG_CWD.search(window)
-            or (doubts and doubts.search(folded))
-        ):
-            verdict = UNSURE
-        folders = set()
-        for raw in set(_CWD.findall(window)):
-            try:
-                folders.add(json.loads(b'"' + raw + b'"'))
-            except ValueError:
-                verdict = UNSURE
-        for raw in {*home_paths.findall(folded), *_TILDE_PATH.findall(folded)}:
-            folders.add(raw.rstrip(b"./").decode("utf-8", "replace"))
-        for folder in folders:
-            if rules.excludes_text(folder):
-                return EXCLUDED
-            if not rules.tolerates_path(folder):
-                verdict = UNSURE
-    return UNSURE if _OPEN_CWD.search(window) else verdict
-
-
-def file_chunks(handle) -> Iterator[bytes]:
-    while chunk := handle.read(_SCAN_CHUNK):
-        yield chunk
+        certain = certain and rules.tolerates_path(folder)
+    return ALLOW if certain else UNSURE
 
 
 def _families(sessions: list[IndexedSession]) -> dict[str, str]:
@@ -646,7 +641,7 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
             )
         if verdicts[family_of[session.session_id]] == ALLOW:
             tools = used_tools(conn, session.session_id)
-            if any(name.startswith(("mcp__", "_")) for name in tools):
+            if any(not name or name.startswith(("mcp__", "_")) for name in tools):
                 worsen(session, UNSURE)  # It may have read a connected account.
 
     counts: Counter = Counter()

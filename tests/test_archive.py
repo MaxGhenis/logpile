@@ -16,10 +16,11 @@ import time
 import uuid
 from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from click.testing import CliRunner
-from hypothesis import HealthCheck, event, given, settings
+from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
 from logpile import archive, archive_cli
@@ -1494,6 +1495,15 @@ def test_excluded_and_unsure_transcripts_are_never_opened(world, monkeypatch):
     assert str(secret) not in opened and str(unsure) not in opened
 
 
+def _scan(rules, text, name="a/notes.txt", cuts=()):
+    """Judge a text whose file hands it over in these pieces."""
+
+    edges = [0, *sorted(cuts), len(text)]
+    pieces = [text[a:b] for a, b in itertools.pairwise(edges) if a < b]
+    handle = mock.Mock(read=lambda size: pieces.pop(0) if pieces else b"")
+    return policy.scan(rules, frozenset(), name, handle)
+
+
 def test_a_later_folder_or_an_excluded_id_in_the_text_is_noticed(world):
     secret, _ = world.add(repo=world.home / "secret-client")
     world.add(records=[{"cwd": str(world.repo)}, {"cwd": str(world.home / "other")}])
@@ -1543,12 +1553,10 @@ def test_what_the_text_check_notices(world, text, verdict):
         words=["mailtool"],
     )
     rules = policy.load_rules(world.policy)
-    data = text.format(home=world.home).encode()
-    assert policy.scan(rules, frozenset(), [data]) == verdict
+    assert _scan(rules, text.format(home=world.home).encode()) == verdict
 
 
-def test_a_chunk_edge_changes_no_verdict(world, monkeypatch):
-    monkeypatch.setattr(policy, "_SCAN_OVERLAP", 256)
+def test_how_a_file_is_read_changes_no_verdict(world):
     world.write_lists(["path-contains hush"], words=["mailtool"])
     rules = policy.load_rules(world.policy)
     dice = random.Random(7)
@@ -1567,68 +1575,110 @@ def test_a_chunk_edge_changes_no_verdict(world, monkeypatch):
         if dice.random() < 0.5:
             words.insert(dice.randint(0, len(words)), dice.choice(telling))
         text = "".join(word + dice.choice(' "\n') for word in words).encode()
-        cuts = sorted(dice.randint(0, len(text)) for _ in range(dice.randint(1, 5)))
-        edges = [0, *cuts, len(text)]
-        chunks = [text[a:b] for a, b in itertools.pairwise(edges)]
-        whole = policy.scan(rules, frozenset(), [text])
-        assert policy.scan(rules, frozenset(), chunks) == whole
+        cuts = [dice.randint(0, len(text)) for _ in range(dice.randint(1, 5))]
+        whole = _scan(rules, text)
+        assert _scan(rules, text, cuts=cuts) == whole
         seen[whole] += 1
     assert min(seen[v] for v in (policy.ALLOW, policy.UNSURE, policy.EXCLUDED)) > 20
 
 
-def test_a_longer_word_across_the_real_chunk_edge_is_not_the_listed_one(world):
-    world.write_lists(["path-contains hush"], words=["mailtool"])
+READ = 4 * 1024 * 1024
+
+
+@pytest.mark.parametrize("length", [2, 16_383, 16_384, 16_385, READ + 1, 2 * READ + 9])
+@pytest.mark.parametrize("before", [0, 1, 9, 5_000, 16_384])
+def test_a_folder_is_read_whole_wherever_it_lies(world, length, before):
     rules = policy.load_rules(world.policy)
-    text = b" " * (policy._SCAN_CHUNK - len(b"mailtool")) + b"mailtoolbox"
-    chunks = policy.file_chunks(io.BytesIO(text))
-    assert policy.scan(rules, frozenset(), chunks) == policy.ALLOW
+    for folder, verdict in (("/srv", policy.UNSURE), (world.repo, policy.ALLOW)):
+        record = json.dumps({"cwd": f"{folder}/{'x' * length}"}).encode()
+        text = b" " * (READ - before) + record + b"\n"
+        found = policy.scan(rules, frozenset(), "a.jsonl", io.BytesIO(text))
+        assert found == verdict
 
 
-@pytest.mark.parametrize("filler", [b"x ", b"x", b"\\\\"])
-@pytest.mark.parametrize("before", [100, 5_000, 9_000, 13_000, 17_000, 30_000])
-def test_a_folder_too_long_for_one_piece_is_unsure(world, filler, before):
+def test_a_cut_at_any_point_of_a_record_changes_no_verdict(world):
     rules = policy.load_rules(world.policy)
-    text = b" " * (policy._SCAN_CHUNK - before)
-    text += b'{"cwd":"/outside/' + filler * (18_000 // len(filler)) + b'"}'
-    for chunks in ([text], policy.file_chunks(io.BytesIO(text))):
-        assert policy.scan(rules, frozenset(), chunks) == policy.UNSURE
+    for folder, verdict in (
+        ("/srv/data", policy.UNSURE),
+        (world.repo, policy.ALLOW),
+        (world.home / "secret-client", policy.EXCLUDED),
+    ):
+        text = json.dumps({"n": 1, "cwd": str(folder), "m": 2}).encode() + b"\n"
+        for cut in range(len(text)):
+            for width in (1, 5, 40):
+                assert _scan(rules, text, "a.jsonl", (cut, cut + width)) == verdict
 
 
-@settings(
-    max_examples=60,
-    deadline=None,
-    suppress_health_check=[HealthCheck.function_scoped_fixture],
+def test_a_transcript_broken_off_at_any_point_is_unsure(world):
+    rules = policy.load_rules(world.policy)
+    first = json.dumps({"cwd": str(world.repo)}).encode() + b"\n"
+    text = first + json.dumps({"t": "é", "cwd": str(world.repo)}, indent=None).encode()
+    for end in range(len(text)):
+        whole = end in (len(first) - 1, len(first))
+        expected = policy.ALLOW if whole else policy.UNSURE
+        assert _scan(rules, text[:end], "a.jsonl") == expected, end
+    assert _scan(rules, text, "a.jsonl") == policy.ALLOW
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "verdict"),
+    [
+        ("a.jsonl", '{{"cwd":{repo}}}', policy.ALLOW),
+        ("a.jsonl", '{{"cwd":{repo}}}\n\n{{"cwd":null}}\n', policy.ALLOW),
+        ("a.jsonl", '{{"cwd":{repo}}}\n{{"workdir" : {repo}}}', policy.ALLOW),
+        # A missing folder.
+        ("a.jsonl", "", policy.UNSURE),
+        ("a.jsonl", '{{"n":1}}', policy.UNSURE),
+        ("a.jsonl", '{{"cwd":null}}', policy.UNSURE),
+        ("a/subagents/b.jsonl", '{{"n":1}}', policy.UNSURE),
+        ("a/workflows/journal.jsonl", '{{"n":1}}', policy.ALLOW),
+        ("a/notes.txt", "nothing about a folder", policy.ALLOW),
+        # A folder that is no whole string.
+        ("a.jsonl", '{{"cwd":{repo}}}\n{{"cwd":""}}', policy.UNSURE),
+        ("a.jsonl", '{{"cwd":{repo}}}\n{{"cwd":7}}', policy.UNSURE),
+        ("a.jsonl", '{{"cwd":{repo}}}\n{{"cwd":[{repo}]}}', policy.UNSURE),
+        ("a.jsonl", '{{"cwd":{repo}}}\n{{"workdir":{{"a":{repo}}}}}', policy.UNSURE),
+        ("a/notes.txt", '"cwd": {repo}', policy.ALLOW),
+        ("a/notes.txt", '"cwd": "/usr/bin', policy.UNSURE),
+        ("a/notes.txt", '"cwd":', policy.UNSURE),
+        ("a/notes.txt", '"cwd"', policy.UNSURE),
+        ("a/notes.txt", '"cwd": nullable', policy.UNSURE),
+        # A record that does not parse.
+        ("a.jsonl", '{{"cwd":{repo}}}\n{{"n":', policy.UNSURE),
+        ("a.jsonl", '{{"cwd":{repo}}} {{"n":1}}', policy.UNSURE),
+        ("a/workflows/journal.jsonl", '{{"n":', policy.UNSURE),
+        ("a.jsonl", '{{"cwd":{repo}}}\n' + "[" * 200_000, policy.UNSURE),
+    ],
 )
-@given(
-    length=st.integers(0, 1_100),
-    before=st.integers(0, 20_000),
-    filler=st.sampled_from([b"x ", b"x", b"\\\\", b"/y"]),
-    space=st.integers(0, 70),
-    noise=st.sampled_from([b" ", b"z", b"zz\n"]),
+def test_what_cannot_be_read_whole_is_unsure(world, name, text, verdict):
+    rules = policy.load_rules(world.policy)
+    text = text.format(repo=json.dumps(str(world.repo))).encode()
+    assert _scan(rules, text, name) == verdict
+    if verdict == policy.ALLOW:
+        assert _scan(rules, text + b"\xff", name) == policy.UNSURE  # Not UTF-8.
+
+
+def test_a_file_too_long_to_read_whole_is_unsure(world, monkeypatch):
+    rules = policy.load_rules(world.policy)
+    text = json.dumps({"cwd": str(world.repo)}).encode()
+    monkeypatch.setattr(policy, "_SCAN_LIMIT", len(text))
+    assert _scan(rules, text, "a.jsonl") == policy.ALLOW
+    assert _scan(rules, text + b"\n", "a.jsonl", (3, 20)) == policy.UNSURE
+
+
+@pytest.mark.parametrize(
+    "gap", [{"visibility": "odd"}, {"touched": [""]}, {"tools": [""]}]
 )
-def test_a_folder_is_judged_the_same_wherever_the_text_is_cut(
-    world, length, before, filler, space, noise
-):
-    rules = policy.load_rules(world.policy)
-    size = 40_000
-    text = (noise * size)[: size - before]
-    text += b'{"cwd"' + b" " * space + b":" + b" " * space + b'"/outside/'
-    text += filler * length + b'"}' + (noise * size)[:size]
-    pieces = [text[i : i + size] for i in range(0, len(text), size)]
-    assert policy.scan(rules, frozenset(), [text]) == policy.UNSURE
-    assert policy.scan(rules, frozenset(), pieces) == policy.UNSURE
+def test_a_gap_in_what_the_index_says_is_unsure(world, gap):
+    world.add(**gap)
+    chosen = world.choose()
+    assert not chosen.allowed and chosen.counts["unsure_sessions"] == 1
 
 
-def test_a_folder_broken_off_by_the_end_of_the_text_is_unsure(world):
-    rules = policy.load_rules(world.policy)
-    folder = json.dumps(str(world.repo))
-    whole = f'{{"n":1}}\n{{"cwd" : {folder}'
-    start = whole.index('"cwd"') + len('"cwd"')
-    for end in range(start, len(whole)):
-        assert policy.scan(rules, frozenset(), [whole[:end].encode()]) == policy.UNSURE
-    assert policy.scan(rules, frozenset(), [whole.encode()]) == policy.ALLOW
-    broken = b'{"cwd":"' + str(world.repo).encode() + b'\\\n"}'
-    assert policy.scan(rules, frozenset(), [broken]) == policy.UNSURE
+def test_new_rules_do_not_reuse_an_older_answer(world, monkeypatch):
+    before = policy.load_rules(world.policy).digest
+    monkeypatch.setattr(policy, "_RULES_VERSION", b"another")
+    assert policy.load_rules(world.policy).digest != before
 
 
 _SHORT = st.text("/ab-", max_size=9)
@@ -1643,14 +1693,6 @@ def test_the_quick_lookups_answer_like_plain_loops(value, roots, ids):
     assert policy._deepest(value, frozenset(roots)) == longest
     rules = policy.Rules(allow=(), ids=tuple(ids))
     assert rules._holds_id(value) == any(item in value for item in ids)
-
-
-def test_the_scan_sees_across_chunk_edges(world):
-    rules = policy.load_rules(world.policy)
-    text = b"x" * 100 + str(world.home / "secret-client").encode() + b"y" * 100
-    for cut in range(90, len(text) - 90, 7):
-        found = policy.scan(rules, frozenset(), [text[:cut], text[cut:]])
-        assert found == policy.EXCLUDED
 
 
 @pytest.mark.parametrize(
