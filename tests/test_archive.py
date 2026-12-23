@@ -1,0 +1,783 @@
+"""The encrypted archive, on made-up sessions with throwaway keys."""
+
+import hashlib
+import io
+import json
+import os
+import random
+import shutil
+import sqlite3
+import subprocess
+import tarfile
+import time
+import uuid
+
+import pytest
+from click.testing import CliRunner
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from logpile import archive, archive_cli
+from logpile import archive_policy as policy
+from logpile.archive import ArchiveError, Catalog, IntegrityError, OneTimeKey
+from logpile.db import init_db
+
+if not all(shutil.which(tool) for tool in ("age", "age-keygen", "zstd")):
+    if os.environ.get("CI"):
+        raise RuntimeError("CI must install age and zstd for these tests")
+    pytest.skip("needs age and zstd", allow_module_level=True)
+
+CLASSIC = "age1" + "q" * 58  # Selects the key kind that every age version has.
+OLD_NS = time.time_ns() - 40 * 86_400 * 10**9 + 123_456_789
+
+
+class MemoryStore:
+    """Reads bodies the way boto3 does: one read per part, short read = end."""
+
+    part = 256 * 1024
+    place = "memory"
+
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+        self.on_get = lambda name, data: data
+
+    def put(self, name, body):
+        parts = []
+        while data := body.read(self.part):
+            parts.append(data)
+            if len(data) < self.part:
+                break
+        self.objects[name] = b"".join(parts)
+
+    def get(self, name):
+        data = self.on_get(name, self.objects[name])
+        yield from (data[i : i + 70_000] for i in range(0, len(data), 70_000))
+
+    def sizes(self, prefix):
+        found = [n for n in self.objects if n.startswith(prefix)]
+        yield from ((name, len(self.objects[name])) for name in sorted(found))
+
+
+class World:
+    """A home folder, an index, the lists and an empty archive."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.home = tmp_path / "home"
+        self.repo = self.home / "code" / "open-repo"
+        self.repo.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(self.home))
+        self.db = tmp_path / "logpile.db"
+        init_db(self.db)
+        self.lists = tmp_path / "lists"
+        self.lists.mkdir()
+        self.policy = self.lists / "policy.json"
+        self.write_lists(["prefix ~/secret-client"])
+        self.key = OneTimeKey.like(CLASSIC)
+        self.store = MemoryStore()
+        self.catalog = Catalog(tmp_path / "state" / "catalog.db")
+        self.catalog.set("checked_recipient", self.key.recipient)
+
+    def write_lists(self, exclude, allow=None, ids=None, neutral=None):
+        config = {}
+        for name, lines in (
+            ("allow", allow or [str(self.repo)]),
+            ("exclude", exclude),
+            ("exclude_ids", ids),
+            ("neutral", neutral),
+        ):
+            if lines is not None:
+                (self.lists / name).write_text("# list\n" + "\n".join(lines) + "\n")
+                config[name] = [str(self.lists / name)]
+        self.policy.write_text(json.dumps(config))
+
+    def add(
+        self, *, repo=None, text="hello", side=(), touched=(), records=None, **over
+    ):
+        """One made-up Claude session with optional side files."""
+
+        session_id = over.pop("session_id", str(uuid.uuid4()))
+        repo = repo or self.repo
+        folder = self.home / ".claude" / "projects" / policy.encoded_folder(str(repo))
+        path = over.pop("path", folder / f"{session_id}.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        records = records or [
+            {"type": "user", "sessionId": session_id, "cwd": str(repo), "text": text}
+        ]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        for name, data in side:
+            target = path.with_suffix("") / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        for file in [path, *path.with_suffix("").rglob("*")]:
+            if file.is_file():
+                os.utime(file, ns=(OLD_NS, OLD_NS))
+        row = {
+            "session_id": session_id,
+            "source": "claudecode",
+            "username": "someone",
+            "source_path": str(path),
+            "shared_path": "",
+            "repo_root": str(repo),
+            "workspace_root": str(repo),
+            "visibility": "unlisted",
+            "file_size": path.stat().st_size,
+            "file_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
+            **over,
+        }
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                f"INSERT INTO sessions ({', '.join(row)}) "
+                f"VALUES ({', '.join('?' * len(row))})",
+                list(row.values()),
+            )
+            conn.executemany(
+                "INSERT INTO session_paths (session_id, raw_path, normalized_path, "
+                "display_path, operation, source) VALUES (?, ?, ?, ?, 'read', 'tool')",
+                [(session_id, p, p, p) for p in touched],
+            )
+        return session_id, path
+
+    def choose(self):
+        conn = policy.open_index(self.db)
+        try:
+            return policy.select(conn, policy.load_rules(self.policy))
+        finally:
+            conn.close()
+
+    def allowed(self):
+        return {unit.main.session_id for unit in self.choose().allowed}
+
+    def push(self, **over):
+        options = {"settle_days": 14, "still_allowed": lambda: True, **over}
+        return archive.push(
+            self.store, self.catalog, self.choose(), self.key.recipient, **options
+        )
+
+    def session_objects(self):
+        return [n for n in self.store.objects if n.startswith(archive.SESSION_PREFIX)]
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    return World(tmp_path, monkeypatch)
+
+
+SIDE = [
+    ("subagents/agent-a.jsonl", b'{"type":"user"}\n'),
+    ("tool-results/out.txt", bytes(range(256)) * 9),
+    ("empty.txt", b""),
+]
+
+
+# --- Upload, download, decrypt, compare, restore ---------------------------
+
+
+def snapshot(folder):
+    return {
+        str(p.relative_to(folder)): (
+            p.read_bytes(),
+            p.stat().st_mtime_ns,
+            p.stat().st_mode,
+        )
+        for p in folder.rglob("*")
+        if p.is_file()
+    }
+
+
+def test_round_trip_restores_every_byte_time_and_mode(world):
+    big = random.Random(1).randbytes(3_000_000)
+    session_id, path = world.add(side=[*SIDE, ("tool-results/big.bin", big)])
+    path.chmod(0o640)
+    before = snapshot(world.home)
+
+    result = world.push()
+
+    assert result.counts == {"uploaded": 1} and result.unlisted == 0
+    assert snapshot(world.home) == before  # Local files are left alone.
+    stored = b"".join(world.store.objects.values())
+    assert session_id.encode() not in stored and b"hello" not in stored
+    assert session_id not in "".join(world.store.objects)
+
+    shutil.rmtree(world.home / ".claude")
+    restored = archive.restore_session(
+        world.store, world.catalog, session_id, world.key.identity
+    )
+    assert restored == path
+    assert snapshot(world.home) == before
+
+
+def test_second_push_uploads_nothing(world):
+    world.add()
+    world.push()
+    names = set(world.store.objects)
+    assert world.push().counts == {"already archived": 1}
+    assert set(world.store.objects) == names
+
+
+def test_plain_tools_open_an_object(world, tmp_path):
+    session_id, path = world.add(side=SIDE)
+    world.push()
+    (tmp_path / "key.txt").write_bytes(world.key.identity)
+    (tmp_path / "object").write_bytes(world.store.objects[world.session_objects()[0]])
+    out = tmp_path / "out"
+    out.mkdir()
+    subprocess.run(
+        f"age -d -i '{tmp_path}/key.txt' '{tmp_path}/object' | zstd -d -q "
+        f"| tar -xpf - -C '{out}'",
+        shell=True,
+        check=True,
+    )
+    assert (out / path.name).read_bytes() == path.read_bytes()
+    for name, data in SIDE:
+        assert (out / session_id / name).read_bytes() == data
+
+
+def test_wrong_key_opens_nothing(world):
+    session_id, _ = world.add()
+    world.push()
+    other = OneTimeKey.like(CLASSIC)
+    with pytest.raises(ArchiveError):
+        archive.check_owner_key(world.key.recipient, other.identity)
+    with pytest.raises(ArchiveError):
+        archive.restore_session(
+            world.store,
+            world.catalog,
+            session_id,
+            other.identity,
+            dest=world.repo / "x",
+        )
+    assert not any(p.is_file() for p in (world.repo / "x").rglob("*"))
+
+
+def test_post_quantum_keys_work():
+    if subprocess.run(
+        ["age-keygen", "-pq"], capture_output=True, check=False
+    ).returncode:
+        pytest.skip("needs age 1.3")
+    key = OneTimeKey.like("age1pq1" + "q" * 1950)
+    assert key.recipient.startswith("age1pq1")
+    assert archive.recipient_of(key.identity) == key.recipient
+    archive.check_owner_key(key.recipient, key.identity)
+
+
+def test_push_needs_a_proven_key(world):
+    world.add()
+    world.catalog.set("checked_recipient", OneTimeKey.like(CLASSIC).recipient)
+    with pytest.raises(ArchiveError):
+        world.push()
+    assert not world.store.objects
+
+
+# --- Nothing false is ever recorded ----------------------------------------
+
+
+@pytest.mark.parametrize("stage", ["_zstd", "_age"])
+def test_a_killed_stage_stores_nothing(world, stage):
+    def write(out):
+        out.write(os.urandom(200_000))
+        getattr(sealed, stage).kill()
+        out.write(os.urandom(200_000))
+
+    sealed = archive._Sealed(write, [world.key.recipient])
+    with pytest.raises((ArchiveError, BrokenPipeError)):
+        world.store.put("x", sealed)
+    sealed.close()
+    assert not world.store.objects
+
+
+def test_a_failure_in_the_last_short_read_is_noticed(world):
+    def write(out):
+        out.write(b"small")
+        raise archive.SourceChanged("changed")
+
+    with pytest.raises(archive.SourceChanged):
+        world.store.put("x", archive._Sealed(write, [world.key.recipient]))
+    assert not world.store.objects
+
+
+@pytest.mark.parametrize("damage", ["flip", "cut", "swap"])
+def test_a_damaged_object_is_never_recorded(world, damage):
+    world.add()
+
+    def spoil(name, data):
+        if damage == "flip":
+            return data[:-9] + bytes([data[-9] ^ 1]) + data[-8:]
+        if damage == "cut":
+            return data[: len(data) // 2]
+        return next(iter(world.store.objects.values()))[::-1]
+
+    world.store.on_get = spoil
+    assert world.push().counts == {"failed": 1}
+    assert not world.catalog.unlisted()
+
+
+def test_an_object_swapped_later_is_refused_and_found_by_verify(world):
+    first, _ = world.add(text="one")
+    world.add(text="two")
+    world.push()
+    names = world.session_objects()
+    a, b = (world.store.objects[name] for name in names)
+    world.store.objects[names[0]], world.store.objects[names[1]] = b, a
+    with pytest.raises(IntegrityError):
+        archive.restore_session(
+            world.store, world.catalog, first, world.key.identity, dest=world.repo / "r"
+        )
+    counts = archive.verify(world.store, world.catalog, None)
+    assert counts["downloaded and different"] + counts["wrong size"] == 2
+
+
+def test_a_file_that_changes_while_read_is_not_recorded(world, monkeypatch):
+    _, path = world.add(text="x" * 50_000)
+    real = archive.scan_members
+
+    def grow(*args):
+        verdict = real(*args)
+        with path.open("a") as handle:
+            handle.write("{}\n")
+        return verdict
+
+    monkeypatch.setattr(archive, "scan_members", grow)
+    assert world.push().counts == {"changed or unreadable": 1}
+    assert not world.session_objects()
+
+
+def test_recent_sessions_wait(world):
+    _, path = world.add()
+    os.utime(path)
+    assert world.push().counts == {"not settled": 1}
+
+
+@pytest.mark.parametrize("moment", ["put", "get"])
+def test_a_stop_halfway_is_finished_by_the_next_run(world, moment):
+    for index in range(3):
+        world.add(text=str(index))
+    real, calls = getattr(world.store, moment), []
+
+    def stop(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(*args)
+
+    setattr(world.store, moment, stop)
+    with pytest.raises(KeyboardInterrupt):
+        world.push()
+    setattr(world.store, moment, real)
+    result = world.push()
+    assert result.counts == {"uploaded": 2, "already archived": 1}
+    counts = archive.verify(world.store, world.catalog, None)
+    assert counts["downloaded and equal"] == 3
+    assert counts["unfinished leftovers"] == (1 if moment == "get" else 0)
+
+
+def test_a_thinner_copy_adds_nothing_but_new_text_is_kept(world):
+    session_id, path = world.add(side=SIDE)
+    world.push()
+    (path.with_suffix("") / "tool-results" / "out.txt").unlink()
+    for _ in range(2):
+        assert world.push().counts == {"already archived": 1}
+    assert len(world.catalog.find(session_id)) == 1
+
+    with path.open("a") as handle:
+        handle.write("{}\n")
+    os.utime(path, ns=(OLD_NS, OLD_NS))
+    assert world.push().counts == {"uploaded": 1}
+    for version, has_output in ((1, False), (2, True)):
+        out = world.home / f"v{version}"
+        archive.restore_session(
+            world.store,
+            world.catalog,
+            session_id,
+            world.key.identity,
+            dest=out,
+            version=version,
+        )
+        assert (out / session_id / "tool-results" / "out.txt").exists() is has_output
+
+
+@pytest.mark.parametrize("damage", ["gone", "changed"])
+def test_a_lost_object_is_sent_again(world, damage):
+    world.add()
+    world.push()
+    name = world.session_objects()[0]
+    if damage == "gone":
+        del world.store.objects[name]
+    else:
+        world.store.objects[name] = world.store.objects[name][::-1]
+    counts = archive.verify(world.store, world.catalog, None)
+    assert counts["missing"] + counts["downloaded and different"] == 1
+    assert world.push().counts == {"uploaded": 1}
+    counts = archive.verify(world.store, world.catalog, None, world.key.identity)
+    assert counts["opened and equal"] == 1 and not counts["missing"]
+
+
+def test_a_catalog_is_never_used_with_another_bucket(world):
+    world.add()
+    world.push()
+    world.store.place = "elsewhere"
+    with pytest.raises(ArchiveError, match="another bucket"):
+        world.push()
+    with pytest.raises(ArchiveError, match="another bucket"):
+        archive.verify(world.store, world.catalog, None)
+
+
+def test_an_older_catalog_never_starts_a_second_chain(world, tmp_path):
+    world.add(text="one")
+    world.push()
+    shutil.copy(tmp_path / "state" / "catalog.db", tmp_path / "old.db")
+    world.add(text="two")
+    world.push()
+    world.catalog = Catalog(tmp_path / "old.db")
+    before = dict(world.store.objects)
+    with pytest.raises(ArchiveError, match="rebuild"):
+        world.push()
+    assert world.store.objects == before
+    archive.rebuild_catalog(world.store, world.catalog, world.key.identity)
+    assert world.push().counts == {"already archived": 2}
+
+
+def test_a_segment_whose_reply_was_lost_is_sent_again_unchanged(world, tmp_path):
+    world.add(text="one")
+    real = world.store.put
+
+    def lose_reply(name, body):
+        real(name, body)
+        if name.startswith(archive.CATALOG_PREFIX):
+            raise OSError("no reply")
+
+    world.store.put = lose_reply
+    result = world.push()
+    assert result.stopped and result.unlisted == 1
+    world.store.put = real
+    world.add(text="two")
+    assert world.push().unlisted == 0
+    fresh = Catalog(tmp_path / "new.db")
+    found = archive.rebuild_catalog(world.store, fresh, world.key.identity)
+    assert (found.sessions, found.broken, found.set_aside) == (2, False, 0)
+
+
+def test_a_damaged_local_catalog_stops_everything(tmp_path):
+    (tmp_path / "catalog.db").write_bytes(b"not a database" * 100)
+    with pytest.raises(ArchiveError, match="damaged"):
+        Catalog(tmp_path / "catalog.db")
+
+
+def test_each_key_file_is_stored_under_its_own_name(world):
+    sealed = b"-----BEGIN AGE ENCRYPTED FILE-----\n"
+    other = OneTimeKey.like(CLASSIC).recipient
+    archive.store_recovery(world.store, other, sealed + b"old", b"note")
+    archive.store_recovery(world.store, world.key.recipient, sealed + b"new", b"note")
+    keys = [data for name, data in world.store.objects.items() if name.endswith(".age")]
+    assert sorted(keys) == [sealed + b"new", sealed + b"old"]
+    with pytest.raises(IntegrityError):
+        archive.store_recovery(world.store, other, sealed + b"another", b"note")
+    with pytest.raises(ArchiveError, match="passphrase"):
+        archive.store_recovery(world.store, other, world.key.identity, b"note")
+
+
+def test_a_key_file_without_a_passphrase_is_refused(world, tmp_path):
+    (tmp_path / "key").write_bytes(world.key.identity)
+    with pytest.raises(ArchiveError, match="no passphrase"):
+        archive.load_identity(tmp_path / "key")
+
+
+def test_run_stops_when_the_lists_change(world):
+    world.add()
+    result = world.push(still_allowed=lambda: False)
+    assert result.stopped == "the lists changed" and not world.session_objects()
+
+
+# --- Restore is careful ----------------------------------------------------
+
+
+def test_restore_never_replaces_a_file(world):
+    session_id, path = world.add(side=SIDE)
+    world.push()
+    path.unlink()
+    before = snapshot(world.home)
+    altered = path.with_suffix("") / "empty.txt"
+    altered.write_text("mine")
+    with pytest.raises(ArchiveError, match="already exists"):
+        archive.restore_session(
+            world.store, world.catalog, session_id, world.key.identity
+        )
+    assert altered.read_text() == "mine" and not path.exists()
+
+    # Files that are already exactly right do not stand in the way.
+    altered.write_text("")
+    os.utime(altered, ns=(OLD_NS, OLD_NS))
+    archive.restore_session(world.store, world.catalog, session_id, world.key.identity)
+    del (after := snapshot(world.home))[str(path.relative_to(world.home))]
+    assert after == before
+    with pytest.raises(ArchiveError, match="already there"):
+        archive.restore_session(
+            world.store, world.catalog, session_id, world.key.identity
+        )
+
+
+@pytest.mark.parametrize("name", ["../x", "/tmp/x", "a/../../x", "a//b", "./x", ""])
+def test_unsafe_names_are_refused(name):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        tar.addfile(tarfile.TarInfo(name or "a\\b"))
+    buffer.seek(0)
+    with pytest.raises(ArchiveError):
+        archive._read_members(buffer)
+
+
+def test_links_are_refused():
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        info = tarfile.TarInfo("a")
+        info.type, info.linkname = tarfile.SYMTYPE, "/etc/hosts"
+        tar.addfile(info)
+    buffer.seek(0)
+    with pytest.raises(ArchiveError):
+        archive._read_members(buffer)
+
+
+# --- A new machine ---------------------------------------------------------
+
+
+def test_a_new_machine_learns_everything_from_the_archive(world, tmp_path):
+    ids = [world.add(text=str(index))[0] for index in range(3)]
+    world.push(catalog_every=1)
+    fresh = Catalog(tmp_path / "new" / "catalog.db")
+    head = "{} {}".format(*world.catalog.chain())
+    found = archive.rebuild_catalog(
+        world.store, fresh, world.key.identity, "HEAD " + head[:18]
+    )
+    assert found == archive.Rebuilt(3, head, 0, False)
+    for session_id in ids:
+        archive.restore_session(
+            world.store, fresh, session_id, world.key.identity, dest=tmp_path / "out"
+        )
+
+
+@pytest.mark.parametrize("attack", ["gap", "tail", "fork"])
+def test_a_tampered_catalog_is_noticed(world, tmp_path, attack):
+    for index in range(3):
+        world.add(text=str(index))
+    world.push(catalog_every=1)
+    head = "{} {}".format(*world.catalog.chain())
+    names = [n for n, _ in world.store.sizes(archive.CATALOG_PREFIX)]
+    if attack == "gap":
+        del world.store.objects[names[1]]
+    elif attack == "tail":
+        del world.store.objects[names[-1]]
+    else:
+        # Anyone who knows the public key can write a segment of their own.
+        rogue = Catalog(tmp_path / "rogue" / "catalog.db")
+        rogue.conn.execute(
+            "INSERT INTO objects (name, session_id, source_path, fingerprint, "
+            "recipient, state, files) VALUES ('n', 's', '/p', 'f', 'r', 'verified', '[]')"
+        )
+        archive.publish_catalog(world.store, rogue, world.key.recipient)
+    fresh = Catalog(tmp_path / "new.db")
+    if attack == "tail":
+        with pytest.raises(IntegrityError):
+            archive.rebuild_catalog(world.store, fresh, world.key.identity, head)
+        return
+    assert archive.rebuild_catalog(world.store, fresh, world.key.identity).broken
+    assert fresh.names()  # What is readable can still be restored.
+    world.catalog = fresh
+    fresh.set("checked_recipient", world.key.recipient)
+    with pytest.raises(ArchiveError, match="gaps"):
+        world.push()
+
+
+def test_junk_in_the_catalog_does_not_block_recovery(world, tmp_path):
+    session_id, _ = world.add()
+    world.push()
+    world.store.objects[archive.CATALOG_PREFIX + "000002-junk"] = b"junk"
+    fresh = Catalog(tmp_path / "new.db")
+    found = archive.rebuild_catalog(world.store, fresh, world.key.identity)
+    assert (found.sessions, found.set_aside, found.broken) == (1, 1, False)
+    archive.restore_session(
+        world.store, fresh, session_id, world.key.identity, dest=tmp_path / "out"
+    )
+
+
+@pytest.mark.parametrize("head", ["", "1", "1 ab", "HEAD 1 "])
+def test_a_short_head_proves_nothing(world, tmp_path, head):
+    world.add()
+    world.push()
+    with pytest.raises(ArchiveError, match="16"):
+        archive.rebuild_catalog(
+            world.store, Catalog(tmp_path / "new.db"), world.key.identity, head
+        )
+
+
+# --- What never goes up ----------------------------------------------------
+
+
+def test_only_the_allowed_repository_goes_up(world):
+    good, _ = world.add()
+    worktree, _ = world.add(repo=world.repo / ".claude" / "worktrees" / "w")
+    world.add(repo=world.home / "secret-client")
+    world.add(repo=world.home / "elsewhere")
+    world.add(repo=world.home)
+    world.add(repo=world.repo / "nested-private-repo")
+    world.add(visibility="private")
+    world.add(repo_root=None, workspace_root=str(world.repo / "sub"))
+    world.add(repo_root=None, workspace_root=str(world.home))
+    world.add(parent_thread_id="unknown-parent")
+    world.add(touched=[str(world.home / "secret-client" / "a.txt")])
+    world.add(touched=[str(world.home / "elsewhere" / "a.txt")])
+    world.add(touched=["../../elsewhere/a.txt"])
+    removed = world.repo / ".claude" / "worktrees" / "gone"
+    gone, _ = world.add(repo_root=None, workspace_root=str(removed))
+    assert world.allowed() == {good, worktree, gone}
+
+
+@pytest.mark.parametrize(
+    ("rule", "over"),
+    [
+        ("path-contains hush", {"git_branch": "x-HUSH-y"}),
+        ("component-contains quarantine", {"worktree_root": "/a/My-Quarantine/b"}),
+        ("name-contains odd", {"workspace_root": "/a/very-odd-one"}),
+        ("prefix ~/code/open-repo/part", {"workspace_root": "~/code/Open-Repo/part-2"}),
+    ],
+)
+def test_each_directive_excludes(world, rule, over):
+    world.add(**over)
+    world.write_lists([rule])
+    assert world.choose().counts["excluded_sessions"] == 1
+
+
+def test_id_and_ending_files_exclude(world, tmp_path):
+    named, _ = world.add()
+    world.add(worktree_root=str(world.repo / "job-name.tar"))
+    kept, _ = world.add()
+    (tmp_path / "ids").write_text(f"{named}\n")
+    (tmp_path / "ends").write_text("-name.tar\n")
+    world.write_lists([f"ids-file {tmp_path}/ids", f"endings-file {tmp_path}/ends"])
+    assert world.allowed() == {kept}
+    world.write_lists(["prefix /nowhere"], ids=[kept, named])
+    assert world.choose().counts["excluded_sessions"] == 2
+
+    pin = hashlib.sha256((tmp_path / "ids").read_bytes()).hexdigest()
+    world.write_lists([f"ids-file {tmp_path}/ids@{pin}"])
+    assert named not in world.allowed()
+    (tmp_path / "ids").write_text("something-else\n")
+    with pytest.raises(policy.PolicyError, match="changed"):
+        world.choose()
+
+
+@settings(max_examples=30, deadline=None)
+@given(
+    parents=st.lists(st.integers(0, 7), min_size=8, max_size=8),
+    bad=st.sets(st.integers(0, 7), min_size=1, max_size=3),
+)
+def test_one_excluded_session_keeps_its_whole_family_home(parents, bad):
+    rows = [
+        policy.IndexedSession(
+            f"s{i}",
+            {
+                "session_id": f"s{i}",
+                "parent_session_id": f"s{p}" if p != i else None,
+                "source_path": f"/p/{i}.jsonl",
+                "repo_root": "/r",
+                "workspace_root": "/r",
+                "file_size": 1,
+                "git_branch": "stop" if i in bad else None,
+            },
+        )
+        for i, p in enumerate(parents)
+    ]
+    linked = {i: {i} for i in range(8)}
+    for _ in range(8):
+        for i, p in enumerate(parents):
+            joined = linked[i] | linked[p]
+            for j in joined:
+                linked[j] = joined
+    expected = {f"s{i}" for i in range(8) if not linked[i] & bad}
+    rules = policy.Rules(allow=("/r",), contains=("stop",))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(policy, "load_sessions", lambda conn: rows)
+        patch.setattr(policy, "touched_paths", lambda conn, session_id: [])
+        chosen = policy.select(None, rules)
+    assert {unit.main.session_id for unit in chosen.allowed} == expected
+
+
+def test_excluded_and_unsure_transcripts_are_never_opened(world, monkeypatch):
+    _, good = world.add()
+    _, secret = world.add(repo=world.home / "secret-client")
+    _, unsure = world.add(repo=world.home / "elsewhere")
+    opened, real = [], os.open
+
+    def spy(path, *args, **kwargs):
+        opened.append(str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    world.push()
+    assert str(good) in opened
+    assert str(secret) not in opened and str(unsure) not in opened
+
+
+def test_a_later_folder_or_an_excluded_id_in_the_text_is_noticed(world):
+    secret, _ = world.add(repo=world.home / "secret-client")
+    world.add(records=[{"cwd": str(world.repo)}, {"cwd": str(world.home / "other")}])
+    world.add(records=[{"cwd": str(world.repo)}, {"forkedFrom": {"sessionId": secret}}])
+    world.add(records=[{"cwd": str(world.repo)}, {"t": "see ~/Secret-Client/x"}])
+    result = world.push()
+    assert result.counts == {
+        "left out after its text was checked (unsure)": 1,
+        "left out after its text was checked (excluded)": 2,
+    }
+    assert not world.store.objects
+
+
+def test_the_scan_sees_across_chunk_edges(world):
+    rules = policy.load_rules(world.policy)
+    text = b"x" * 100 + str(world.home / "secret-client").encode() + b"y" * 100
+    for cut in range(90, len(text) - 90, 7):
+        found = policy.scan(rules, frozenset(), [text[:cut], text[cut:]])
+        assert found == policy.EXCLUDED
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda w: (w.lists / "exclude").unlink(),
+        lambda w: (w.lists / "exclude").write_text("# only a comment\n"),
+        lambda w: (w.lists / "exclude").write_text("hide /a\n"),
+        lambda w: (w.lists / "exclude").write_text("prefix\n"),
+        lambda w: (w.lists / "exclude").write_text("ids-file /not/there\n"),
+        lambda w: (w.lists / "exclude").write_bytes(b"\xff\xfe"),
+        lambda w: (w.lists / "allow").write_text(str(w.home) + "\n"),
+        lambda w: (w.lists / "allow").write_text("/\n"),
+        lambda w: w.policy.write_text("{}"),
+        lambda w: w.policy.write_text('{"alow": []}'),
+        lambda w: w.policy.unlink(),
+    ],
+)
+def test_a_doubtful_list_stops_everything(world, spoil):
+    world.add()
+    spoil(world)
+    with pytest.raises(policy.PolicyError):
+        world.choose()
+
+
+# --- Commands --------------------------------------------------------------
+
+
+def test_plan_prints_counts_and_no_names(world):
+    session_id, path = world.add()
+    world.add(repo=world.home / "secret-client")
+    result = CliRunner().invoke(
+        archive_cli.archive_group,
+        ["plan", "--policy", str(world.policy), "--db", str(world.db)],
+    )
+    assert result.exit_code == 0, result.output
+    assert "may go up: 1 sessions" in result.output
+    for secret in (session_id, path.name, "secret-client", str(world.home)):
+        assert secret not in result.output
+
+
+@pytest.mark.parametrize("command", [["init"], ["restore", "x"], ["rebuild"]])
+def test_agents_cannot_run_the_key_commands(command, monkeypatch):
+    monkeypatch.setenv("CLAUDECODE", "1")
+    result = CliRunner().invoke(archive_cli.archive_group, command)
+    assert result.exit_code == 1 and "only the owner" in result.output

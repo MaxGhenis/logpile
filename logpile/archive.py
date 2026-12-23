@@ -1,0 +1,1393 @@
+"""Encrypted, resumable archive of whole agent sessions in private object storage.
+
+One object holds one session: a tar of the transcript and its side folder,
+compressed with zstd and encrypted with age before a byte leaves the machine.
+Someone with the owner's key needs no Logpile to open one::
+
+    age -d -i key.age OBJECT | zstd -d | tar -xpf -
+
+Keys. This machine holds only the owner's public key. Each object is also
+encrypted to a one-time key that lives in this process's memory until the
+object has been downloaded again, decrypted and compared file by file with
+what was read from disk. Then it is dropped, and only the owner can open the
+object. ``check_owner_key`` proves the owner's half before the first upload,
+and ``verify`` with the owner's key proves it for stored objects. The public key
+is never put in the bucket: whoever has it and can write there could add objects
+that look genuine.
+
+Files. Local transcripts are opened read-only and never changed or removed.
+Everything streams: no transcript is copied to a temporary file on upload.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import io
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from typing import BinaryIO, Protocol
+
+from .archive_policy import ALLOW, EXCLUDED, Selection, Unit, file_chunks, scan
+
+PREFIX = "archive/v1/"
+SESSION_PREFIX = f"{PREFIX}sessions/"
+CATALOG_PREFIX = f"{PREFIX}catalog/"
+RECOVERY_PREFIX = f"{PREFIX}recovery/"
+META_SUFFIX = ".logpile-archive.json"
+FORMAT = 1
+UPLOADED = "uploaded"
+_CHUNK = 1024 * 1024
+_CLASSIC = re.compile(r"age1[02-9ac-hj-np-z]{58}")
+_POST_QUANTUM = re.compile(r"age1pq1[02-9ac-hj-np-z]{1900,2000}")
+_SECRET = re.compile(rb"^AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+$", re.MULTILINE)
+_AGE_HEADER = b"age-encryption.org/v1\n"
+_ARMOR = b"-----BEGIN AGE ENCRYPTED FILE-----"
+
+
+class ArchiveError(RuntimeError):
+    """An archive step failed. Messages never include paths or session names."""
+
+
+class IntegrityError(ArchiveError):
+    """What came back is not what was sent. The run must stop."""
+
+
+class SourceChanged(ArchiveError):
+    """A local file is still changing, or is not a plain file."""
+
+
+class Store(Protocol):
+    place: str  # Which bucket this is, so a catalog is never used with another.
+
+    def put(self, name: str, body: BinaryIO) -> None: ...
+    def get(self, name: str) -> Iterator[bytes]: ...
+    def sizes(self, prefix: str) -> Iterator[tuple[str, int]]: ...
+
+
+class S3Store:
+    """R2 through boto3, streaming both ways."""
+
+    def __init__(self, config) -> None:
+        try:
+            import boto3
+            from boto3.s3.transfer import TransferConfig
+            from botocore.config import Config
+        except ImportError as exc:
+            raise ArchiveError("The archive needs the 'cloud' extra (boto3).") from exc
+        self._bucket = config.bucket
+        self.place = f"{config.endpoint_url.rstrip('/')}/{config.bucket}"
+        # 16 MiB parts allow objects up to 156 GiB within the 10,000-part limit.
+        self._transfer = TransferConfig(
+            multipart_threshold=16 * _CHUNK,
+            multipart_chunksize=16 * _CHUNK,
+            max_concurrency=2,
+        )
+        self._client = boto3.client(
+            "s3",
+            endpoint_url=config.endpoint_url,
+            aws_access_key_id=config.access_key_id,
+            aws_secret_access_key=config.secret_access_key,
+            region_name="auto",
+            # R2 does not take the newer trailing checksums on streamed bodies.
+            config=Config(
+                request_checksum_calculation="when_required",
+                response_checksum_validation="when_required",
+                retries={"max_attempts": 5, "mode": "standard"},
+            ),
+        )
+
+    def put(self, name: str, body: BinaryIO) -> None:
+        # An exception from ``body`` aborts the upload, so no object appears.
+        self._client.upload_fileobj(
+            body,
+            self._bucket,
+            name,
+            ExtraArgs={"ContentType": "application/octet-stream"},
+            Config=self._transfer,
+        )
+
+    def get(self, name: str) -> Iterator[bytes]:
+        body = self._client.get_object(Bucket=self._bucket, Key=name)["Body"]
+        with contextlib.closing(body):
+            yield from body.iter_chunks(_CHUNK)
+
+    def sizes(self, prefix: str) -> Iterator[tuple[str, int]]:
+        pages = self._client.get_paginator("list_objects_v2")
+        for page in pages.paginate(Bucket=self._bucket, Prefix=prefix):
+            yield from ((o["Key"], o["Size"]) for o in page.get("Contents", []))
+
+
+# --- Encryption -----------------------------------------------------------
+
+
+def _tool(name: str) -> str:
+    path = shutil.which(name)
+    if path is None:
+        raise ArchiveError(f"The archive needs the '{name}' command.")
+    return path
+
+
+def valid_recipient(text: str) -> str:
+    text = text.strip()
+    if not (_CLASSIC.fullmatch(text) or _POST_QUANTUM.fullmatch(text)):
+        # Never echo it: someone may have pasted the private key by mistake.
+        raise ArchiveError("That is not an age public key (it starts with 'age1').")
+    return text
+
+
+@dataclass(frozen=True)
+class OneTimeKey:
+    recipient: str
+    identity: bytes
+
+    @classmethod
+    def like(cls, recipient: str) -> OneTimeKey:
+        """A new key of the same kind; age refuses to mix the two kinds."""
+
+        kind = ["-pq"] if _POST_QUANTUM.fullmatch(recipient) else []
+        result = subprocess.run(
+            [_tool("age-keygen"), *kind], capture_output=True, check=False
+        )
+        secret = _SECRET.findall(result.stdout)
+        public = re.search(rb"public key: (age1\S+)", result.stdout)
+        if result.returncode or len(secret) != 1 or public is None:
+            raise ArchiveError("age-keygen failed.")
+        return cls(valid_recipient(public[1].decode()), secret[0] + b"\n")
+
+
+def make_owner_key(wrapped: Path) -> str:
+    """Create the owner's key, sealed with a passphrase; return the public key.
+
+    ``age-keygen | age -p`` connects the two programs directly. The private key
+    never reaches this process, the screen or the disk. age asks for the
+    passphrase on the terminal, and makes a strong one when given none.
+    """
+
+    if wrapped.exists():
+        raise ArchiveError("A key file already exists there; left alone.")
+    wrapped.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    maker = subprocess.Popen(
+        [_tool("age-keygen"), "-pq"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    sealer = subprocess.Popen(
+        [_tool("age"), "-p", "-a", "-o", str(wrapped)], stdin=maker.stdout
+    )
+    maker.stdout.close()
+    note = maker.stderr.read()
+    codes = (maker.wait(), sealer.wait())
+    public = re.search(rb"(age1\S+)", note)
+    if any(codes) or public is None or not wrapped.exists():
+        raise ArchiveError("The key was not made.")
+    os.chmod(wrapped, 0o600)
+    return valid_recipient(public[1].decode())
+
+
+def key_file_name(recipient: str) -> str:
+    """Name the sealed key file after its key, so a new key never meets an old one."""
+
+    return f"{hashlib.sha256(recipient.encode()).hexdigest()[:16]}.age"
+
+
+def store_recovery(
+    store: Store, recipient: str, sealed_key: bytes, note: bytes
+) -> None:
+    """Keep the passphrase-sealed key and the instructions beside the archive."""
+
+    if _SECRET.search(sealed_key) or not sealed_key.startswith(_ARMOR):
+        raise ArchiveError("The key file has no passphrase; not sent.")
+    have = {name for name, _ in store.sizes(RECOVERY_PREFIX)}
+    readme = f"README-{hashlib.sha256(note).hexdigest()[:8]}.txt"
+    for name, data in ((readme, note), (key_file_name(recipient), sealed_key)):
+        if RECOVERY_PREFIX + name not in have:
+            store.put(RECOVERY_PREFIX + name, io.BytesIO(data))
+        if b"".join(store.get(RECOVERY_PREFIX + name)) != data:
+            raise IntegrityError("The bucket's key file is not this machine's.")
+
+
+def load_identity(path: Path, *, plain_allowed: bool = False) -> bytes:
+    """Read a key file; age asks for its passphrase.
+
+    The private key stays in this process's memory and is never printed. A key
+    file without a passphrase is refused unless asked for: one that turns up in
+    the bucket was not made by ``init``.
+    """
+
+    data = path.read_bytes()
+    if _SECRET.search(data) and not plain_allowed:
+        raise ArchiveError("That key file has no passphrase, so it is not the owner's.")
+    if not _SECRET.search(data):
+        result = subprocess.run(
+            [_tool("age"), "-d", str(path)], stdout=subprocess.PIPE, check=False
+        )
+        if result.returncode:
+            raise ArchiveError("The key file could not be opened.")
+        data = result.stdout
+    secret = _SECRET.findall(data)
+    if len(secret) != 1:
+        raise ArchiveError("The key file does not hold exactly one key.")
+    return secret[0] + b"\n"
+
+
+def recipient_of(identity: bytes) -> str:
+    result = subprocess.run(
+        [_tool("age-keygen"), "-y"], input=identity, capture_output=True, check=False
+    )
+    if result.returncode:
+        raise ArchiveError("That is not an age key.")
+    return valid_recipient(result.stdout.decode())
+
+
+class _Sealed(io.RawIOBase):
+    """Reads ``tar | zstd | age``; fails at the end if any stage failed.
+
+    A stage that dies early looks like a normal end of file to the reader, so
+    ``read`` reports the end only after every stage has exited cleanly.
+    Otherwise a cut-off object could be stored as if it were whole.
+    """
+
+    def __init__(self, write_plain: Callable[[BinaryIO], None], recipients) -> None:
+        super().__init__()
+        args = [arg for item in recipients for arg in ("-r", valid_recipient(item))]
+        if not args:
+            raise ArchiveError("No key to encrypt to.")
+        quiet = subprocess.DEVNULL
+        self._zstd = subprocess.Popen(
+            [_tool("zstd"), "-q", "-c", "-9", "--long=27", "-T1"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=quiet,
+        )
+        self._age = subprocess.Popen(
+            [_tool("age"), "-e", *args],
+            stdin=self._zstd.stdout,
+            stdout=subprocess.PIPE,
+            stderr=quiet,
+        )
+        self._zstd.stdout.close()
+        self._error: BaseException | None = None
+        self._digest = hashlib.sha256()
+        self._finished = False
+        self.size = 0
+        self._writer = threading.Thread(
+            target=self._feed, args=(write_plain,), daemon=True
+        )
+        self._writer.start()
+
+    def _feed(self, write_plain) -> None:
+        try:
+            write_plain(self._zstd.stdin)
+        except BaseException as exc:
+            self._error = exc
+        finally:
+            with contextlib.suppress(OSError):
+                self._zstd.stdin.close()
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        # A buffered pipe returns fewer bytes than asked only at its end. An
+        # uploader may stop at that short read, so check the stages before
+        # handing the last bytes over, not on the call after it.
+        data = self._age.stdout.read(len(buffer))
+        if len(data) < len(buffer) and not self._finished:
+            self._writer.join()
+            codes = (self._zstd.wait(), self._age.wait())
+            if self._error is not None:
+                raise self._error
+            if any(codes):
+                raise ArchiveError("Encryption stopped before the end.")
+            self._finished = True
+        if data:
+            if not self.size and not data.startswith(_AGE_HEADER):
+                raise ArchiveError("The object is not encrypted; not sent.")
+            self._digest.update(data)
+            self.size += len(data)
+            buffer[: len(data)] = data
+        return len(data)
+
+    def sha256(self) -> str:
+        if not self._finished:
+            raise ArchiveError("The object was not read to its end.")
+        return self._digest.hexdigest()
+
+    def close(self) -> None:
+        if not self.closed:
+            for process in (self._zstd, self._age):
+                if process.poll() is None:
+                    process.kill()
+            self._age.stdout.close()
+            self._writer.join()
+            self._zstd.wait()
+            self._age.wait()
+        super().close()
+
+
+@contextlib.contextmanager
+def _identity_file(identity: bytes) -> Iterator[tuple[str, int]]:
+    """Offer a key to a child process through a pipe, never through a file."""
+
+    read_end, write_end = os.pipe()
+    try:
+        # A key is far smaller than any pipe buffer, so this cannot block.
+        if len(identity) > 4096:
+            raise ArchiveError("That key is too long.")
+        os.write(write_end, identity)
+        os.close(write_end)
+        write_end = -1
+        yield f"/dev/fd/{read_end}", read_end
+    finally:
+        os.close(read_end)
+        if write_end != -1:
+            os.close(write_end)
+
+
+@contextlib.contextmanager
+def _opened(chunks: Iterable[bytes], identity: bytes) -> Iterator[tuple]:
+    """Yield ``(plain_stream, finish)`` for an encrypted object.
+
+    ``finish()`` returns the ciphertext's SHA-256 and size. It raises unless
+    every byte arrived, decrypted and decompressed. Nothing read from the
+    stream may be trusted before it returns.
+    """
+
+    digest = hashlib.sha256()
+    state: dict = {"size": 0, "error": None}
+    with _identity_file(identity) as (path, descriptor):
+        age = subprocess.Popen(
+            [_tool("age"), "-d", "-i", path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(descriptor,),
+        )
+    zstd = subprocess.Popen(
+        [_tool("zstd"), "-q", "-d", "-c", "--long=27"],
+        stdin=age.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    age.stdout.close()
+
+    def feed() -> None:
+        try:
+            for chunk in chunks:
+                digest.update(chunk)
+                state["size"] += len(chunk)
+                age.stdin.write(chunk)
+        except BrokenPipeError:
+            pass  # age's own exit code says why.
+        except BaseException as exc:
+            state["error"] = exc
+        finally:
+            with contextlib.suppress(OSError):
+                age.stdin.close()
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+
+    def finish() -> tuple[str, int]:
+        while zstd.stdout.read(_CHUNK):
+            pass
+        feeder.join()
+        codes = (age.wait(), zstd.wait())
+        if state["error"] is not None:
+            raise ArchiveError("The download stopped before the end.") from state[
+                "error"
+            ]
+        if any(codes):
+            raise ArchiveError("The object could not be decrypted with this key.")
+        return digest.hexdigest(), state["size"]
+
+    try:
+        yield zstd.stdout, finish
+    finally:
+        for process in (age, zstd):
+            if process.poll() is None:
+                process.kill()
+        zstd.stdout.close()
+        feeder.join()
+        age.wait()
+        zstd.wait()
+
+
+def check_owner_key(recipient: str, identity: bytes) -> None:
+    """Prove that ``identity`` opens what is encrypted to ``recipient``.
+
+    Sealed to a one-time key too, exactly as real objects are.
+    """
+
+    phrase = secrets.token_bytes(32)
+    keys = [recipient, OneTimeKey.like(recipient).recipient]
+    with contextlib.closing(_Sealed(lambda out: out.write(phrase), keys)) as sealed:
+        cipher = sealed.read()
+    with _opened([cipher], identity) as (plain, finish):
+        answer = plain.read()
+        finish()
+    if not secrets.compare_digest(answer, phrase):
+        raise ArchiveError("The key does not match the public key.")
+
+
+# --- What one session consists of ------------------------------------------
+
+
+@dataclass(frozen=True)
+class Member:
+    """One file of a session, named relative to the transcript's folder."""
+
+    name: str
+    path: Path
+    size: int
+    mtime_ns: int
+    mode: int
+    ino: int
+    from_copy: bool = False
+
+
+def _plain_file(name: str, path: Path, from_copy: bool = False) -> Member:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise SourceChanged("A session file is gone.") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise SourceChanged("A session holds something other than plain files.")
+    return Member(
+        name,
+        path,
+        info.st_size,
+        info.st_mtime_ns,
+        stat.S_IMODE(info.st_mode),
+        info.st_ino,
+        from_copy,
+    )
+
+
+def session_members(unit: Unit) -> list[Member]:
+    """List a session's files. Logpile's copy stands in for a missing original."""
+
+    main = Path(str(unit.main["source_path"]))
+    base = main.parent
+    members: dict[str, Member] = {}
+    side = main.with_suffix("")
+    if side.is_symlink():
+        raise SourceChanged("A session holds something other than plain files.")
+    if side.is_dir():
+
+        def fail(error: OSError) -> None:
+            raise SourceChanged("A session folder cannot be read.") from None
+
+        for folder, folders, files in os.walk(side, onerror=fail):
+            for name in folders:
+                if (Path(folder) / name).is_symlink():
+                    raise SourceChanged("A session links to another folder.")
+            for name in files:
+                path = Path(folder) / name
+                key = path.relative_to(base).as_posix()
+                members[key] = _plain_file(key, path)
+    for session in unit.members:
+        original = Path(str(session["source_path"]))
+        key = original.relative_to(base).as_posix()
+        if key in members:
+            continue
+        if os.path.lexists(original):
+            members[key] = _plain_file(key, original)
+        elif session["shared_path"]:
+            members[key] = _plain_file(key, Path(str(session["shared_path"])), True)
+        else:
+            raise SourceChanged("A session file is gone.")
+    return [members[key] for key in sorted(members)]
+
+
+def fingerprint(members: list[Member]) -> str:
+    facts = [(m.name, m.size, m.mtime_ns) for m in members]
+    return hashlib.sha256(json.dumps(facts).encode()).hexdigest()
+
+
+@contextlib.contextmanager
+def _open_source(member: Member) -> Iterator[BinaryIO]:
+    """Open a session file read-only; fail if it is not the one listed."""
+
+    wanted = (member.ino, member.size, member.mtime_ns)
+    try:
+        descriptor = os.open(member.path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise SourceChanged("A session file is gone.") from None
+    with os.fdopen(descriptor, "rb") as handle:
+        for moment in ("before", "after"):
+            now = os.fstat(handle.fileno())
+            if (now.st_ino, now.st_size, now.st_mtime_ns) != wanted:
+                raise SourceChanged("A session file is still changing.")
+            if moment == "before":
+                yield handle
+
+
+class _HashingReader:
+    def __init__(self, handle: BinaryIO) -> None:
+        self._handle = handle
+        self.digest = hashlib.sha256()
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._handle.read(size)
+        self.digest.update(data)
+        return data
+
+
+def _tar_info(name: str, size: int, mtime_ns: int, mode: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.size = size
+    seconds, nanoseconds = divmod(mtime_ns, 1_000_000_000)
+    info.mtime = seconds
+    info.pax_headers = {"mtime": f"{seconds}.{nanoseconds:09d}"}
+    info.mode = mode
+    return info
+
+
+def _session_writer(
+    members: list[Member],
+    meta: dict,
+    hashes: dict[str, str],
+    confirm: Callable[[], None],
+) -> Callable[[BinaryIO], None]:
+    """Write the session as a tar; fill ``hashes`` with what was really read.
+
+    ``confirm`` runs before the end is written. If it raises, no object appears.
+    """
+
+    def write(out: BinaryIO) -> None:
+        with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+            for member in members:
+                with _open_source(member) as handle:
+                    reader = _HashingReader(handle)
+                    try:
+                        tar.addfile(
+                            _tar_info(
+                                member.name, member.size, member.mtime_ns, member.mode
+                            ),
+                            reader,
+                        )
+                    except tarfile.ReadError:
+                        raise SourceChanged("A session file shrank.") from None
+                hashes[member.name] = reader.digest.hexdigest()
+            confirm()
+            # Last, because it lists the hashes of everything before it.
+            data = _meta_bytes(meta, members, hashes)
+            info = _tar_info(meta["stem"] + META_SUFFIX, len(data), 0, 0o600)
+            tar.addfile(info, io.BytesIO(data))
+
+    return write
+
+
+def _meta_bytes(meta: dict, members: list[Member], hashes: dict[str, str]) -> bytes:
+    record = {**meta, "files": _file_records(members, hashes)}
+    return json.dumps(record, sort_keys=True).encode()
+
+
+def _file_records(members: list[Member], hashes: dict[str, str]) -> list[dict]:
+    return [
+        {
+            "name": m.name,
+            "size": m.size,
+            "mtime_ns": m.mtime_ns,
+            "mode": m.mode,
+            "sha256": hashes[m.name],
+            "from_copy": m.from_copy,
+        }
+        for m in members
+    ]
+
+
+def _safe_name(name: str) -> str:
+    path = PurePosixPath(name)
+    if (
+        not name
+        or "\0" in name
+        or "\\" in name
+        or path.is_absolute()
+        or path.as_posix() != name
+        or any(part in ("..", ".") for part in path.parts)
+    ):
+        raise ArchiveError("The archive holds an unsafe file name.")
+    return name
+
+
+def _read_members(plain: BinaryIO, keep: Callable | None = None) -> dict[str, tuple]:
+    """Hash every tar member as ``name -> (size, sha256)``; ``keep`` may copy it."""
+
+    seen: dict[str, tuple] = {}
+    try:
+        with tarfile.open(fileobj=plain, mode="r|") as tar:
+            for info in tar:
+                name = _safe_name(info.name)
+                if not info.isreg() or name in seen:
+                    raise ArchiveError("The archive holds something unexpected.")
+                source = tar.extractfile(info)
+                digest, size = hashlib.sha256(), 0
+                sink = keep(name) if keep else None
+                with sink or contextlib.nullcontext():
+                    while chunk := source.read(_CHUNK):
+                        digest.update(chunk)
+                        size += len(chunk)
+                        if sink:
+                            sink.write(chunk)
+                seen[name] = (size, digest.hexdigest())
+    except (tarfile.TarError, EOFError):
+        raise ArchiveError("The archive could not be read to its end.") from None
+    return seen
+
+
+# --- The local record of what has been uploaded ----------------------------
+
+_CATALOG_SQL = """
+CREATE TABLE IF NOT EXISTS objects (
+    name TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    source TEXT,
+    source_path TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('uploading', 'verified', 'lost')),
+    cipher_sha256 TEXT,
+    cipher_size INTEGER,
+    files TEXT,
+    verified_at TEXT,
+    segment TEXT
+);
+CREATE INDEX IF NOT EXISTS objects_session ON objects(session_id);
+CREATE TABLE IF NOT EXISTS scans (
+    fingerprint TEXT PRIMARY KEY, rules TEXT NOT NULL, verdict TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS same_content (
+    fingerprint TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (fingerprint, name)
+);
+CREATE TABLE IF NOT EXISTS segments (
+    name TEXT PRIMARY KEY, number INTEGER, sha256 TEXT, state TEXT NOT NULL
+        CHECK (state IN ('sending', 'stored', 'set aside'))
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+_ROW = (
+    "name",
+    "session_id",
+    "source",
+    "source_path",
+    "fingerprint",
+    "recipient",
+    "cipher_sha256",
+    "cipher_size",
+    "files",
+    "verified_at",
+)
+_GENESIS = "0" * 64
+
+
+class Catalog:
+    """What is in the archive. Rebuildable from the archive with the key."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+        os.chmod(path, 0o600)
+        self.conn = sqlite3.connect(path, isolation_level=None, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        try:
+            self.conn.execute("PRAGMA synchronous = FULL")
+            # On a Mac, only this makes the drive itself write before we go on.
+            self.conn.execute("PRAGMA fullfsync = 1")
+            sound = self.conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            self.conn.executescript(_CATALOG_SQL)
+        except sqlite3.DatabaseError:
+            sound = False
+        if not sound:
+            raise ArchiveError("The local catalog is damaged. Move it and rebuild.")
+
+    def setting(self, key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (key,)
+        ).fetchone()
+        return row["value"] if row else None
+
+    def set(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO settings VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    def has(self, session_id: str, mark: str, recipient: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM objects WHERE session_id = ? AND recipient = ? "
+            "AND state = 'verified' AND (fingerprint = ? OR name IN "
+            "(SELECT name FROM same_content WHERE fingerprint = ?))",
+            (session_id, recipient, mark, mark),
+        ).fetchone()
+        return row is not None
+
+    def scanned(self, mark: str, rules: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT verdict FROM scans WHERE fingerprint = ? AND rules = ?",
+            (mark, rules),
+        ).fetchone()
+        return row["verdict"] if row else None
+
+    def record_scan(self, mark: str, rules: str, verdict: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO scans VALUES (?, ?, ?)", (mark, rules, verdict)
+        )
+
+    def begin(self, unit: Unit, mark: str, recipient: str) -> str:
+        """Name the object to upload to, before anything is sent."""
+
+        session_id = unit.main.session_id
+        rows = self.conn.execute(
+            "SELECT name FROM objects WHERE session_id = ? AND fingerprint = ? "
+            "AND recipient = ? AND state = 'uploading'",
+            (session_id, mark, recipient),
+        ).fetchall()
+        name = SESSION_PREFIX + secrets.token_hex(16)
+        if rows:
+            # Never write to a used name: a bucket lock would refuse it. What
+            # the interrupted try left behind shows up as an orphan in verify.
+            self.conn.execute(
+                "UPDATE objects SET name = ? WHERE name = ?", (name, rows[0]["name"])
+            )
+            return name
+        self.conn.execute(
+            "INSERT INTO objects (name, session_id, source, source_path, "
+            "fingerprint, recipient, state) VALUES (?, ?, ?, ?, ?, ?, 'uploading')",
+            (
+                name,
+                session_id,
+                unit.main["source"],
+                str(unit.main["source_path"]),
+                mark,
+                recipient,
+            ),
+        )
+        return name
+
+    def verified(self, name: str, sha256: str, size: int, files: list[dict]) -> None:
+        self.conn.execute(
+            "UPDATE objects SET state = 'verified', cipher_sha256 = ?, "
+            "cipher_size = ?, files = ?, verified_at = ? WHERE name = ?",
+            (
+                sha256,
+                size,
+                json.dumps(files),
+                datetime.now(UTC).isoformat(timespec="seconds"),
+                name,
+            ),
+        )
+
+    def chain(self) -> tuple[int, str]:
+        """Number and hash of the newest catalog segment."""
+
+        head = self.setting("chain") or f"0 {_GENESIS}"
+        number, _, sha256 = head.partition(" ")
+        return int(number), sha256
+
+    def unlisted(self) -> list[dict]:
+        rows = self.conn.execute(
+            f"SELECT {', '.join(_ROW)} FROM objects "
+            "WHERE state = 'verified' AND segment IS NULL ORDER BY name"
+        )
+        return [dict(row) for row in rows]
+
+    def next_segment(self) -> dict | None:
+        """Fix the next segment's content before it is sent.
+
+        A try that failed may still have reached the bucket, so a retry must
+        send the same content. Otherwise two segments would share a number.
+        """
+
+        if pending := self.setting("pending"):
+            return json.loads(pending)
+        rows = self.unlisted()
+        if not rows:
+            return None
+        number, previous = self.chain()
+        first = {"segment": number + 1, "previous": previous, "rows": len(rows)}
+        segment = {
+            "number": number + 1,
+            "names": [row["name"] for row in rows],
+            "lines": [json.dumps(line, sort_keys=True) for line in [first, *rows]],
+        }
+        self.set("pending", json.dumps(segment))
+        return segment
+
+    def sending(self, name: str, number: int, sha256: str) -> None:
+        self.conn.execute(
+            "INSERT INTO segments VALUES (?, ?, ?, 'sending')", (name, number, sha256)
+        )
+
+    def listed(self, segment: dict, name: str, sha256: str) -> None:
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.set("chain", f"{segment['number']} {sha256}")
+        self.conn.execute("DELETE FROM settings WHERE key = 'pending'")
+        self.conn.execute(
+            "UPDATE segments SET state = 'stored' WHERE name = ?", (name,)
+        )
+        self.conn.executemany(
+            "UPDATE objects SET segment = ? WHERE name = ?",
+            [(name, item) for item in segment["names"]],
+        )
+        self.conn.execute("COMMIT")
+
+    def segment_names(self, state: str | None = None) -> set[str]:
+        rows = self.conn.execute(
+            "SELECT name FROM segments WHERE ? IS NULL OR state = ?", (state, state)
+        )
+        return {row["name"] for row in rows}
+
+    def names(self) -> list[str]:
+        rows = self.conn.execute("SELECT name FROM objects WHERE state = 'verified'")
+        return [row["name"] for row in rows]
+
+    def lost(self, name: str) -> None:
+        """A stored object is gone or damaged: the next push sends it again."""
+
+        self.conn.execute("UPDATE objects SET state = 'lost' WHERE name = ?", (name,))
+
+    def holds(
+        self, session_id: str, mark: str, recipient: str, hashes: dict[str, str]
+    ) -> bool:
+        """Whether one archived version already has every one of these files."""
+
+        for row in self.find(session_id):
+            files = {r["name"]: r["sha256"] for r in json.loads(row["files"])}
+            if row["recipient"] == recipient and hashes.items() <= files.items():
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO same_content VALUES (?, ?)",
+                    (mark, row["name"]),
+                )
+                return True
+        return False
+
+    def add_from_archive(self, row: dict, segment: str) -> None:
+        self.conn.execute(
+            f"INSERT INTO objects ({', '.join(_ROW)}, state, segment) "
+            f"VALUES ({', '.join('?' * len(_ROW))}, 'verified', ?) "
+            "ON CONFLICT(name) DO NOTHING",
+            (*(row[key] for key in _ROW), segment),
+        )
+
+    def find(self, session_id: str) -> list[sqlite3.Row]:
+        """Verified versions of a session, newest first."""
+
+        return self.conn.execute(
+            "SELECT * FROM objects WHERE session_id = ? AND state = 'verified' "
+            "ORDER BY verified_at DESC, rowid DESC",
+            (session_id,),
+        ).fetchall()
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+# --- Upload ----------------------------------------------------------------
+
+
+def _store_and_check(
+    store: Store,
+    name: str,
+    write_plain: Callable[[BinaryIO], None],
+    recipient: str,
+    expected: Callable[[], dict[str, tuple]],
+) -> tuple[str, int]:
+    """Upload one object, download it, decrypt it and compare every file."""
+
+    one_time = OneTimeKey.like(recipient)
+    with contextlib.closing(
+        _Sealed(write_plain, [recipient, one_time.recipient])
+    ) as sealed:
+        store.put(name, sealed)
+        sha256, size = sealed.sha256(), sealed.size
+    with _opened(store.get(name), one_time.identity) as (plain, finish):
+        seen = _read_members(plain)
+        found = finish()
+    if found != (sha256, size) or seen != expected():
+        raise IntegrityError("The stored object differs from what was uploaded.")
+    return sha256, size
+
+
+def scan_members(
+    selection: Selection, members: list[Member]
+) -> tuple[str, dict[str, str]]:
+    """Judge the session by its own text, before anything is sent; hash it too."""
+
+    verdict, hashes = ALLOW, {}
+    for member in members:
+        with _open_source(member) as handle:
+            reader = _HashingReader(handle)
+            found = scan(selection.rules, selection.excluded_ids, file_chunks(reader))
+            while reader.read(_CHUNK):
+                pass
+        hashes[member.name] = reader.digest.hexdigest()
+        if found == EXCLUDED:
+            return EXCLUDED, hashes
+        verdict = found if found != ALLOW else verdict
+    return verdict, hashes
+
+
+def upload_session(
+    store: Store,
+    catalog: Catalog,
+    unit: Unit,
+    selection: Selection,
+    recipient: str,
+    settled_ns: int,
+) -> str:
+    """Archive one session and return what happened to it, in a few words."""
+
+    members = session_members(unit)
+    if max(m.mtime_ns for m in members) > settled_ns:
+        return "not settled"
+    mark = fingerprint(members)
+    session_id = unit.main.session_id
+    if catalog.has(session_id, mark, recipient):
+        return "already archived"
+    verdict = catalog.scanned(mark, selection.rules.digest)
+    if verdict in (None, ALLOW):
+        verdict, scanned = scan_members(selection, members)
+        catalog.record_scan(mark, selection.rules.digest, verdict)
+    if verdict != ALLOW:
+        return f"left out after its text was checked ({verdict})"
+    if catalog.holds(session_id, mark, recipient, scanned):
+        # Claude Code removes old files and Logpile's copy takes their place.
+        return "already archived"
+
+    name = catalog.begin(unit, mark, recipient)
+    main = Path(str(unit.main["source_path"]))
+    meta = {
+        "format": FORMAT,
+        "session_id": session_id,
+        "source": unit.main["source"],
+        "source_path": str(main),
+        "home": str(Path.home()),
+        "stem": main.stem,
+        "archived_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    hashes: dict[str, str] = {}
+    indexed = {str(s["source_path"]): s["file_hash"] for s in unit.members}
+
+    def confirm() -> None:
+        # What is sent must be what the text check read.
+        if hashes != scanned or session_members(unit) != members:
+            raise SourceChanged("A session changed during its upload.")
+        for member in members:
+            want = indexed.get(str(main.parent / member.name))
+            if member.from_copy and hashes[member.name] != want:
+                raise SourceChanged("Logpile's copy differs from the indexed original.")
+
+    def expected() -> dict[str, tuple]:
+        want = {m.name: (m.size, hashes[m.name]) for m in members}
+        data = _meta_bytes(meta, members, hashes)
+        want[main.stem + META_SUFFIX] = (len(data), hashlib.sha256(data).hexdigest())
+        return want
+
+    writer = _session_writer(members, meta, hashes, confirm)
+    sha256, size = _store_and_check(store, name, writer, recipient, expected)
+    catalog.verified(name, sha256, size, _file_records(members, hashes))
+    return UPLOADED
+
+
+def publish_catalog(store: Store, catalog: Catalog, recipient: str) -> int:
+    """Store the new catalog rows, encrypted, so a new machine can find them.
+
+    Each segment names the hash of the one before it. The newest hash, printed
+    as HEAD, therefore pins every segment and every object's hash.
+    """
+
+    total = 0
+    while segment := catalog.next_segment():
+        data = "".join(line + "\n" for line in segment["lines"]).encode()
+        member = f"catalog-{segment['number']:06d}.jsonl"
+        sha256 = hashlib.sha256(data).hexdigest()
+        name = f"{CATALOG_PREFIX}{segment['number']:06d}-{secrets.token_hex(8)}"
+        catalog.sending(name, segment["number"], sha256)
+
+        def write(out: BinaryIO, member=member, data=data) -> None:
+            with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                info = _tar_info(member, len(data), 0, 0o600)
+                tar.addfile(info, io.BytesIO(data))
+
+        want = {member: (len(data), sha256)}
+        _store_and_check(store, name, write, recipient, lambda want=want: want)
+        catalog.listed(segment, name, sha256)
+        total += len(segment["names"])
+    return total
+
+
+@dataclass
+class PushResult:
+    counts: Counter
+    stopped: str | None = None
+    unlisted: int = 0
+
+
+@contextlib.contextmanager
+def single_run(folder: Path) -> Iterator[None]:
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (folder / "lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ArchiveError("Another archive run is going.") from None
+        yield
+
+
+def push(
+    store: Store,
+    catalog: Catalog,
+    selection: Selection,
+    recipient: str,
+    *,
+    settle_days: float,
+    still_allowed: Callable[[], bool],
+    limit: int | None = None,
+    catalog_every: int = 500,
+    say: Callable[[str], None] = lambda _: None,
+) -> PushResult:
+    """Upload every settled session that is not archived yet.
+
+    Interrupting this at any point is safe: a session counts as archived only
+    once it has been downloaded, decrypted and compared, and the next run
+    starts an unfinished one again. Nothing in the bucket is replaced or
+    deleted, and nothing local is changed.
+    """
+
+    if catalog.setting("checked_recipient") != recipient:
+        raise ArchiveError("The owner's key has not been proven here yet.")
+    if (catalog.setting("place") or store.place) != store.place:
+        raise ArchiveError("This catalog belongs to another bucket.")
+    catalog.set("place", store.place)
+    if catalog.setting("broken"):
+        raise ArchiveError("The archive's catalog has gaps. Nothing more is added.")
+    if {name for name, _ in store.sizes(CATALOG_PREFIX)} - catalog.segment_names():
+        # Going on would start a second chain beside the one already there.
+        raise ArchiveError(
+            "The archive has catalog parts this machine lacks. Run 'archive rebuild'."
+        )
+    result = PushResult(Counter())
+    settled_ns = time.time_ns() - int(settle_days * 86_400 * 1_000_000_000)
+    publish_catalog(store, catalog, recipient)
+    failures = 0
+    for unit in selection.allowed:
+        if limit is not None and result.counts[UPLOADED] >= limit:
+            result.stopped = "limit reached"
+            break
+        if not still_allowed():
+            result.stopped = "the lists changed"
+            break
+        try:
+            outcome = upload_session(
+                store, catalog, unit, selection, recipient, settled_ns
+            )
+        except SourceChanged:
+            outcome = "changed or unreadable"
+        except IntegrityError:
+            raise
+        except sqlite3.Error:
+            raise
+        except Exception:
+            outcome = "failed"
+        result.counts[outcome] += 1
+        if outcome == UPLOADED:
+            failures = 0
+            if result.counts[UPLOADED] % catalog_every == 0:
+                publish_catalog(store, catalog, recipient)
+                say(f"{result.counts[UPLOADED]} sessions uploaded and checked")
+        elif outcome == "failed":
+            failures += 1
+            if failures == 3:
+                result.stopped = "three uploads in a row failed"
+                break
+    try:
+        publish_catalog(store, catalog, recipient)
+    except IntegrityError:
+        raise
+    except Exception:
+        result.stopped = result.stopped or "the catalog could not be stored"
+    result.unlisted = len(catalog.unlisted())
+    return result
+
+
+def verify(
+    store: Store, catalog: Catalog, sample: int | None, identity: bytes | None = None
+) -> Counter:
+    """Compare the bucket with the catalog; download ``sample`` objects (None: all).
+
+    Without a key this proves the stored bytes are still those that were
+    decrypted and compared at upload. With the owner's key it also opens each
+    downloaded object and compares every file with the catalog. An object that
+    fails is marked lost, so the next push sends that session again.
+    """
+
+    if (catalog.setting("place") or store.place) != store.place:
+        raise ArchiveError("This catalog belongs to another bucket.")
+    stored = dict(store.sizes(SESSION_PREFIX))
+    rows = catalog.conn.execute(
+        "SELECT * FROM objects WHERE state = 'verified'"
+    ).fetchall()
+    counts: Counter = Counter()
+    good = []
+    for row in rows:
+        size = stored.pop(row["name"], None)
+        if size == row["cipher_size"]:
+            counts["listed"] += 1
+            good.append(row)
+        else:
+            counts["missing" if size is None else "wrong size"] += 1
+            catalog.lost(row["name"])
+    counts["unfinished leftovers"] = len(stored)
+    parts = {name for name, _ in store.sizes(CATALOG_PREFIX)}
+    counts["catalog parts missing"] = len(catalog.segment_names("stored") - parts)
+    if sample is not None and sample < len(good):
+        good = random.SystemRandom().sample(good, sample)
+    for row in good:
+        if identity is None:
+            digest = hashlib.sha256()
+            for chunk in store.get(row["name"]):
+                digest.update(chunk)
+            same = digest.hexdigest() == row["cipher_sha256"]
+        else:
+            try:
+                same = _open_archived(store, row, identity)[0]
+            except IntegrityError:
+                same = False
+        done = "opened" if identity else "downloaded"
+        counts[f"{done} and equal" if same else "downloaded and different"] += 1
+        if not same:
+            catalog.lost(row["name"])
+    return counts
+
+
+# --- Recovery --------------------------------------------------------------
+
+
+def _open_archived(
+    store: Store,
+    row: sqlite3.Row,
+    identity: bytes,
+    keep: Callable | None = None,
+) -> tuple[bool, dict]:
+    """Open one object and compare it with its catalog row."""
+
+    stem = PurePosixPath(row["source_path"]).stem
+    kept = _Kept()
+
+    def sink(name: str) -> BinaryIO | None:
+        if name == stem + META_SUFFIX:
+            return kept
+        return keep(name) if keep else None
+
+    with _opened(store.get(row["name"]), identity) as (plain, finish):
+        seen = _read_members(plain, sink)
+        sha256, _ = finish()
+    if sha256 != row["cipher_sha256"] or not seen.pop(stem + META_SUFFIX, None):
+        raise IntegrityError("The stored object is not the one that was archived.")
+    want = {r["name"]: (r["size"], r["sha256"]) for r in json.loads(row["files"])}
+    meta = json.loads(kept.getvalue())
+    if seen != want or meta["session_id"] != row["session_id"]:
+        raise IntegrityError("The stored files differ from the catalog.")
+    return True, meta
+
+
+class _Kept(io.BytesIO):
+    def close(self) -> None:
+        """Stay readable after the reader is done with it."""
+
+
+@dataclass(frozen=True)
+class Rebuilt:
+    sessions: int
+    head: str
+    set_aside: int  # Parts this key does not open, or that are not catalog parts.
+    broken: bool  # Parts are missing or contradict each other.
+
+
+def _read_segment(
+    store: Store, name: str, identity: bytes
+) -> tuple[int, str, str, list[dict]]:
+    kept = _Kept()
+    with _opened(store.get(name), identity) as (plain, finish):
+        seen = _read_members(plain, lambda _name: kept)
+        finish()
+    if len(seen) != 1:
+        raise ArchiveError("That is not a catalog part.")
+    first, *rows = [json.loads(line) for line in kept.getvalue().splitlines()]
+    if first["rows"] != len(rows) or any(set(row) != set(_ROW) for row in rows):
+        raise ArchiveError("That is not a catalog part.")
+    ((_, sha256),) = seen.values()
+    return int(first["segment"]), str(first["previous"]), sha256, rows
+
+
+def rebuild_catalog(
+    store: Store, catalog: Catalog, identity: bytes, head: str | None = None
+) -> Rebuilt:
+    """Learn what the archive holds from its encrypted catalog segments.
+
+    Everything readable is loaded, so one damaged or foreign object never
+    stands between the owner and the rest. Gaps are reported, and stop later
+    uploads but not restores.
+    """
+
+    if (catalog.setting("place") or store.place) != store.place:
+        raise ArchiveError("This catalog belongs to another bucket.")
+    chain: dict[int, set[tuple[str, str]]] = {}
+    loaded: list[tuple[str, int, str, list[dict]]] = []
+    aside: list[str] = []
+    for name, _ in store.sizes(CATALOG_PREFIX):
+        try:
+            number, previous, sha256, rows = _read_segment(store, name, identity)
+        except (ArchiveError, ValueError, KeyError, TypeError):
+            aside.append(name)
+            continue
+        chain.setdefault(number, set()).add((previous, sha256))
+        loaded.append((name, number, sha256, rows))
+    if aside and not loaded:
+        raise ArchiveError("This key opens none of the archive's catalog.")
+    links = [chain.get(number, set()) for number in range(1, max(chain, default=0) + 1)]
+    broken = any(len(link) != 1 for link in links)
+    hashes = [_GENESIS]
+    for link in [] if broken else links:
+        ((previous, sha256),) = link
+        broken = broken or previous != hashes[-1]
+        hashes.append(sha256)
+    if head is not None:
+        number, _, start = head.strip().removeprefix("HEAD ").partition(" ")
+        if not number.isdigit() or len(start) < 16:
+            raise ArchiveError("--head is a number and at least 16 characters.")
+        known = {sha256 for _, sha256 in chain.get(int(number), ())}
+        if not any(sha256.startswith(start) for sha256 in known):
+            raise IntegrityError("The archive lacks the catalog part you noted.")
+    newest = f"{len(hashes) - 1} {hashes[-1]}"
+    catalog.conn.execute("BEGIN IMMEDIATE")
+    for name, number, sha256, rows in loaded:
+        catalog.conn.execute(
+            "INSERT OR REPLACE INTO segments VALUES (?, ?, ?, 'stored')",
+            (name, number, sha256),
+        )
+        for row in rows:
+            catalog.add_from_archive(row, name)
+    catalog.conn.executemany(
+        "INSERT OR REPLACE INTO segments VALUES (?, NULL, NULL, 'set aside')",
+        [(name,) for name in aside],
+    )
+    catalog.set("place", store.place)
+    catalog.set("chain", newest)
+    catalog.set("broken", "yes" if broken else "")
+    catalog.conn.execute("DELETE FROM settings WHERE key = 'pending'")
+    catalog.conn.execute("COMMIT")
+    names = {row["name"] for *_, rows in loaded for row in rows}
+    return Rebuilt(len(names), newest, len(aside), broken)
+
+
+def restore_session(
+    store: Store,
+    catalog: Catalog,
+    session_id: str,
+    identity: bytes,
+    *,
+    dest: Path | None = None,
+    version: int = 1,
+) -> Path:
+    """Bring one session back exactly. Never replaces an existing file.
+
+    ``version`` 1 is the newest. An older one can hold files that were already
+    gone from this machine when the newest was stored.
+    """
+
+    rows = catalog.find(session_id)
+    if not rows:
+        raise ArchiveError("That session is not in the archive's catalog.")
+    if not 1 <= version <= len(rows):
+        raise ArchiveError(f"That session has {len(rows)} archived version(s).")
+    row = rows[version - 1]
+    original = PurePosixPath(row["source_path"])
+    records = {_safe_name(r["name"]): r for r in json.loads(row["files"])}
+    folder = dest or _existing_parent(Path.home() / ".claude")
+    folder.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix=".logpile-restore-", dir=folder))
+    try:
+
+        def keep(name: str) -> BinaryIO:
+            path = scratch / name
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            return os.fdopen(os.open(path, flags, 0o600), "wb")
+
+        _, meta = _open_archived(store, row, identity, keep)
+        for name, record in records.items():
+            path = scratch / name
+            os.chmod(path, record["mode"] & 0o777)
+            os.utime(path, ns=(record["mtime_ns"], record["mtime_ns"]))
+        if dest is not None:
+            base = dest
+        elif original.is_relative_to(meta["home"]):
+            base = Path.home() / original.parent.relative_to(meta["home"])
+        else:
+            raise ArchiveError("That session lay outside the home folder; use --to.")
+        _place(scratch, records, original.name, base)
+        return base / original.name
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _existing_parent(folder: Path) -> Path:
+    while not folder.is_dir():
+        folder = folder.parent
+    return folder
+
+
+def _holds(path: Path, record: dict) -> bool:
+    """Whether ``path`` already is this archived file, from an earlier try."""
+
+    if path.is_symlink() or not path.is_file():
+        return False
+    if path.stat().st_size != record["size"]:
+        return False
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest() == record["sha256"]
+
+
+def _place(scratch: Path, records: dict, transcript: str, base: Path) -> None:
+    """Hard-link verified files into place; undo everything on a clash."""
+
+    if os.path.lexists(base / transcript):
+        raise ArchiveError("That session is already there; left alone.")
+    # A restore that was cut off left some of the same files behind.
+    todo = [name for name, r in records.items() if not _holds(base / name, r)]
+    if any(os.path.lexists(base / name) for name in todo):
+        raise ArchiveError("A different file already exists there; left alone.")
+    placed: list[Path] = []
+    try:
+        # The transcript goes last, so a session never appears half restored.
+        for name in sorted(todo, key=lambda item: (item == transcript, item)):
+            path = base / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.parent.resolve().is_relative_to(base.resolve()):
+                raise OSError
+            os.link(scratch / name, path)
+            placed.append(path)
+    except OSError:
+        for path in placed:
+            path.unlink(missing_ok=True)
+        raise ArchiveError("The session could not be put back; nothing kept.") from None

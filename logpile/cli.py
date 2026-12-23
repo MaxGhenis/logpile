@@ -10,6 +10,8 @@ from pathlib import Path
 
 import click
 
+from .archive_cli import archive_group
+
 
 def _default_root() -> Path:
     logpile_root = Path.home() / "logpile"
@@ -1585,6 +1587,9 @@ def publish_queue(
             return
         for line in format_publish_queue(candidates):
             click.echo(line)
+
+
+cli.add_command(archive_group)
 
 
 @cli.group(name="backup")

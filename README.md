@@ -29,7 +29,7 @@ on `PATH` (for example, `ln -s ~/logpile/logpile.sh ~/bin/logpile`).
 
 `./logpile.sh serve` builds and starts the Next.js app. Add `--dev` for HMR during development. Add `--public` to expose only public sessions and profiles (safe for hosted instances).
 
-Logpile is local-first by default. Nothing leaves your machine unless you opt into the cloud backend with `LOGPILE_BACKEND=cloud`, `--backend cloud`, or the `logpile backup` commands.
+Logpile is local-first by default. Nothing leaves your machine unless you opt into the cloud backend with `LOGPILE_BACKEND=cloud`, `--backend cloud`, or the `logpile backup` or `logpile archive` commands.
 
 ---
 
@@ -354,6 +354,65 @@ including profiles, visibility and review decisions, and rules. It does not
 copy transcript JSONL files. Preserve those separately with the cloud backup
 workflow below or an appropriate filesystem backup; do not copy or commit the
 live `logpile.db` while WAL mode is active.
+
+### `logpile archive`
+
+Keeps whole sessions, encrypted, in private R2 or S3 storage. Each session is
+compressed and encrypted with [age](https://age-encryption.org) on this machine
+before it is sent, then downloaded, decrypted and compared file by file before
+it counts as archived. Object names are random. Nothing local is changed or
+deleted, and nothing in the bucket is replaced or deleted.
+
+It needs age 1.3 or later, zstd and the `cloud` extra. It uses the same R2
+settings as `logpile backup`.
+
+```bash
+# Owner, in a plain terminal: make the key and keep its ten words in two places.
+logpile archive init
+
+# Count what may go up. Contacts nothing.
+logpile archive plan
+
+# Upload. Safe to stop and run again. The first 25 sessions wait for a check.
+logpile archive push
+
+# Compare the bucket with the catalog. The owner adds --open to decrypt too.
+logpile archive verify
+logpile archive verify --open
+
+# Bring one session back exactly, or learn the archive's contents elsewhere.
+logpile archive restore SESSION_ID
+logpile archive rebuild
+```
+
+`push` sends only what `~/.logpile-archive/policy.json` allows, and leaves out
+and counts everything else:
+
+```json
+{
+  "allow": ["~/archive/allowed-repositories.txt"],
+  "exclude": ["~/archive/excluded.txt"],
+  "exclude_ids": ["~/archive/excluded-session-ids.txt"],
+  "neutral": ["~/archive/shared-tool-folders.txt"]
+}
+```
+
+Each file has one entry per line. Excluded lines take the forms
+`prefix PATH`, `path-contains TEXT`, `component-contains TEXT`,
+`name-contains TEXT`, `ids-file FILE` and `endings-file FILE`; a file may be
+pinned as `FILE@SHA256`. A missing, empty or unreadable list stops the run. A
+session is also left out when it, a parent or a subagent used a folder that is
+not allowed, or when its text mentions an excluded folder or session.
+
+The private key never reaches the screen, and reaches the disk and the bucket
+only sealed with the ten words. Whoever loses every copy of the words loses the
+archive. Restores need the bucket and the words, not this machine or Logpile:
+the bucket holds the sealed key and instructions for age, zstd and tar.
+
+Sizes, upload times and the number of sessions stay visible to the storage
+provider. Empty folders, extended attributes and creation times are not kept.
+`logpile backup` is separate: it uploads transcripts without this encryption
+and without these lists.
 
 ### `logpile backup`
 

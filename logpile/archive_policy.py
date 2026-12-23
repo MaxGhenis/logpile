@@ -1,0 +1,542 @@
+"""Which sessions the encrypted archive may upload.
+
+The rule is default deny. A session goes up only when every fact the index
+holds about it, and about every session related to it, points inside a folder
+on the owner's allow list and matches nothing on the exclusion lists. The
+decision uses the local index only: no transcript is opened to make it, and
+results are reported as counts, never as names.
+
+The lists live outside this repository. ``policy.json`` names them::
+
+    {"allow": ["/abs/allow.txt"],
+     "exclude": ["/abs/typed-list.txt"],
+     "exclude_ids": ["/abs/session-ids.txt"],
+     "neutral": ["/abs/neutral.txt"]}
+
+An allow file holds one repository root per line: code confirmed as public. A
+neutral file (optional) holds folders a session may touch without that making
+it eligible or doubtful. An id file holds one id per line. A typed exclusion
+file holds one directive per line:
+
+    prefix PATH               path starts with this string
+    path-contains TEXT        path contains this text
+    component-contains TEXT   some folder or file name contains this text
+    name-contains TEXT        the file name contains this text
+    ids-file PATH             file of ids, one per line
+    endings-file PATH         file of name endings, one per line
+
+A file named by a directive may carry a pin, ``PATH@SHA256``. It must match.
+
+``#`` starts a comment line. Matching ignores case. A missing, unreadable or
+empty list, or a directive this module does not know, stops the run.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+ALLOW = "allow"
+EXCLUDED = "excluded"
+UNSURE = "unsure"
+
+_SESSION_COLUMNS = (
+    "session_id",
+    "source",
+    "project",
+    "workspace_root",
+    "worktree_root",
+    "repo_root",
+    "repo_name",
+    "git_branch",
+    "source_path",
+    "shared_path",
+    "parent_session_id",
+    "parent_thread_id",
+    "thread_id",
+    "file_hash",
+    "file_size",
+    "visibility",
+)
+_FOLDER_COLUMNS = ("workspace_root", "worktree_root", "repo_root")
+_TEXT_COLUMNS = (
+    "project",
+    "workspace_root",
+    "worktree_root",
+    "repo_root",
+    "repo_name",
+    "git_branch",
+    "source_path",
+    "shared_path",
+)
+# Paths outside the home folder that hold no one's work.
+_NEUTRAL_PREFIXES = (
+    "/bin/",
+    "/dev/",
+    "/etc/",
+    "/opt/homebrew/",
+    "/private/etc/",
+    "/private/tmp/",
+    "/private/var/folders/",
+    "/tmp/",
+    "/usr/",
+    "/var/folders/",
+)
+_UUID = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_CWD = re.compile(rb'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_SCAN_CHUNK = 4 * 1024 * 1024
+_SCAN_OVERLAP = 16 * 1024
+
+
+class PolicyError(RuntimeError):
+    """The lists cannot be trusted, so nothing may be uploaded."""
+
+
+def _read_lines(path: Path, digest, pin: str | None = None) -> list[str]:
+    try:
+        data = path.read_bytes()
+        text = data.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PolicyError(f"Cannot read an archive list ({type(exc).__name__}).") from (
+            None
+        )
+    if pin is not None and hashlib.sha256(data).hexdigest() != pin:
+        raise PolicyError("A pinned archive list has changed.")
+    digest.update(len(data).to_bytes(8, "big") + data)
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("#")]
+    if not lines:
+        raise PolicyError("An archive list is empty.")
+    return lines
+
+
+def _fold(text: str) -> str:
+    return text.casefold()
+
+
+def encoded_folder(path: str) -> str:
+    """Claude Code's folder name for a working directory."""
+
+    return re.sub(r"[^a-z0-9]", "-", _fold(path))
+
+
+def _deepest(value: str, roots: Iterable[str]) -> int:
+    """Length of the longest root that is ``value`` or contains it, else 0."""
+
+    return max(
+        (len(r) for r in roots if value == r or value.startswith(r + "/")), default=0
+    )
+
+
+@dataclass(frozen=True)
+class Rules:
+    allow: tuple[str, ...]
+    prefixes: tuple[str, ...] = ()
+    contains: tuple[str, ...] = ()
+    components: tuple[str, ...] = ()
+    names: tuple[str, ...] = ()
+    ids: tuple[str, ...] = ()
+    endings: tuple[str, ...] = ()
+    neutral: tuple[str, ...] = ()
+    # Repositories the index knows that are not on the allow list. One nested
+    # inside an allowed folder is still not allowed.
+    foreign: tuple[str, ...] = ()
+    digest: str = ""
+
+    def excludes_text(self, text: str) -> bool:
+        """Whether one path-like value matches any exclusion."""
+
+        value = _fold(os.path.expanduser(text))
+        parts = [part for part in value.split("/") if part]
+        encoded = [part for part in parts if part.startswith("-")]
+        return (
+            any(value.startswith(prefix) for prefix in self.prefixes)
+            or any(
+                part.startswith(encoded_folder(prefix.rstrip("/")))
+                for prefix in self.prefixes
+                for part in encoded
+            )
+            or any(item in value for item in self.contains)
+            or any(
+                encoded_folder(item) in part
+                for item in self.contains
+                for part in encoded
+            )
+            or any(item in part for item in self.components for part in parts)
+            or bool(parts and any(item in parts[-1] for item in self.names))
+            or any(item in value for item in self.ids)
+            or any(part.endswith(item) for item in self.endings for part in parts)
+        )
+
+    def allows_path(self, text: str) -> bool:
+        """Whether the deepest known folder around ``text`` is an allowed one."""
+
+        value = _fold(os.path.normpath(os.path.expanduser(text)))
+        return _deepest(value, self.allow) > _deepest(value, self.foreign)
+
+    def allows_repo(self, text: str) -> bool:
+        """Whether ``text`` is an allowed root itself, or one of its worktrees."""
+
+        value = _fold(os.path.normpath(os.path.expanduser(text)))
+        return any(
+            value == root or value.startswith(root + "/.claude/worktrees/")
+            for root in self.allow
+        )
+
+    def tolerates_path(self, text: str) -> bool:
+        value = _fold(os.path.normpath(os.path.expanduser(text)))
+        home = _fold(os.path.normpath(str(Path.home())))
+        return (
+            self.allows_path(text)
+            or (value.startswith(_NEUTRAL_PREFIXES) and not _deepest(value, [home]))
+            or _deepest(value, self.neutral) > _deepest(value, self.foreign)
+        )
+
+
+def load_rules(policy_path: Path) -> Rules:
+    """Read every list once. Any doubt raises ``PolicyError``."""
+
+    digest = hashlib.sha256()
+    raw = "\n".join(_read_lines(policy_path, digest))
+    try:
+        config = json.loads(raw)
+    except ValueError:
+        raise PolicyError("policy.json is not valid JSON.") from None
+    known = {"allow", "exclude", "exclude_ids", "neutral"}
+    if not isinstance(config, dict) or set(config) - known:
+        raise PolicyError("policy.json holds a key this version does not know.")
+    for key in known:
+        value = config.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise PolicyError(f"policy.json: {key} must be a list of file paths.")
+    if not config.get("allow") or not config.get("exclude"):
+        raise PolicyError("policy.json must name an allow list and an exclusion list.")
+
+    def lines(name: str) -> list[str]:
+        pinned = re.fullmatch(r"(.+)@([0-9a-f]{64})", name)
+        path = Path(os.path.expanduser(pinned[1] if pinned else name))
+        if not path.is_absolute():
+            raise PolicyError("An archive list's path is not absolute.")
+        return _read_lines(path, digest, pinned[2] if pinned else None)
+
+    home = _fold(os.path.normpath(str(Path.home())) + "/")
+
+    def folders(names: list[str]) -> tuple[str, ...]:
+        roots = set()
+        for name in names:
+            for line in lines(name):
+                root = _fold(os.path.normpath(os.path.expanduser(line)))
+                if not os.path.isabs(root) or home.startswith(root.rstrip("/") + "/"):
+                    # "/", "/Users" and the home folder would allow everything.
+                    raise PolicyError("A folder list holds a folder that is too broad.")
+                roots.add(root)
+        return tuple(sorted(roots))
+
+    allow = folders(config["allow"])
+    found: dict[str, list[str]] = defaultdict(list)
+    for name in config.get("exclude_ids", []):
+        found["ids"] += [line.split()[0] for line in lines(name)]
+    fields = {
+        "prefix": "prefixes",
+        "path-contains": "contains",
+        "component-contains": "components",
+        "name-contains": "names",
+    }
+    for name in config["exclude"]:
+        for line in lines(name):
+            directive, _, argument = line.partition(" ")
+            argument = argument.strip()
+            if not argument:
+                raise PolicyError("An exclusion line has no value.")
+            if directive in fields:
+                if directive == "prefix":
+                    argument = os.path.expanduser(argument)
+                found[fields[directive]].append(argument)
+            elif directive == "ids-file":
+                found["ids"] += [item.split()[0] for item in lines(argument)]
+            elif directive == "endings-file":
+                found["endings"] += [item.split()[0] for item in lines(argument)]
+            else:
+                raise PolicyError("An exclusion list holds an unknown directive.")
+    return Rules(
+        allow=allow,
+        neutral=folders(config.get("neutral", [])),
+        digest=digest.hexdigest(),
+        **{key: tuple(sorted({_fold(v) for v in vals})) for key, vals in found.items()},
+    )
+
+
+@dataclass(frozen=True)
+class IndexedSession:
+    """The index's facts about one session."""
+
+    session_id: str
+    values: dict[str, object]
+
+    def __getitem__(self, key: str):
+        return self.values.get(key)
+
+
+@dataclass
+class Unit:
+    """One main transcript and the subagent transcripts stored beneath it."""
+
+    main: IndexedSession
+    children: list[IndexedSession] = field(default_factory=list)
+
+    @property
+    def members(self) -> list[IndexedSession]:
+        return [self.main, *self.children]
+
+
+@dataclass
+class Selection:
+    allowed: list[Unit]
+    counts: Counter
+    rules: Rules
+    excluded_ids: frozenset[str]
+
+
+def open_index(db_path: Path) -> sqlite3.Connection:
+    """Open the index without writing beside it.
+
+    A WAL database whose ``-wal`` file is gone cannot be opened read-only the
+    usual way, because SQLite would have to create one. It is then complete in
+    its main file, so ``immutable`` reads it. ``check_index_unchanged`` must
+    confirm afterwards that no writer started meanwhile.
+    """
+
+    wal = Path(f"{db_path}-wal")
+    suffix = "?mode=ro" if wal.exists() else "?mode=ro&immutable=1"
+    conn = sqlite3.connect(db_path.resolve().as_uri() + suffix, uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def index_stamp(db_path: Path) -> tuple:
+    stat = db_path.stat()
+    return (
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        Path(f"{db_path}-wal").exists(),
+    )
+
+
+def load_sessions(conn: sqlite3.Connection) -> list[IndexedSession]:
+    present = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+    missing = {"session_id", "source_path", "repo_root", "workspace_root"} - present
+    if missing:
+        raise PolicyError("The index lacks columns the exclusions need.")
+    columns = [name for name in _SESSION_COLUMNS if name in present]
+    return [
+        IndexedSession(row["session_id"], dict(row))
+        for row in conn.execute(f"SELECT {', '.join(columns)} FROM sessions")
+    ]
+
+
+def touched_paths(conn: sqlite3.Connection, session_id: str) -> Iterator[str]:
+    for row in conn.execute(
+        "SELECT raw_path, normalized_path FROM session_paths WHERE session_id = ?",
+        (session_id,),
+    ):
+        yield from (value for value in row if value)
+
+
+def _judge_facts(rules: Rules, session: IndexedSession) -> str:
+    texts = [str(session[name]) for name in _TEXT_COLUMNS if session[name]]
+    ids = [
+        _fold(str(session[name]))
+        for name in ("session_id", "thread_id", "parent_session_id", "parent_thread_id")
+        if session[name]
+    ]
+    if any(item in value for item in rules.ids for value in ids):
+        return EXCLUDED
+    if session["visibility"] == "private":
+        return EXCLUDED
+    if any(rules.excludes_text(text) for text in texts):
+        return EXCLUDED
+    if not session["workspace_root"] or not session["source_path"]:
+        return UNSURE
+    # The index records no repository when a worktree was gone by sync time;
+    # its folder still says which repository it belonged to.
+    repo = session["repo_root"] or session["workspace_root"]
+    if session["file_size"] is None or not rules.allows_repo(str(repo)):
+        return UNSURE
+    folders = [str(session[name]) for name in _FOLDER_COLUMNS if session[name]]
+    return ALLOW if all(rules.allows_path(folder) for folder in folders) else UNSURE
+
+
+def _judge_touched(rules: Rules, paths: Iterable[str]) -> str:
+    verdict = ALLOW
+    for text in paths:
+        if rules.excludes_text(text):
+            return EXCLUDED
+        expanded = os.path.expanduser(text)
+        if not os.path.isabs(expanded):
+            # Relative paths stay in the working folder unless they climb out.
+            if ".." in Path(text).parts:
+                verdict = UNSURE
+            continue
+        if not rules.tolerates_path(expanded):
+            verdict = UNSURE
+    return verdict
+
+
+def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) -> str:
+    """Judge an already allowed file by its own text, on this machine only.
+
+    The index knows a session's first working folder but not later ones, and
+    does not know every fork. This looks for a working folder outside the
+    allowed ones, for an excluded path or id, and for any excluded session's id.
+    """
+
+    needles = [
+        item.encode()
+        for item in {
+            *rules.ids,
+            *rules.prefixes,
+            *(encoded_folder(prefix.rstrip("/")) for prefix in rules.prefixes),
+            *(p.replace(_fold(str(Path.home())), "~") for p in rules.prefixes),
+        }
+    ]
+    verdict, tail = ALLOW, b""
+    for chunk in chunks:
+        window = tail + chunk
+        folded = window.lower().replace(b"\\/", b"/")
+        if any(needle in folded for needle in needles):
+            return EXCLUDED
+        if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
+            return EXCLUDED
+        for raw in set(_CWD.findall(window)):
+            try:
+                folder = json.loads(b'"' + raw + b'"')
+            except ValueError:
+                verdict = UNSURE
+                continue
+            if rules.excludes_text(folder):
+                return EXCLUDED
+            if not rules.tolerates_path(folder):
+                verdict = UNSURE
+        tail = window[-_SCAN_OVERLAP:]
+    return verdict
+
+
+def file_chunks(handle) -> Iterator[bytes]:
+    while chunk := handle.read(_SCAN_CHUNK):
+        yield chunk
+
+
+def _families(sessions: list[IndexedSession]) -> dict[str, str]:
+    """Map each session to its family: parents, children and shared folders."""
+
+    root: dict[str, str] = {}
+
+    def find(key: str) -> str:
+        root.setdefault(key, key)
+        while root[key] != key:
+            root[key] = root[root[key]]
+            key = root[key]
+        return key
+
+    for session in sessions:
+        own = find(f"s:{session.session_id}")
+        links = [
+            f"s:{session[name]}" for name in ("parent_session_id",) if session[name]
+        ]
+        links += [
+            f"t:{session[name]}"
+            for name in ("thread_id", "parent_thread_id")
+            if session[name]
+        ]
+        if session["source_path"]:
+            links.append(f"p:{main_transcript(str(session['source_path']))}")
+        for link in links:
+            root[find(link)] = own
+            own = find(own)
+    return {s.session_id: find(f"s:{s.session_id}") for s in sessions}
+
+
+def main_transcript(source_path: str) -> str:
+    """The main transcript a path belongs to (itself, unless a subagent's)."""
+
+    head, marker, _ = source_path.partition("/subagents/")
+    return f"{head}.jsonl" if marker else source_path
+
+
+_RANK = {ALLOW: 0, UNSURE: 1, EXCLUDED: 2}
+
+
+def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
+    """Choose the sessions that may go up; count the rest by reason."""
+
+    sessions = load_sessions(conn)
+    known_roots = {
+        _fold(os.path.normpath(str(s["repo_root"]))) for s in sessions if s["repo_root"]
+    }
+    rules = replace(
+        rules,
+        foreign=tuple(sorted(r for r in known_roots if not rules.allows_repo(r))),
+    )
+    family_of = _families(sessions)
+    threads = {str(s["thread_id"]) for s in sessions if s["thread_id"]}
+    present = {s.session_id for s in sessions}
+    verdicts: dict[str, str] = defaultdict(lambda: ALLOW)
+
+    def worsen(session: IndexedSession, verdict: str) -> None:
+        family = family_of[session.session_id]
+        if _RANK[verdict] > _RANK[verdicts[family]]:
+            verdicts[family] = verdict
+
+    for session in sessions:
+        worsen(session, _judge_facts(rules, session))
+        parent, thread = session["parent_session_id"], session["parent_thread_id"]
+        if (parent and parent not in present) or (thread and thread not in threads):
+            worsen(session, UNSURE)  # Nothing is known about where it came from.
+    # Touched paths are the largest table, so read them only for survivors.
+    for session in sessions:
+        if verdicts[family_of[session.session_id]] == ALLOW:
+            worsen(
+                session, _judge_touched(rules, touched_paths(conn, session.session_id))
+            )
+
+    counts: Counter = Counter()
+    units: dict[str, Unit] = {}
+    children: list[IndexedSession] = []
+    for session in sessions:
+        verdict = verdicts[family_of[session.session_id]]
+        counts[f"{verdict}_sessions"] += 1
+        counts[f"{verdict}_bytes"] += int(session["file_size"] or 0)
+        if verdict != ALLOW:
+            continue
+        path = str(session["source_path"])
+        if main_transcript(path) == path:
+            units[path] = Unit(session)
+        else:
+            children.append(session)
+    for child in children:
+        parent = units.get(main_transcript(str(child["source_path"])))
+        if parent is None:
+            counts["orphan_subagents"] += 1
+            continue
+        parent.children.append(child)
+    return Selection(
+        allowed=[units[path] for path in sorted(units)],
+        counts=counts,
+        rules=rules,
+        excluded_ids=frozenset(
+            match.decode()
+            for session in sessions
+            if verdicts[family_of[session.session_id]] == EXCLUDED
+            for name in ("session_id", "thread_id")
+            if session[name]
+            for match in _UUID.findall(str(session[name]).lower().encode())
+        ),
+    )
