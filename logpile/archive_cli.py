@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -137,20 +138,32 @@ def archive_init():
     )
 
     folder = _state()
-    click.echo(
-        "At 'Enter passphrase', press Return and type nothing. Ten words appear.\n"
-        "Write them on paper AND save them in your password manager."
-    )
     key = folder / "key.age"
     try:
+        catalog = Catalog(folder / "catalog.db")
+        if catalog.setting("checked_recipient"):
+            raise ArchiveError("This archive already has its key; nothing changed.")
+        if key.exists():
+            # An earlier try stopped before both copies of its words were tested,
+            # so nothing was ever encrypted to that key.
+            key.rename(folder / f"unused-{time.time_ns()}.age")
+        click.echo(
+            "At 'Enter passphrase', press Return and type nothing. Ten words appear.\n"
+            "Write them on paper AND save them in your password manager."
+        )
         recipient = make_owner_key(key)
         for source in ("the paper", "your password manager"):
-            click.echo(f"Now enter the ten words from {source}:")
-            check_owner_key(recipient, load_identity(key))
+            for tries_left in (2, 1, 0):
+                click.echo(f"Now enter the ten words from {source}:")
+                try:
+                    check_owner_key(recipient, load_identity(key))
+                    break
+                except ArchiveError:
+                    if not tries_left:
+                        raise
+                    click.echo("Those words did not open the key. Try again.")
         if not click.confirm("Did age make those words (not you)?"):
-            key.unlink()
-            raise ArchiveError("start again; the words must be age's own.")
-        catalog = Catalog(folder / "catalog.db")
+            raise ArchiveError("Run init again; the words must be age's own.")
         catalog.set("checked_recipient", recipient)
         catalog.close()
     except ArchiveError as exc:

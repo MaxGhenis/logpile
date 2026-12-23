@@ -1,5 +1,6 @@
 """The encrypted archive, on made-up sessions with throwaway keys."""
 
+import contextlib
 import hashlib
 import io
 import json
@@ -124,7 +125,7 @@ class World:
             "file_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
             **over,
         }
-        with sqlite3.connect(self.db) as conn:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 f"INSERT INTO sessions ({', '.join(row)}) "
                 f"VALUES ({', '.join('?' * len(row))})",
@@ -812,3 +813,96 @@ def test_agents_cannot_run_the_key_commands(command, monkeypatch):
     monkeypatch.setenv("CLAUDECODE", "1")
     result = CliRunner().invoke(archive_cli.archive_group, command)
     assert result.exit_code == 1 and "only the owner" in result.output
+
+
+@pytest.fixture
+def owner(world, tmp_path, monkeypatch):
+    """The commands, with a made-up bucket, state folder and owner's key."""
+
+    state = tmp_path / "state"
+    (state / "key.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\nmade up\n")
+    monkeypatch.setattr(archive_cli, "STATE", state)
+    monkeypatch.setattr(archive_cli, "TRIAL", 2)
+    monkeypatch.setattr(archive_cli, "_store", lambda: world.store)
+    monkeypatch.setattr(archive_cli, "_owner_only", lambda: None)
+    monkeypatch.setattr(archive, "load_identity", lambda path: world.key.identity)
+
+    def run(*args):
+        if args[0] == "push":
+            args += ("--policy", str(world.policy), "--db", str(world.db))
+        return CliRunner().invoke(archive_cli.archive_group, list(args))
+
+    return run
+
+
+def test_push_stops_after_the_trial_until_the_owner_opened_an_object(world, owner):
+    secrets = [str(world.home)]
+    for index in range(5):
+        session_id, path = world.add(text=str(index))
+        secrets += [session_id, path.name]
+    first = owner("push")
+    assert first.exit_code == 0 and "uploaded: 2" in first.output, first.output
+    again = owner("push")
+    assert again.exit_code == 1 and "verify --open" in again.output
+    assert owner("verify").exit_code == 0
+    assert owner("push").exit_code == 1  # A check without the key is not enough.
+    opened = owner("verify", "--open")
+    assert opened.exit_code == 0 and "opened and equal: 2" in opened.output
+    rest = owner("push")
+    assert rest.exit_code == 0 and "uploaded: 3" in rest.output, rest.output
+    for text in secrets:
+        assert text not in first.output + again.output + opened.output + rest.output
+
+
+def test_push_reports_a_session_it_could_not_read(world, owner, monkeypatch):
+    world.add()
+
+    def gone(unit):
+        raise archive.SourceChanged("gone")
+
+    monkeypatch.setattr(archive, "session_members", gone)
+    result = owner("push")
+    assert result.exit_code == 1 and "changed or unreadable: 1" in result.output
+
+
+def test_rebuild_and_restore_commands_on_a_new_machine(
+    world, owner, tmp_path, monkeypatch
+):
+    session_id, _ = world.add(side=SIDE)
+    owner("push")
+    before = snapshot(world.home)
+    shutil.rmtree(world.home / ".claude")
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
+    rebuilt = owner("rebuild")
+    assert rebuilt.exit_code == 0 and "1 archived objects" in rebuilt.output
+    restored = owner("restore", session_id)
+    assert restored.exit_code == 0, restored.output
+    assert snapshot(world.home) == before
+
+
+def test_init_can_be_repeated_until_both_copies_work(
+    world, owner, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "fresh")
+    made = []
+
+    def make(path):
+        assert not path.exists()
+        path.write_text("sealed")
+        made.append(path)
+        return world.key.recipient
+
+    def wrong(path):
+        raise ArchiveError("The key file could not be opened.")
+
+    monkeypatch.setattr(archive, "make_owner_key", make)
+    monkeypatch.setattr(archive, "load_identity", wrong)
+    assert owner("init").exit_code == 1
+    monkeypatch.setattr(archive, "load_identity", lambda path: world.key.identity)
+    runner = CliRunner()
+    assert (
+        runner.invoke(archive_cli.archive_group, ["init"], input="y\n").exit_code == 0
+    )
+    again = runner.invoke(archive_cli.archive_group, ["init"], input="y\n")
+    assert again.exit_code == 1 and "already has its key" in again.output
+    assert len(made) == 2

@@ -311,14 +311,15 @@ def open_index(db_path: Path) -> sqlite3.Connection:
 
     A WAL database whose ``-wal`` file is gone cannot be opened read-only the
     usual way, because SQLite would have to create one. It is then complete in
-    its main file, so ``immutable`` reads it. ``check_index_unchanged`` must
-    confirm afterwards that no writer started meanwhile.
+    its main file, so ``immutable`` reads it. The
+    caller compares ``index_stamp`` before and after to rule out a writer.
     """
 
     wal = Path(f"{db_path}-wal")
     suffix = "?mode=ro" if wal.exists() else "?mode=ro&immutable=1"
     conn = sqlite3.connect(db_path.resolve().as_uri() + suffix, uri=True)
     conn.row_factory = sqlite3.Row
+    conn.execute("BEGIN")  # Every later read sees the index as it is now.
     return conn
 
 
