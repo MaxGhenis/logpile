@@ -42,6 +42,7 @@ import json
 import os
 import re
 import sqlite3
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
@@ -97,7 +98,14 @@ _UUID = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 # A working folder is a whole string, or null where a record has none. Anything
 # else after one of these keys could not be read, so it is unsure.
 _CWD_KEY = re.compile(rb'"(?:cwd|workdir)"\s*(?::|\Z)')
-_CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*(?:null\b|"((?:[^"\\]|\\.)+)")', re.DOTALL)
+_CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*(?:null\b|"((?:[^"\\\n]|\\.)+)")')
+# Codex keeps a call's arguments as JSON inside a string, and some calls are
+# code, where a folder cannot be read.
+_ARGUMENTS_KEY = re.compile(rb'"arguments"\s*:\s*"')
+_ARGUMENTS = re.compile(rb'"arguments"\s*:\s*("(?:[^"\\\n]|\\.)*")')
+_FOLDER_IN_CODE = re.compile(rb'"input"\s*:\s*"(?:[^"\\\n]|\\.)*?\bworkdir\b')
+# A slash, or a character outside ASCII, that JSON writes as an escape.
+_ESCAPED = re.compile(r"\\u(002[fF]|(?!00[0-7])[0-9a-fA-F]{4})")
 _PATH_REST = rb"/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
 _TILDE_PATH = re.compile(rb"(?<![\w~/.-])~" + _PATH_REST)
 # What the text check cannot judge: pictures and documents inside a transcript,
@@ -108,7 +116,7 @@ _CONNECTED = re.compile(
 )
 _SCAN_LIMIT = 256 * 1024 * 1024
 # Raise this when the rules below change, so no older answer is used again.
-_RULES_VERSION = b"2"
+_RULES_VERSION = b"3"
 
 
 class PolicyError(RuntimeError):
@@ -134,7 +142,9 @@ def _read_lines(path: Path, digest, pin: str | None = None) -> list[str]:
 
 
 def _fold(text: str) -> str:
-    return text.casefold()
+    """One form for every spelling: letter case, and accents kept apart or not."""
+
+    return unicodedata.normalize("NFC", text).casefold()
 
 
 def encoded_folder(path: str) -> str:
@@ -379,13 +389,11 @@ def index_stamp(db_path: Path) -> tuple:
 
 def load_sessions(conn: sqlite3.Connection) -> list[IndexedSession]:
     present = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-    missing = {"session_id", "source_path", "repo_root", "workspace_root"} - present
-    if missing:
+    if not present.issuperset(_SESSION_COLUMNS):
         raise PolicyError("The index lacks columns the exclusions need.")
-    columns = [name for name in _SESSION_COLUMNS if name in present]
     return [
         IndexedSession(row["session_id"], dict(row))
-        for row in conn.execute(f"SELECT {', '.join(columns)} FROM sessions")
+        for row in conn.execute(f"SELECT {', '.join(_SESSION_COLUMNS)} FROM sessions")
     ]
 
 
@@ -417,7 +425,7 @@ def _judge_facts(rules: Rules, session: IndexedSession) -> str:
         return EXCLUDED
     if any(rules.excludes_text(text) for text in texts):
         return EXCLUDED
-    if not session["workspace_root"] or not session["source_path"]:
+    if not all(session[n] for n in ("session_id", "workspace_root", "source_path")):
         return UNSURE
     if session["visibility"] not in ("unlisted", "public"):
         return UNSURE
@@ -431,11 +439,14 @@ def _judge_facts(rules: Rules, session: IndexedSession) -> str:
 
 
 def _judge_path(rules: Rules, text: str) -> str:
-    if not text:
+    if not text or not text.strip():
         return UNSURE
-    if rules.excludes_text(text):
-        return EXCLUDED
-    expanded = os.path.expanduser(text)
+    try:
+        if rules.excludes_text(text):
+            return EXCLUDED
+        expanded = os.path.expanduser(text)
+    except ValueError:
+        return UNSURE  # No folder can have this name.
     if os.path.isabs(expanded):
         return ALLOW if rules.tolerates_path(expanded) else UNSURE
     # Relative paths stay in the working folder unless they climb out.
@@ -456,8 +467,8 @@ def _judge_touched(judge: Callable[[str], str], paths: Iterable[str]) -> str:
 def _whole_words(words: Iterable[str]) -> re.Pattern | None:
     """Match any of these on its own; a short one turns up inside others."""
 
-    # JSON may write any character outside ASCII as an escape.
-    forms = {form for w in words for form in (w, json.dumps(w)[1:-1].lower())}
+    # JSON writes a quote or a backslash with another backslash.
+    forms = {f for w in words for f in (w, json.dumps(w, ensure_ascii=False)[1:-1])}
     if not forms:
         return None
     word = b"|".join(re.escape(form.encode()) for form in sorted(forms))
@@ -478,7 +489,7 @@ def _text_patterns(
     }
     words = {*rules.contains, *rules.components, *rules.names, *rules.endings}
     words |= {encoded_folder(word) for word in words}
-    exact |= {json.dumps(item)[1:-1].lower() for item in exact}
+    exact |= {json.dumps(item, ensure_ascii=False)[1:-1] for item in exact}
     return (
         [item.encode() for item in exact],
         _whole_words(words),
@@ -499,25 +510,46 @@ def _read_whole(handle) -> bytes | None:
     return b"".join(parts)
 
 
-def _all_readable(name: str, text: bytes) -> bool:
-    """Whether every value the rules need from this text could be read.
+def _named_folders(text: bytes) -> tuple[set[str], bool]:
+    """The working folders a text names, and whether each could be read whole."""
 
-    Each line of a transcript must be a whole record, and one must name the
-    working folder. A workflow's journal is a list of results and names none.
-    """
+    found: set[str] = set()
+    whole = len(_CWD_KEY.findall(text)) == len(_CWD.findall(text))
+    whole = whole and not _FOLDER_IN_CODE.search(text)
+    arguments = _ARGUMENTS.findall(text)
+    whole = whole and len(arguments) == len(_ARGUMENTS_KEY.findall(text))
+    for raw in set(_CWD.findall(text)) - {b""}:
+        try:
+            found.add(json.loads(b'"' + raw + b'"'))
+        except ValueError:
+            whole = False
+    for raw in set(arguments):
+        try:
+            inside = json.loads(raw)
+            json.loads(inside)
+            more, readable = _named_folders(inside.encode())
+        except (ValueError, RecursionError):
+            whole = False
+        else:
+            found |= more
+            whole = whole and readable
+    return found, whole
 
-    if b"\0" in text or len(_CWD_KEY.findall(text)) != len(_CWD.findall(text)):
+
+def _all_records(name: str, text: bytes) -> bool:
+    """Whether the text is whole, and each line of a transcript a whole record."""
+
+    if b"\0" in text:
         return False
     try:
         text.decode()
-        if name.endswith(".jsonl"):
-            for line in text.split(b"\n"):
-                if line.strip():
-                    json.loads(line)
+        return not name.endswith(".jsonl") or all(
+            isinstance(json.loads(line), dict)
+            for line in text.split(b"\n")
+            if line.strip()
+        )
     except (ValueError, RecursionError):
         return False
-    transcript = name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
-    return any(_CWD.findall(text)) or not transcript
 
 
 def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
@@ -535,28 +567,36 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     if text is None:
         return UNSURE
     exact, words, doubts, home_paths = _text_patterns(rules)
-    folded = text.lower().replace(b"\\/", b"/").replace(b"\\u002f", b"/")
+    plain = _ESCAPED.sub(
+        lambda escape: chr(int(escape[1], 16)), text.decode("utf-8", "replace")
+    )
+    folded = _fold(plain).replace("\\/", "/").encode("utf-8", "replace")
     if any(item in folded for item in exact) or (words and words.search(folded)):
         return EXCLUDED
     if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
         return EXCLUDED
-    certain = _all_readable(name, text) and not (
-        _IMAGE.search(text)
-        or _CONNECTED.search(text)
-        or (doubts and doubts.search(folded))
+    folders, certain = _named_folders(text)
+    # Every transcript names its folder; a workflow's journal of results doesn't.
+    transcript = name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
+    certain = (
+        certain
+        and (bool(folders) or not transcript)
+        and _all_records(name, text)
+        and not _IMAGE.search(text)
+        and not _CONNECTED.search(text)
+        and not (doubts and doubts.search(folded))
     )
-    folders = set()
-    for raw in set(_CWD.findall(text)) - {b""}:
-        try:
-            folders.add(json.loads(b'"' + raw + b'"'))
-        except ValueError:
-            certain = False
     for raw in {*home_paths.findall(folded), *_TILDE_PATH.findall(folded)}:
-        folders.add(raw.rstrip(b"./").decode("utf-8", "replace"))
+        # A full stop ends the sentence; "/.." belongs to the path.
+        path = re.sub(rb"(?<![/.])\.+$|/+$", b"", raw)
+        folders.add(path.decode("utf-8", "replace"))
     for folder in folders:
-        if rules.excludes_text(folder):
-            return EXCLUDED
-        certain = certain and rules.tolerates_path(folder)
+        try:
+            if rules.excludes_text(folder):
+                return EXCLUDED
+            certain = certain and rules.tolerates_path(folder)
+        except ValueError:
+            certain = False  # No folder can have this name.
     return ALLOW if certain else UNSURE
 
 
@@ -641,7 +681,12 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
             )
         if verdicts[family_of[session.session_id]] == ALLOW:
             tools = used_tools(conn, session.session_id)
-            if any(not name or name.startswith(("mcp__", "_")) for name in tools):
+            # Logpile records a call without a name as "unknown".
+            if any(
+                (name or "").strip() in ("", "unknown")
+                or name.startswith(("mcp__", "_"))
+                for name in tools
+            ):
                 worsen(session, UNSURE)  # It may have read a connected account.
 
     counts: Counter = Counter()

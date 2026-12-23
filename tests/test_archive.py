@@ -1540,6 +1540,15 @@ def test_a_later_folder_or_an_excluded_id_in_the_text_is_noticed(world):
         ("a\\u002fquiet-place\\/b", policy.EXCLUDED),
         ('{{"workdir": "/srv/data"}}', policy.UNSURE),
         ("caf\\u00e9-client", policy.EXCLUDED),
+        ("CAF\\u00C9-client and CAFÉ-CLIENT", policy.EXCLUDED),
+        ("cafe\u0301-client", policy.EXCLUDED),
+        ("cafe\\u0301-client", policy.EXCLUDED),
+        ("cat ~/code/open-repo/..", policy.UNSURE),
+        ("cat {home}/code/open-repo/../", policy.UNSURE),
+        ("see ~/code/open-repo/... or ~/code/open-repo.", policy.ALLOW),
+        ('{{"cwd":"~\\u0000"}}', policy.UNSURE),
+        ('{{"cwd":"~\\ud800/x"}}', policy.UNSURE),
+        ('"cwd":"/ho\n"cwd":"/srv/xquiet-placex"', policy.EXCLUDED),
     ],
 )
 def test_what_the_text_check_notices(world, text, verdict):
@@ -1645,6 +1654,8 @@ def test_a_transcript_broken_off_at_any_point_is_unsure(world):
         # A record that does not parse.
         ("a.jsonl", '{{"cwd":{repo}}}\n{{"n":', policy.UNSURE),
         ("a.jsonl", '{{"cwd":{repo}}} {{"n":1}}', policy.UNSURE),
+        ("a.jsonl", '{{"cwd":{repo}}}\n5', policy.UNSURE),
+        ("a.jsonl", '{{"cwd":{repo}}}\n["a"]', policy.UNSURE),
         ("a/workflows/journal.jsonl", '{{"n":', policy.UNSURE),
         pytest.param(
             "a.jsonl",
@@ -1662,6 +1673,53 @@ def test_what_cannot_be_read_whole_is_unsure(world, name, text, verdict):
         assert _scan(rules, text + b"\xff", name) == policy.UNSURE  # Not UTF-8.
 
 
+@pytest.mark.parametrize(
+    ("arguments", "verdict"),
+    [
+        ({"cmd": "ls"}, policy.ALLOW),
+        ({"cmd": "ls", "workdir": None}, policy.ALLOW),
+        ({"cmd": "ls", "workdir": "{repo}/a"}, policy.ALLOW),
+        ({"cmd": "ls", "workdir": "/srv/data"}, policy.UNSURE),
+        ({"cmd": "ls", "workdir": "../other-repo"}, policy.UNSURE),
+        ({"cmd": "ls", "workdir": 7}, policy.UNSURE),
+        ({"cmd": "ls", "workdir": ""}, policy.UNSURE),
+        ({"cmd": "ls", "workdir": "/srv/xquietx"}, policy.EXCLUDED),
+        ({"calls": [{"cwd": "/srv/data"}]}, policy.UNSURE),
+        ({"arguments": json.dumps({"cwd": "/srv/data"})}, policy.UNSURE),
+        ("not JSON", policy.UNSURE),
+        ('{"workdir": "/srv', policy.UNSURE),
+    ],
+)
+def test_a_folder_inside_a_calls_arguments_is_read(world, arguments, verdict):
+    world.write_lists(["component-contains quiet"])
+    rules = policy.load_rules(world.policy)
+    if not isinstance(arguments, str):
+        arguments = json.dumps(arguments).replace("{repo}", str(world.repo))
+    call = {"type": "function_call", "name": "exec_command", "arguments": arguments}
+    text = json.dumps({"cwd": str(world.repo)}) + "\n" + json.dumps(call)
+    assert _scan(rules, text.encode(), "a.jsonl") == verdict
+    # What a tool printed is no call of this session.
+    text = json.dumps({"cwd": str(world.repo)}) + "\n" + json.dumps({"output": text})
+    expected = policy.EXCLUDED if verdict == policy.EXCLUDED else policy.ALLOW
+    if "quiet" not in arguments:
+        assert _scan(rules, text.encode(), "a.jsonl") == expected
+
+
+@pytest.mark.parametrize(
+    ("code", "verdict"),
+    [
+        ('await tools.exec_command({cmd: "ls"})', policy.ALLOW),
+        ('await tools.exec_command({cmd: "ls", workdir: "/srv"})', policy.UNSURE),
+        ('await tools.exec_command({"workdir": "/srv"})', policy.UNSURE),
+    ],
+)
+def test_a_folder_inside_a_calls_code_cannot_be_read(world, code, verdict):
+    rules = policy.load_rules(world.policy)
+    call = {"type": "custom_tool_call", "name": "exec", "input": code}
+    text = json.dumps({"cwd": str(world.repo)}) + "\n" + json.dumps(call)
+    assert _scan(rules, text.encode(), "a.jsonl") == verdict
+
+
 def test_a_file_too_long_to_read_whole_is_unsure(world, monkeypatch):
     rules = policy.load_rules(world.policy)
     text = json.dumps({"cwd": str(world.repo)}).encode()
@@ -1671,12 +1729,50 @@ def test_a_file_too_long_to_read_whole_is_unsure(world, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "gap", [{"visibility": "odd"}, {"touched": [""]}, {"tools": [""]}]
+    "gap",
+    [
+        {"visibility": "odd"},
+        {"touched": [""]},
+        {"touched": [" "]},
+        {"touched": ["~\0"]},
+        {"tools": [""]},
+        {"tools": [" "]},
+        {"tools": ["unknown"]},  # How Logpile records a call without a name.
+    ],
 )
 def test_a_gap_in_what_the_index_says_is_unsure(world, gap):
     world.add(**gap)
     chosen = world.choose()
     assert not chosen.allowed and chosen.counts["unsure_sessions"] == 1
+
+
+def test_an_index_without_every_column_is_not_judged(world):
+    world.add()
+    for name in policy._SESSION_COLUMNS:
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            columns = ", ".join(c for c in policy._SESSION_COLUMNS if c != name)
+            conn.execute(f"CREATE TABLE sessions ({columns})")
+            with pytest.raises(policy.PolicyError, match="columns"):
+                policy.load_sessions(conn)
+
+
+def test_a_session_without_an_id_is_unsure(world):
+    rules = policy.load_rules(world.policy)
+    facts = dict.fromkeys(policy._SESSION_COLUMNS)
+    facts |= {"source_path": "/a.jsonl", "file_size": 1, "visibility": "public"}
+    facts |= {"workspace_root": str(world.repo)}
+    for session_id, verdict in (("a", policy.ALLOW), ("", policy.UNSURE)):
+        facts["session_id"] = session_id
+        session = policy.IndexedSession(session_id, facts)
+        assert policy._judge_facts(rules, session) == verdict
+
+
+def test_names_with_accents_match_in_either_form(world):
+    world.write_lists(["component-contains café-client"])
+    for name in ("cafe\u0301-client", "CAF\u00c9-Client"):
+        world.add(touched=[f"{world.repo}/{name}/a"])
+    chosen = world.choose()
+    assert chosen.counts["excluded_sessions"] == 2 and not chosen.allowed
 
 
 def test_new_rules_do_not_reuse_an_older_answer(world, monkeypatch):
