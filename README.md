@@ -402,7 +402,8 @@ Each file has one entry per line. Excluded lines take the forms
 `name-contains TEXT`, `ids-file FILE` and `endings-file FILE`; a file may be
 pinned as `FILE@SHA256`. A missing, empty or unreadable list stops the run. A
 session is also left out when it, a parent or a subagent used a folder that is
-not allowed, or when its text mentions an excluded folder or session.
+not allowed, or when its text names an excluded folder or session or any path in
+the home folder that is not allowed.
 
 The private key never reaches the screen, and reaches the disk and the bucket
 only sealed with the ten words. Whoever loses every copy of the words loses the

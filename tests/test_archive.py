@@ -729,6 +729,35 @@ def test_a_later_folder_or_an_excluded_id_in_the_text_is_noticed(world):
     assert not world.store.objects
 
 
+@pytest.mark.parametrize(
+    ("text", "verdict"),
+    [
+        ("cat {home}/elsewhere/notes.txt", policy.UNSURE),
+        ("cat ~/elsewhere/notes.txt", policy.UNSURE),
+        ("see {home}/code/open-repo/a.py.", policy.ALLOW),
+        ("~/code/open-repo and a~/b and x/~/y", policy.ALLOW),
+        ("ls {home}", policy.ALLOW),
+        ("the hush project", policy.EXCLUDED),
+        ("aGhushA0", policy.ALLOW),
+        ("open {home}/code/open-repo/ahushb/x", policy.EXCLUDED),
+        ("a\\u002fquiet-place\\/b", policy.EXCLUDED),
+        ('{{"workdir": "/srv/data"}}', policy.UNSURE),
+        ("caf\\u00e9-client", policy.EXCLUDED),
+    ],
+)
+def test_what_the_text_check_notices(world, text, verdict):
+    world.write_lists(
+        [
+            "path-contains hush",
+            "component-contains quiet-place",
+            "name-contains café-client",
+        ]
+    )
+    rules = policy.load_rules(world.policy)
+    data = text.format(home=world.home).encode()
+    assert policy.scan(rules, frozenset(), [data]) == verdict
+
+
 def test_the_scan_sees_across_chunk_edges(world):
     rules = policy.load_rules(world.policy)
     text = b"x" * 100 + str(world.home / "secret-client").encode() + b"y" * 100

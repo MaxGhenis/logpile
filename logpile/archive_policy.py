@@ -90,7 +90,7 @@ _NEUTRAL_PREFIXES = (
     "/var/folders/",
 )
 _UUID = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-_CWD = re.compile(rb'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*"((?:[^"\\]|\\.)*)"')
 _SCAN_CHUNK = 4 * 1024 * 1024
 _SCAN_OVERLAP = 16 * 1024
 
@@ -390,37 +390,63 @@ def _judge_touched(rules: Rules, paths: Iterable[str]) -> str:
     return verdict
 
 
+def _text_patterns(rules: Rules) -> tuple[list[bytes], re.Pattern | None, re.Pattern]:
+    """What to look for in a transcript: exact texts, whole words, home paths."""
+
+    home = _fold(os.path.normpath(str(Path.home())))
+    exact = {
+        *rules.ids,
+        *rules.prefixes,
+        *(encoded_folder(prefix.rstrip("/")) for prefix in rules.prefixes),
+        *(prefix.replace(home, "~") for prefix in rules.prefixes),
+    }
+    words = {*rules.contains, *rules.components, *rules.names, *rules.endings}
+    words |= {encoded_folder(word) for word in words}
+    # JSON may write any character outside ASCII as an escape.
+    exact, words = (
+        {form for item in group for form in (item, json.dumps(item)[1:-1].lower())}
+        for group in (exact, words)
+    )
+    # Whole words only: a short one also turns up by chance in encoded data.
+    word = b"|".join(re.escape(item.encode()) for item in sorted(words))
+    return (
+        [item.encode() for item in exact],
+        re.compile(rb"(?<![a-z0-9])(?:" + word + rb")(?![a-z0-9])") if words else None,
+        re.compile(
+            rb"(?:"
+            + re.escape(home.encode())
+            + rb"|(?<![\w~/.-])~)/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
+        ),
+    )
+
+
 def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) -> str:
     """Judge an already allowed file by its own text, on this machine only.
 
-    The index knows a session's first working folder but not later ones, and
-    does not know every fork. This looks for a working folder outside the
-    allowed ones, for an excluded path or id, and for any excluded session's id.
+    The index knows a session's first working folder but not later ones, does
+    not know every fork, and does not see what a shell command read. This looks
+    for any excluded path, name or session id, and for any working folder or
+    path in the home folder that lies outside the allowed ones.
     """
 
-    needles = [
-        item.encode()
-        for item in {
-            *rules.ids,
-            *rules.prefixes,
-            *(encoded_folder(prefix.rstrip("/")) for prefix in rules.prefixes),
-            *(p.replace(_fold(str(Path.home())), "~") for p in rules.prefixes),
-        }
-    ]
+    exact, words, home_paths = _text_patterns(rules)
     verdict, tail = ALLOW, b""
     for chunk in chunks:
         window = tail + chunk
-        folded = window.lower().replace(b"\\/", b"/")
-        if any(needle in folded for needle in needles):
+        folded = window.lower().replace(b"\\/", b"/").replace(b"\\u002f", b"/")
+        if any(item in folded for item in exact) or (words and words.search(folded)):
             return EXCLUDED
         if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
             return EXCLUDED
+        folders = set()
         for raw in set(_CWD.findall(window)):
             try:
-                folder = json.loads(b'"' + raw + b'"')
+                folders.add(json.loads(b'"' + raw + b'"'))
             except ValueError:
                 verdict = UNSURE
-                continue
+        for raw in set(home_paths.findall(folded)):
+            folders.add(raw.rstrip(b"./").decode("utf-8", "replace"))
+        for folder in folders:
             if rules.excludes_text(folder):
                 return EXCLUDED
             if not rules.tolerates_path(folder):
