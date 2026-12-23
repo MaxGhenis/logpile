@@ -1311,7 +1311,15 @@ class TextRetentionPropertyTests(unittest.TestCase):
     def _run(self, root, steps):
         conn = _connect()
         path = root / "a.jsonl"
-        revision, public, indexed = 0, False, None
+        revision, indexed = 0, None
+
+        def public():
+            # A migration turns a public session without a review record back.
+            return bool(
+                conn.execute(
+                    "SELECT 1 FROM sessions WHERE visibility = 'public'"
+                ).fetchone()
+            )
 
         def edit():
             path.write_bytes(_line(_user(f"needle revision{revision}")))
@@ -1328,7 +1336,7 @@ class TextRetentionPropertyTests(unittest.TestCase):
             with mock.patch("logpile.publish.open_verified_public_artifact", artifact):
                 stats = backfill_search_index(conn, shared_dir=root)
             self.assertEqual(stats.errors, 0)
-            if path.exists() and not public:
+            if path.exists() and not public():
                 indexed = revision
 
         def reset():
@@ -1364,10 +1372,9 @@ class TextRetentionPropertyTests(unittest.TestCase):
                 row = search._session_row(conn, "a")
                 search._record_search_error(conn, row, status="error", error="x")
             elif step in ("publish", "unpublish"):
-                public = step == "publish"
                 conn.execute(
                     "UPDATE sessions SET visibility = ?, publication_state = 'reviewed'",
-                    ("public" if public else "private",),
+                    ("public" if step == "publish" else "private",),
                 )
             elif step == "reset":
                 reset()
@@ -1390,12 +1397,12 @@ class TextRetentionPropertyTests(unittest.TestCase):
 
         for number in range(revision + 1):
             found = bool(search_sessions(conn, f"needle revision{number}"))
-            searchable = not public and number == revision == indexed
+            searchable = not public() and number == revision == indexed
             self.assertEqual(found, searchable, number)
-        if path.exists() and not public:
+        if path.exists() and not public():
             self.assertEqual(_shelved(conn, "a"), [])
         _assert_fts_consistent(conn)
-        event(f"file {'here' if path.exists() else 'gone'}, public {public}")
+        event(f"file {'here' if path.exists() else 'gone'}, public {public()}")
 
 
 # Mutations applied through ordinary SQL, with every trigger intact.
