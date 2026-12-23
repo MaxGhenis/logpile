@@ -605,7 +605,7 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
             worsen(session, UNSURE)  # Two sessions in one file, or no main session.
     # An unsure family is still checked for excluded paths: a transcript that
     # names an excluded session is excluded too, so that list must be whole.
-    # The same few paths come back in millions of rows, so answers are kept.
+    # Sessions share many of their paths, so recent answers are kept.
     judge = functools.lru_cache(maxsize=1 << 18)(functools.partial(_judge_path, rules))
     for session in sessions:
         if verdicts[family_of[session.session_id]] != EXCLUDED:
