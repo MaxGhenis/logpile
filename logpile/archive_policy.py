@@ -446,6 +446,34 @@ def _text_patterns(
     )
 
 
+def _windows(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """Overlapping pieces of a text whose edges cut no word or path in two.
+
+    Half of a word can look like an excluded word, and half of a path like a
+    folder that isn't allowed. So each piece starts and ends at a quote, space
+    or line end near its edge, and the next one repeats what was left over.
+    """
+
+    chunks = iter(chunks)
+    window, chunk = b"", next(chunks, None)
+    while chunk is not None:
+        window += chunk
+        chunk = next(chunks, None)
+        if chunk is None:
+            yield window
+            return
+        size = len(window)
+        if size <= _SCAN_OVERLAP:
+            continue
+        end = max(window.rfind(mark, size - _SCAN_OVERLAP // 2) for mark in b'" \n')
+        yield window if end < 0 else window[: end + 1]
+        first = size - _SCAN_OVERLAP
+        starts = [
+            window.find(mark, first, first + _SCAN_OVERLAP // 4) for mark in b'" \n'
+        ]
+        window = window[min((s for s in starts if s >= 0), default=first) :]
+
+
 def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) -> str:
     """Judge an already allowed file by its own text, on this machine only.
 
@@ -457,9 +485,8 @@ def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) ->
     """
 
     exact, words, doubts, home_paths = _text_patterns(rules)
-    verdict, tail = ALLOW, b""
-    for chunk in chunks:
-        window = tail + chunk
+    verdict = ALLOW
+    for window in _windows(chunks):
         folded = window.lower().replace(b"\\/", b"/").replace(b"\\u002f", b"/")
         if any(item in folded for item in exact) or (words and words.search(folded)):
             return EXCLUDED
@@ -485,7 +512,6 @@ def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) ->
                 return EXCLUDED
             if not rules.tolerates_path(folder):
                 verdict = UNSURE
-        tail = window[-_SCAN_OVERLAP:]
     return verdict
 
 
@@ -564,12 +590,14 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
         path = str(session["source_path"])
         if paths[path] > 1 or not paths[main_transcript(path)]:
             worsen(session, UNSURE)  # Two sessions in one file, or no main session.
-    # Touched paths are the largest table, so read them only for survivors.
+    # An unsure family is still checked for excluded paths: a transcript that
+    # names an excluded session is excluded too, so that list must be whole.
     for session in sessions:
-        if verdicts[family_of[session.session_id]] == ALLOW:
+        if verdicts[family_of[session.session_id]] != EXCLUDED:
             worsen(
                 session, _judge_touched(rules, touched_paths(conn, session.session_id))
             )
+        if verdicts[family_of[session.session_id]] == ALLOW:
             tools = used_tools(conn, session.session_id)
             if any(name.startswith(("mcp__", "_")) for name in tools):
                 worsen(session, UNSURE)  # It may have read a connected account.

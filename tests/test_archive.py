@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import random
@@ -1316,6 +1317,25 @@ def test_id_and_ending_files_exclude(world, tmp_path):
         world.choose()
 
 
+@pytest.mark.parametrize("main_first", [True, False])
+def test_the_worst_member_decides_in_any_order(world, main_first):
+    unsure = [str(world.home / "elsewhere" / "a")]
+    excluded = [str(world.home / "secret-client" / "a")]
+    first, last = (unsure, excluded) if main_first else (excluded, unsure)
+    main, _ = world.add(touched=first)
+    child, _ = world.add(touched=last, parent_session_id=main)
+    chosen = world.choose()
+    assert chosen.counts["excluded_sessions"] == 2
+    assert chosen.excluded_ids == {main, child}
+
+
+def test_an_unsure_session_that_touched_an_excluded_folder_is_excluded(world):
+    session_id, _ = world.add(
+        workspace_root=None, touched=[str(world.home / "secret-client" / "a")]
+    )
+    assert world.choose().excluded_ids == {session_id}
+
+
 @settings(max_examples=30, deadline=None)
 @given(
     parents=st.lists(st.integers(0, 7), min_size=8, max_size=8),
@@ -1420,6 +1440,43 @@ def test_what_the_text_check_notices(world, text, verdict):
     rules = policy.load_rules(world.policy)
     data = text.format(home=world.home).encode()
     assert policy.scan(rules, frozenset(), [data]) == verdict
+
+
+def test_a_chunk_edge_changes_no_verdict(world, monkeypatch):
+    monkeypatch.setattr(policy, "_SCAN_OVERLAP", 256)
+    world.write_lists(["path-contains hush"], words=["mailtool"])
+    rules = policy.load_rules(world.policy)
+    dice = random.Random(7)
+    pieces = [
+        "mailtools",
+        "hushed",
+        f"{world.home}/code/open-repo/a/b.py",
+        "x" * 40,
+        '"cwd":"' + f"{world.home}/code/open-repo" + '"',
+        "/usr/bin/env",
+    ]
+    telling = ["mailtool", "hush", f"{world.home}/elsewhere/x", "~/elsewhere"]
+    seen = Counter()
+    for _ in range(400):
+        words = dice.choices(pieces, k=dice.randint(1, 60))
+        if dice.random() < 0.5:
+            words.insert(dice.randint(0, len(words)), dice.choice(telling))
+        text = "".join(word + dice.choice(' "\n') for word in words).encode()
+        cuts = sorted(dice.randint(0, len(text)) for _ in range(dice.randint(1, 5)))
+        edges = [0, *cuts, len(text)]
+        chunks = [text[a:b] for a, b in itertools.pairwise(edges)]
+        whole = policy.scan(rules, frozenset(), [text])
+        assert policy.scan(rules, frozenset(), chunks) == whole
+        seen[whole] += 1
+    assert min(seen[v] for v in (policy.ALLOW, policy.UNSURE, policy.EXCLUDED)) > 20
+
+
+def test_a_longer_word_across_the_real_chunk_edge_is_not_the_listed_one(world):
+    world.write_lists(["path-contains hush"], words=["mailtool"])
+    rules = policy.load_rules(world.policy)
+    text = b" " * (policy._SCAN_CHUNK - len(b"mailtool")) + b"mailtoolbox"
+    chunks = policy.file_chunks(io.BytesIO(text))
+    assert policy.scan(rules, frozenset(), chunks) == policy.ALLOW
 
 
 def test_the_scan_sees_across_chunk_edges(world):
