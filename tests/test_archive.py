@@ -1619,6 +1619,20 @@ def test_a_folder_is_judged_the_same_wherever_the_text_is_cut(
     assert policy.scan(rules, frozenset(), pieces) == policy.UNSURE
 
 
+_SHORT = st.text("/ab-", max_size=9)
+
+
+@settings(max_examples=2_000, deadline=None)
+@given(value=_SHORT, roots=st.lists(_SHORT, max_size=6), ids=st.lists(_SHORT))
+def test_the_quick_lookups_answer_like_plain_loops(value, roots, ids):
+    longest = max(
+        (len(r) for r in roots if value == r or value.startswith(r + "/")), default=0
+    )
+    assert policy._deepest(value, frozenset(roots)) == longest
+    rules = policy.Rules(allow=(), ids=tuple(ids))
+    assert rules._holds_id(value) == any(item in value for item in ids)
+
+
 def test_the_scan_sees_across_chunk_edges(world):
     rules = policy.load_rules(world.policy)
     text = b"x" * 100 + str(world.home / "secret-client").encode() + b"y" * 100

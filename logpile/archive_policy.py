@@ -145,12 +145,15 @@ def encoded_folder(path: str) -> str:
     return re.sub(r"[^a-z0-9]", "-", _fold(path))
 
 
-def _deepest(value: str, roots: Iterable[str]) -> int:
+def _deepest(value: str, roots: frozenset[str]) -> int:
     """Length of the longest root that is ``value`` or contains it, else 0."""
 
-    return max(
-        (len(r) for r in roots if value == r or value.startswith(r + "/")), default=0
-    )
+    end = len(value)
+    while end > 0:
+        if value[:end] in roots:
+            return end
+        end = value.rfind("/", 0, end)
+    return 0
 
 
 @dataclass(frozen=True)
@@ -168,6 +171,26 @@ class Rules:
     # inside an allowed folder is still not allowed.
     foreign: tuple[str, ...] = ()
     digest: str = ""
+
+    # A plan judges millions of paths against hundreds of folders and ids.
+    @functools.cached_property
+    def _allow_set(self) -> frozenset[str]:
+        return frozenset(self.allow)
+
+    @functools.cached_property
+    def _foreign_set(self) -> frozenset[str]:
+        return frozenset(self.foreign)
+
+    @functools.cached_property
+    def _id_starts(self) -> tuple[int, frozenset[str]]:
+        width = min(map(len, self.ids), default=0)
+        return width, frozenset(item[:width] for item in self.ids)
+
+    def _holds_id(self, value: str) -> bool:
+        width, starts = self._id_starts
+        return any(
+            value[at : at + width] in starts for at in range(len(value) - width + 1)
+        ) and any(item in value for item in self.ids)
 
     def excludes_text(self, text: str) -> bool:
         """Whether one path-like value matches any exclusion."""
@@ -190,7 +213,7 @@ class Rules:
             )
             or any(item in part for item in self.components for part in parts)
             or bool(parts and any(item in parts[-1] for item in self.names))
-            or any(item in value for item in self.ids)
+            or self._holds_id(value)
             or any(part.endswith(item) for item in self.endings for part in parts)
         )
 
@@ -198,7 +221,7 @@ class Rules:
         """Whether the deepest known folder around ``text`` is an allowed one."""
 
         value = _fold(os.path.normpath(os.path.expanduser(text)))
-        return _deepest(value, self.allow) > _deepest(value, self.foreign)
+        return _deepest(value, self._allow_set) > _deepest(value, self._foreign_set)
 
     def allows_repo(self, text: str) -> bool:
         """Whether ``text`` is an allowed root itself, or one of its worktrees."""
@@ -214,8 +237,12 @@ class Rules:
         home = _fold(os.path.normpath(str(Path.home())))
         return (
             self.allows_path(text)
-            or (value.startswith(_NEUTRAL_PREFIXES) and not _deepest(value, [home]))
-            or _deepest(value, self.neutral) > _deepest(value, self.foreign)
+            or (
+                value.startswith(_NEUTRAL_PREFIXES)
+                and not _deepest(value, frozenset({home}))
+            )
+            or _deepest(value, frozenset(self.neutral))
+            > _deepest(value, self._foreign_set)
         )
 
 
