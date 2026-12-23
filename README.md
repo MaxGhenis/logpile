@@ -393,6 +393,7 @@ and counts everything else:
   "allow": ["~/archive/allowed-repositories.txt"],
   "exclude": ["~/archive/excluded.txt"],
   "exclude_ids": ["~/archive/excluded-session-ids.txt"],
+  "unsure_words": ["~/archive/mail-and-chat-tools.txt"],
   "neutral": ["~/archive/shared-tool-folders.txt"]
 }
 ```
@@ -402,16 +403,25 @@ Each file has one entry per line. Excluded lines take the forms
 `name-contains TEXT`, `ids-file FILE` and `endings-file FILE`; a file may be
 pinned as `FILE@SHA256`. A missing, empty or unreadable list stops the run. A
 session is also left out when it, a parent or a subagent used a folder that is
-not allowed, or when its text names an excluded folder or session or any path in
-the home folder that is not allowed.
+not allowed, or when its text names an excluded folder or session, any path in
+the home folder that is not allowed, or an unsure word. Sessions that hold
+pictures or binary files, or that used an MCP server or another connected
+account, are left out too, because their content cannot be judged by its text.
+What such a session says in plain words without a name, path or tool on these
+lists goes unnoticed, so keep the allow list to public code.
 
 The private key never reaches the screen, and reaches the disk and the bucket
 only sealed with the ten words. Whoever loses every copy of the words loses the
 archive. Restores need the bucket and the words, not this machine or Logpile:
 the bucket holds the sealed key and instructions for age, zstd and tar.
 
+`verify` checks every object's size, a random sample of contents (`--all` for
+all of them) and the archive's own catalog. An object that fails is reported
+every time until it passes again or `push` has replaced it.
+
 Sizes, upload times and the number of sessions stay visible to the storage
-provider. Empty folders, extended attributes and creation times are not kept.
+provider. A restore brings back bytes, times and ordinary permissions. Empty
+folders, extended attributes and creation times are not kept.
 `logpile backup` is separate: it uploads transcripts without this encryption
 and without these lists.
 

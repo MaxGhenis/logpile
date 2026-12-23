@@ -51,6 +51,8 @@ class MemoryStore:
         self.objects[name] = b"".join(parts)
 
     def get(self, name):
+        if name not in self.objects:
+            raise archive.Missing("gone")
         data = self.on_get(name, self.objects[name])
         yield from (data[i : i + 70_000] for i in range(0, len(data), 70_000))
 
@@ -78,13 +80,14 @@ class World:
         self.catalog = Catalog(tmp_path / "state" / "catalog.db")
         self.catalog.set("checked_recipient", self.key.recipient)
 
-    def write_lists(self, exclude, allow=None, ids=None, neutral=None):
+    def write_lists(self, exclude, allow=None, ids=None, neutral=None, words=None):
         config = {}
         for name, lines in (
             ("allow", allow or [str(self.repo)]),
             ("exclude", exclude),
             ("exclude_ids", ids),
             ("neutral", neutral),
+            ("unsure_words", words),
         ):
             if lines is not None:
                 (self.lists / name).write_text("# list\n" + "\n".join(lines) + "\n")
@@ -92,7 +95,15 @@ class World:
         self.policy.write_text(json.dumps(config))
 
     def add(
-        self, *, repo=None, text="hello", side=(), touched=(), records=None, **over
+        self,
+        *,
+        repo=None,
+        text="hello",
+        side=(),
+        touched=(),
+        tools=(),
+        records=None,
+        **over,
     ):
         """One made-up Claude session with optional side files."""
 
@@ -136,6 +147,10 @@ class World:
                 "display_path, operation, source) VALUES (?, ?, ?, ?, 'read', 'tool')",
                 [(session_id, p, p, p) for p in touched],
             )
+            conn.executemany(
+                "INSERT INTO tool_calls (session_id, tool_name) VALUES (?, ?)",
+                [(session_id, name) for name in tools],
+            )
         return session_id, path
 
     def choose(self):
@@ -154,6 +169,11 @@ class World:
             self.store, self.catalog, self.choose(), self.key.recipient, **options
         )
 
+    def restore(self, session_id, **over):
+        return archive.restore_session(
+            self.store, self.catalog, session_id, self.key.identity, **over
+        )
+
     def session_objects(self):
         return [n for n in self.store.objects if n.startswith(archive.SESSION_PREFIX)]
 
@@ -165,7 +185,7 @@ def world(tmp_path, monkeypatch):
 
 SIDE = [
     ("subagents/agent-a.jsonl", b'{"type":"user"}\n'),
-    ("tool-results/out.txt", bytes(range(256)) * 9),
+    ("tool-results/out.txt", bytes(range(1, 256)) * 9),
     ("empty.txt", b""),
 ]
 
@@ -186,7 +206,7 @@ def snapshot(folder):
 
 
 def test_round_trip_restores_every_byte_time_and_mode(world):
-    big = random.Random(1).randbytes(3_000_000)
+    big = random.Random(1).randbytes(3_000_000).replace(b"\0", b"\1")
     session_id, path = world.add(side=[*SIDE, ("tool-results/big.bin", big)])
     path.chmod(0o640)
     before = snapshot(world.home)
@@ -437,6 +457,161 @@ def test_an_older_catalog_never_starts_a_second_chain(world, tmp_path):
     assert world.push().counts == {"already archived": 2}
 
 
+def test_a_file_replaced_without_a_trace_is_stored_again(world):
+    session_id, path = world.add(text="hello")
+    world.push()
+    path.write_text(path.read_text().replace("hello", "world"))
+    os.utime(path, ns=(OLD_NS, OLD_NS))  # Same size, same time.
+    assert world.push().counts == {"uploaded": 1}
+    path.chmod(0o640)
+    assert world.push().counts == {"uploaded": 1}  # An exact copy needs the mode.
+    path.unlink()
+    world.restore(session_id)
+    assert "world" in path.read_text() and path.stat().st_mode & 0o777 == 0o640
+
+
+def test_an_object_missing_only_from_a_listing_is_not_given_up(world):
+    world.add()
+    world.push()
+    real = world.store.sizes
+    world.store.sizes = lambda prefix: iter(())
+    counts = archive.verify(world.store, world.catalog, 0)
+    assert counts["downloaded and equal"] == 1 and not counts["missing"]
+    world.store.sizes = real
+    assert world.push().counts == {"already archived": 1}
+
+
+def test_a_failed_object_is_reported_until_it_is_good_or_replaced(world):
+    world.add()
+    world.push()
+    name = world.session_objects()[0]
+    whole = world.store.objects.pop(name)
+    for _ in range(2):
+        assert archive.verify(world.store, world.catalog, 0)["missing"] == 1
+    world.store.objects[name] = whole
+    assert archive.verify(world.store, world.catalog, 0)["missing"] == 0
+    assert world.push().counts == {"already archived": 1}
+
+    del world.store.objects[name]
+    archive.verify(world.store, world.catalog, 0)
+    assert world.push().counts == {"uploaded": 1}
+    counts = archive.verify(world.store, world.catalog, None)
+    assert counts["failed earlier, replaced since"] == 1 and not counts["missing"]
+
+
+@pytest.mark.parametrize("with_key", [False, True])
+def test_damage_is_told_apart_from_a_wrong_key(world, with_key):
+    world.add(text="x" * 5_000)
+    world.push()
+    name = world.session_objects()[0]
+    good = world.store.objects[name]
+    middle = len(good) // 2
+    world.store.objects[name] = good[:middle] + b"!" + good[middle + 1 :]
+    key = world.key.identity if with_key else None
+    counts = archive.verify(world.store, world.catalog, None, key)
+    assert counts["downloaded and different"] == 1
+    assert world.push().counts == {"uploaded": 1}
+    with pytest.raises(ArchiveError, match="not this archive's key"):
+        archive.verify(
+            world.store, world.catalog, None, OneTimeKey.like(CLASSIC).identity
+        )
+
+
+@pytest.mark.parametrize("damage", ["gone", "changed", None])
+def test_rebuilt_rows_count_only_once_their_objects_were_seen(world, tmp_path, damage):
+    world.add()
+    world.push()
+    name = world.session_objects()[0]
+    if damage == "gone":
+        del world.store.objects[name]
+    elif damage:
+        world.store.objects[name] = world.store.objects[name][::-1]
+    world.catalog = Catalog(tmp_path / "new.db")
+    found = archive.rebuild_catalog(world.store, world.catalog, world.key.identity)
+    assert found.missing == (1 if damage == "gone" else 0)
+    world.catalog.set("checked_recipient", world.key.recipient)
+    outcome = "uploaded" if damage else "already archived"
+    assert world.push().counts == {outcome: 1}
+
+
+@pytest.mark.parametrize("sample", [0, None])
+@pytest.mark.parametrize("damage", ["gone", "changed"])
+def test_a_damaged_catalog_part_fails_every_check(world, sample, damage):
+    world.add()
+    world.push()
+    (name,) = [n for n, _ in world.store.sizes(archive.CATALOG_PREFIX)]
+    if damage == "gone":
+        del world.store.objects[name]
+    else:
+        world.store.objects[name] = world.store.objects[name][:-1] + b"!"
+    counts = archive.verify(world.store, world.catalog, sample, world.key.identity)
+    reason = "missing" if damage == "gone" else "damaged"
+    assert counts[f"catalog parts {reason}"] == 1
+
+
+def test_nothing_is_added_over_a_gap_or_a_contradiction(world):
+    world.add(text="one")
+    world.push()
+    world.add(text="two")
+    (name,) = [n for n, _ in world.store.sizes(archive.CATALOG_PREFIX)]
+    part = world.store.objects.pop(name)
+    before = dict(world.store.objects)
+    with pytest.raises(ArchiveError, match="lacks catalog parts"):
+        world.push()
+    world.store.objects[name] = part
+    head = world.catalog.setting("chain")
+    world.catalog.set("chain", "0 " + "0" * 64)
+    with pytest.raises(ArchiveError, match="contradicts"):
+        world.push()
+    assert world.store.objects == {**before, name: part}
+    world.catalog.set("chain", head)
+    assert world.push().counts == {"already archived": 1, "uploaded": 1}
+
+
+def test_a_failed_download_stops_a_rebuild_and_changes_nothing(world, tmp_path):
+    for index in range(2):
+        world.add(text=str(index))
+    world.push(catalog_every=1)
+    names = [n for n, _ in world.store.sizes(archive.CATALOG_PREFIX)]
+    fresh = Catalog(tmp_path / "new.db")
+
+    def fail(name, data):
+        if name == names[1]:
+            raise OSError("reset")
+        return data
+
+    world.store.on_get = fail
+    with pytest.raises(archive.TransferError):
+        archive.rebuild_catalog(world.store, fresh, world.key.identity)
+    assert not fresh.names() and fresh.chain()[0] == 0
+    world.store.on_get = lambda name, data: data
+
+    # What this machine already knows is never forgotten.
+    known = world.catalog.chain()
+    world.store.sizes, real = (lambda prefix: iter(())), world.store.sizes
+    with pytest.raises(ArchiveError, match="already knows"):
+        archive.rebuild_catalog(world.store, world.catalog, world.key.identity)
+    assert world.catalog.chain() == known
+    world.store.sizes = real
+
+    # An unreadable newest part may be the rest of the chain.
+    world.store.objects[names[1]] = b"unreadable"
+    found = archive.rebuild_catalog(world.store, fresh, world.key.identity)
+    assert (found.set_aside, found.broken) == (1, True)
+
+
+def test_a_stale_copy_never_stands_in_for_the_original(world, tmp_path):
+    copy = tmp_path / "copy.jsonl"
+    _, path = world.add(shared_path=str(copy))
+    world.push()
+    path.rename(copy)
+    with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+        conn.execute("UPDATE sessions SET file_hash = ?", ("0" * 64,))
+    for _ in range(2):
+        assert world.push().counts == {"changed or unreadable": 1}
+        os.utime(copy, ns=(OLD_NS + 5, OLD_NS + 5))
+
+
 def test_a_segment_whose_reply_was_lost_is_sent_again_unchanged(world, tmp_path):
     world.add(text="one")
     real = world.store.put
@@ -506,6 +681,8 @@ def test_restore_never_replaces_a_file(world):
 
     # Files that are already exactly right do not stand in the way.
     altered.write_text("")
+    with pytest.raises(ArchiveError, match="already exists"):
+        world.restore(session_id)  # The right bytes with the wrong time.
     os.utime(altered, ns=(OLD_NS, OLD_NS))
     archive.restore_session(world.store, world.catalog, session_id, world.key.identity)
     del (after := snapshot(world.home))[str(path.relative_to(world.home))]
@@ -514,6 +691,35 @@ def test_restore_never_replaces_a_file(world):
         archive.restore_session(
             world.store, world.catalog, session_id, world.key.identity
         )
+
+
+@pytest.mark.parametrize("link", [".claude", "session", "to"])
+def test_restore_never_follows_a_link(world, tmp_path, link):
+    session_id, path = world.add(side=SIDE)
+    world.push()
+    away = tmp_path / "away"
+    shutil.move(world.home / ".claude", away)
+    into = world.home / "chosen"
+    into.mkdir()
+    if link == ".claude":
+        (world.home / ".claude").symlink_to(away)
+        shutil.rmtree(away / "projects")
+        over = {}
+    elif link == "session":
+        side = path.with_suffix("")
+        side.parent.mkdir(parents=True)
+        side.symlink_to(tmp_path / "outside")
+        (tmp_path / "outside").mkdir()
+        over = {}
+    else:
+        (tmp_path / "outside").mkdir()
+        (into / session_id).symlink_to(tmp_path / "outside")
+        over = {"dest": into}
+    before = snapshot(tmp_path)
+    with pytest.raises(ArchiveError, match="is a link"):
+        world.restore(session_id, **over)
+    assert snapshot(tmp_path) == before
+    assert not list(tmp_path.glob("outside/*"))
 
 
 @pytest.mark.parametrize("name", ["../x", "/tmp/x", "a/../../x", "a//b", "./x", ""])
@@ -556,7 +762,7 @@ def test_a_new_machine_learns_everything_from_the_archive(world, tmp_path):
 
 
 @pytest.mark.parametrize("attack", ["gap", "tail", "fork"])
-def test_a_tampered_catalog_is_noticed(world, tmp_path, attack):
+def test_a_tampered_catalog_is_noticed(world, tmp_path, monkeypatch, attack):
     for index in range(3):
         world.add(text=str(index))
     world.push(catalog_every=1)
@@ -569,6 +775,7 @@ def test_a_tampered_catalog_is_noticed(world, tmp_path, attack):
     else:
         # Anyone who knows the public key can write a segment of their own.
         rogue = Catalog(tmp_path / "rogue" / "catalog.db")
+        monkeypatch.setattr(rogue, "check_chain", lambda names: None)
         rogue.conn.execute(
             "INSERT INTO objects (name, session_id, source_path, fingerprint, "
             "recipient, state, files) VALUES ('n', 's', '/p', 'f', 'r', 'verified', '[]')"
@@ -580,7 +787,8 @@ def test_a_tampered_catalog_is_noticed(world, tmp_path, attack):
             archive.rebuild_catalog(world.store, fresh, world.key.identity, head)
         return
     assert archive.rebuild_catalog(world.store, fresh, world.key.identity).broken
-    assert fresh.names()  # What is readable can still be restored.
+    states = fresh.conn.execute("SELECT DISTINCT state FROM objects").fetchall()
+    assert [tuple(row) for row in states] == [("unchecked",)]  # Still restorable.
     world.catalog = fresh
     fresh.set("checked_recipient", world.key.recipient)
     with pytest.raises(ArchiveError, match="gaps"):
@@ -626,9 +834,16 @@ def test_only_the_allowed_repository_goes_up(world):
     world.add(touched=[str(world.home / "secret-client" / "a.txt")])
     world.add(touched=[str(world.home / "elsewhere" / "a.txt")])
     world.add(touched=["../../elsewhere/a.txt"])
+    world.add(tools=["Read", "mcp__mail__search"])
+    world.add(tools=["_search_emails"])
+    lone = world.home / ".claude" / "projects" / "-p" / "gone" / "subagents" / "a.jsonl"
+    world.add(path=lone)
+    twice, _ = world.add()
+    world.add(path=world.home / "twice.jsonl")
+    world.add(path=world.home / "twice.jsonl")
     removed = world.repo / ".claude" / "worktrees" / "gone"
     gone, _ = world.add(repo_root=None, workspace_root=str(removed))
-    assert world.allowed() == {good, worktree, gone}
+    assert world.allowed() == {good, worktree, gone, twice}
 
 
 @pytest.mark.parametrize(
@@ -738,8 +953,16 @@ def test_a_later_folder_or_an_excluded_id_in_the_text_is_noticed(world):
         ("see {home}/code/open-repo/a.py.", policy.ALLOW),
         ("~/code/open-repo and a~/b and x/~/y", policy.ALLOW),
         ("ls {home}", policy.ALLOW),
-        ("\0 ~/chance", policy.ALLOW),
-        ("\0 {home}/elsewhere", policy.UNSURE),
+        ("binary \0 data", policy.UNSURE),
+        ("the hush project \0", policy.EXCLUDED),
+        ('{{"source": {{"type": "base64", "data": "iVBO"}}}}', policy.UNSURE),
+        ('"image_url":"data:image/png;base64,iVBO"', policy.UNSURE),
+        ('{{"type":"tool_use","name":"mcp__mail__search"}}', policy.UNSURE),
+        ('{{"input":"await tools.mcp__mail__search()"}}', policy.UNSURE),
+        ('{{"text": "the \\"name\\": \\"mcp__mail\\" setting"}}', policy.ALLOW),
+        ("then run mailtool list", policy.UNSURE),
+        ("then run mcp__mailtool__list", policy.UNSURE),
+        ("mailtools are nice", policy.ALLOW),
         ("the hush project", policy.EXCLUDED),
         ("aGhushA0", policy.ALLOW),
         ("open {home}/code/open-repo/ahushb/x", policy.EXCLUDED),
@@ -754,7 +977,8 @@ def test_what_the_text_check_notices(world, text, verdict):
             "path-contains hush",
             "component-contains quiet-place",
             "name-contains café-client",
-        ]
+        ],
+        words=["mailtool"],
     )
     rules = policy.load_rules(world.policy)
     data = text.format(home=world.home).encode()
@@ -820,7 +1044,8 @@ def owner(world, tmp_path, monkeypatch):
     """The commands, with a made-up bucket, state folder and owner's key."""
 
     state = tmp_path / "state"
-    (state / "key.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\nmade up\n")
+    own = state / archive.key_file_name(world.key.recipient)
+    own.write_text("-----BEGIN AGE ENCRYPTED FILE-----\nmade up\n")
     monkeypatch.setattr(archive_cli, "STATE", state)
     monkeypatch.setattr(archive_cli, "TRIAL", 2)
     monkeypatch.setattr(archive_cli, "_store", lambda: world.store)
@@ -878,6 +1103,44 @@ def test_rebuild_and_restore_commands_on_a_new_machine(
     restored = owner("restore", session_id)
     assert restored.exit_code == 0, restored.output
     assert snapshot(world.home) == before
+    assert owner("push").exit_code == 0
+
+
+def test_a_key_file_always_belongs_to_the_archives_key(
+    world, owner, tmp_path, monkeypatch
+):
+    session_id, _ = world.add()
+    owner("push")
+    shutil.rmtree(world.home / ".claude")
+    armor = "-----BEGIN AGE ENCRYPTED FILE-----\n"
+    right = tmp_path / "right.age"
+    right.write_text(armor + "right\n")
+    state = tmp_path / "other-mac"
+    state.mkdir()
+    other = OneTimeKey.like(CLASSIC)
+    stale = state / archive.key_file_name(other.recipient)
+    stale.write_text(armor + "stale\n")
+    keys = {right.read_bytes(): world.key, stale.read_bytes(): other}
+    monkeypatch.setattr(archive_cli, "STATE", state)
+    monkeypatch.setattr(
+        archive, "load_identity", lambda path: keys[path.read_bytes()].identity
+    )
+    assert owner("rebuild", "--key", str(right)).exit_code == 0
+    own = state / archive.key_file_name(world.key.recipient)
+    assert own.read_bytes() == right.read_bytes() and stale.exists()
+    assert owner("restore", session_id).exit_code == 0
+    assert owner("verify", "--open").exit_code == 0
+
+
+def test_nothing_is_written_to_the_wrong_bucket(world, owner):
+    world.add()
+    owner("push")
+    other = MemoryStore()
+    other.place = "elsewhere"
+    world.store = other
+    result = owner("push")
+    assert result.exit_code == 1 and "another bucket" in result.output
+    assert not other.objects
 
 
 def test_init_can_be_repeated_until_both_copies_work(
@@ -905,4 +1168,5 @@ def test_init_can_be_repeated_until_both_copies_work(
     )
     again = runner.invoke(archive_cli.archive_group, ["init"], input="y\n")
     assert again.exit_code == 1 and "already has its key" in again.output
+    assert (tmp_path / "fresh" / archive.key_file_name(world.key.recipient)).exists()
     assert len(made) == 2

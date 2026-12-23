@@ -11,12 +11,15 @@ The lists live outside this repository. ``policy.json`` names them::
     {"allow": ["/abs/allow.txt"],
      "exclude": ["/abs/typed-list.txt"],
      "exclude_ids": ["/abs/session-ids.txt"],
+     "unsure_words": ["/abs/words.txt"],
      "neutral": ["/abs/neutral.txt"]}
 
 An allow file holds one repository root per line: code confirmed as public. A
 neutral file (optional) holds folders a session may touch without that making
-it eligible or doubtful. An id file holds one id per line. A typed exclusion
-file holds one directive per line:
+it eligible or doubtful. An id file holds one id per line. A word file
+(optional) holds words, one per line, whose mention in a transcript makes it
+doubtful, such as the names of mail and chat tools. A typed exclusion file holds
+one directive per line:
 
     prefix PATH               path starts with this string
     path-contains TEXT        path contains this text
@@ -93,6 +96,12 @@ _UUID = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*"((?:[^"\\]|\\.)*)"')
 _PATH_REST = rb"/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
 _TILDE_PATH = re.compile(rb"(?<![\w~/.-])~" + _PATH_REST)
+# What the text check cannot judge: pictures and documents inside a transcript,
+# and answers from connected accounts such as mail, chat or health data.
+_IMAGE = re.compile(rb'"type"\s*:\s*"base64"|data:[\w.+-]+/[\w.+-]+;base64,')
+_CONNECTED = re.compile(
+    rb'"(?:name|namespace)"\s*:\s*"mcp__|"mcp_tool_call|\btools\.mcp__|codex_apps'
+)
 _SCAN_CHUNK = 4 * 1024 * 1024
 _SCAN_OVERLAP = 16 * 1024
 
@@ -147,6 +156,7 @@ class Rules:
     ids: tuple[str, ...] = ()
     endings: tuple[str, ...] = ()
     neutral: tuple[str, ...] = ()
+    doubts: tuple[str, ...] = ()
     # Repositories the index knows that are not on the allow list. One nested
     # inside an allowed folder is still not allowed.
     foreign: tuple[str, ...] = ()
@@ -211,7 +221,7 @@ def load_rules(policy_path: Path) -> Rules:
         config = json.loads(raw)
     except ValueError:
         raise PolicyError("policy.json is not valid JSON.") from None
-    known = {"allow", "exclude", "exclude_ids", "neutral"}
+    known = {"allow", "exclude", "exclude_ids", "unsure_words", "neutral"}
     if not isinstance(config, dict) or set(config) - known:
         raise PolicyError("policy.json holds a key this version does not know.")
     for key in known:
@@ -245,6 +255,8 @@ def load_rules(policy_path: Path) -> Rules:
     found: dict[str, list[str]] = defaultdict(list)
     for name in config.get("exclude_ids", []):
         found["ids"] += [line.split()[0] for line in lines(name)]
+    for name in config.get("unsure_words", []):
+        found["doubts"] += lines(name)
     fields = {
         "prefix": "prefixes",
         "path-contains": "contains",
@@ -353,6 +365,13 @@ def touched_paths(conn: sqlite3.Connection, session_id: str) -> Iterator[str]:
         yield from (value for value in row if value)
 
 
+def used_tools(conn: sqlite3.Connection, session_id: str) -> set[str]:
+    rows = conn.execute(
+        "SELECT DISTINCT tool_name FROM tool_calls WHERE session_id = ?", (session_id,)
+    )
+    return {str(row[0]) for row in rows}
+
+
 def _judge_facts(rules: Rules, session: IndexedSession) -> str:
     texts = [str(session[name]) for name in _TEXT_COLUMNS if session[name]]
     ids = [
@@ -393,8 +412,21 @@ def _judge_touched(rules: Rules, paths: Iterable[str]) -> str:
     return verdict
 
 
-def _text_patterns(rules: Rules) -> tuple[list[bytes], re.Pattern | None, re.Pattern]:
-    """What to look for in a transcript: exact texts, whole words, home paths."""
+def _whole_words(words: Iterable[str]) -> re.Pattern | None:
+    """Match any of these on its own; a short one turns up inside others."""
+
+    # JSON may write any character outside ASCII as an escape.
+    forms = {form for w in words for form in (w, json.dumps(w)[1:-1].lower())}
+    if not forms:
+        return None
+    word = b"|".join(re.escape(form.encode()) for form in sorted(forms))
+    return re.compile(rb"(?<![a-z0-9])(?:" + word + rb")(?![a-z0-9])")
+
+
+def _text_patterns(
+    rules: Rules,
+) -> tuple[list[bytes], re.Pattern | None, re.Pattern | None, re.Pattern]:
+    """What to look for in a transcript: exact texts, words, doubts, home paths."""
 
     home = _fold(os.path.normpath(str(Path.home())))
     exact = {
@@ -405,16 +437,11 @@ def _text_patterns(rules: Rules) -> tuple[list[bytes], re.Pattern | None, re.Pat
     }
     words = {*rules.contains, *rules.components, *rules.names, *rules.endings}
     words |= {encoded_folder(word) for word in words}
-    # JSON may write any character outside ASCII as an escape.
-    exact, words = (
-        {form for item in group for form in (item, json.dumps(item)[1:-1].lower())}
-        for group in (exact, words)
-    )
-    # Whole words only: a short one also turns up by chance in encoded data.
-    word = b"|".join(re.escape(item.encode()) for item in sorted(words))
+    exact |= {json.dumps(item)[1:-1].lower() for item in exact}
     return (
         [item.encode() for item in exact],
-        re.compile(rb"(?<![a-z0-9])(?:" + word + rb")(?![a-z0-9])") if words else None,
+        _whole_words(words),
+        _whole_words(rules.doubts),
         re.compile(re.escape(home.encode()) + _PATH_REST),
     )
 
@@ -425,10 +452,11 @@ def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) ->
     The index knows a session's first working folder but not later ones, does
     not know every fork, and does not see what a shell command read. This looks
     for any excluded path, name or session id, and for any working folder or
-    path in the home folder that lies outside the allowed ones.
+    path in the home folder that lies outside the allowed ones. What it cannot
+    read (binary files, pictures) or place (connected accounts) is unsure.
     """
 
-    exact, words, home_paths = _text_patterns(rules)
+    exact, words, doubts, home_paths = _text_patterns(rules)
     verdict, tail = ALLOW, b""
     for chunk in chunks:
         window = tail + chunk
@@ -437,17 +465,20 @@ def scan(rules: Rules, excluded_ids: frozenset[str], chunks: Iterable[bytes]) ->
             return EXCLUDED
         if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
             return EXCLUDED
+        if (
+            b"\0" in window
+            or _IMAGE.search(window)
+            or _CONNECTED.search(window)
+            or (doubts and doubts.search(folded))
+        ):
+            verdict = UNSURE
         folders = set()
         for raw in set(_CWD.findall(window)):
             try:
                 folders.add(json.loads(b'"' + raw + b'"'))
             except ValueError:
                 verdict = UNSURE
-        found = set(home_paths.findall(folded))
-        if b"\0" not in window:
-            # In binary data, "~/" turns up by chance.
-            found.update(_TILDE_PATH.findall(folded))
-        for raw in found:
+        for raw in {*home_paths.findall(folded), *_TILDE_PATH.findall(folded)}:
             folders.add(raw.rstrip(b"./").decode("utf-8", "replace"))
         for folder in folders:
             if rules.excludes_text(folder):
@@ -517,6 +548,7 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
     family_of = _families(sessions)
     threads = {str(s["thread_id"]) for s in sessions if s["thread_id"]}
     present = {s.session_id for s in sessions}
+    paths = Counter(str(s["source_path"]) for s in sessions)
     verdicts: dict[str, str] = defaultdict(lambda: ALLOW)
 
     def worsen(session: IndexedSession, verdict: str) -> None:
@@ -529,12 +561,18 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
         parent, thread = session["parent_session_id"], session["parent_thread_id"]
         if (parent and parent not in present) or (thread and thread not in threads):
             worsen(session, UNSURE)  # Nothing is known about where it came from.
+        path = str(session["source_path"])
+        if paths[path] > 1 or not paths[main_transcript(path)]:
+            worsen(session, UNSURE)  # Two sessions in one file, or no main session.
     # Touched paths are the largest table, so read them only for survivors.
     for session in sessions:
         if verdicts[family_of[session.session_id]] == ALLOW:
             worsen(
                 session, _judge_touched(rules, touched_paths(conn, session.session_id))
             )
+            tools = used_tools(conn, session.session_id)
+            if any(name.startswith(("mcp__", "_")) for name in tools):
+                worsen(session, UNSURE)  # It may have read a connected account.
 
     counts: Counter = Counter()
     units: dict[str, Unit] = {}
@@ -551,11 +589,7 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
         else:
             children.append(session)
     for child in children:
-        parent = units.get(main_transcript(str(child["source_path"])))
-        if parent is None:
-            counts["orphan_subagents"] += 1
-            continue
-        parent.children.append(child)
+        units[main_transcript(str(child["source_path"]))].children.append(child)
     return Selection(
         allowed=[units[path] for path in sorted(units)],
         counts=counts,
