@@ -776,6 +776,26 @@ def test_another_versions_catalog_is_refused_by_name(world, tmp_path, monkeypatc
     assert found.broken and found.set_aside == 1 and found.sessions == 1
 
 
+def test_a_segment_sent_again_stays_the_same_when_a_session_failed_since(world):
+    for text in ("one", "two"):
+        world.add(text=text)
+    real = world.store.put
+
+    def lose_reply(name, body):
+        real(name, body)
+        if name.startswith(archive.CATALOG_PREFIX):
+            raise OSError("no reply")
+
+    world.store.put = lose_reply
+    assert world.push().unlisted == 2
+    world.store.put = real
+    del world.store.objects[world.session_objects()[0]]
+    assert archive.verify(world.store, world.catalog, None)["missing"] == 1
+    assert world.push().counts == {"already archived": 1, "uploaded": 1}
+    found = archive.rebuild_catalog(world.store, world.catalog, world.key.identity)
+    assert (found.sessions, found.broken) == (3, False)
+
+
 def test_a_damaged_local_catalog_stops_everything(tmp_path):
     (tmp_path / "catalog.db").write_bytes(b"not a database" * 100)
     with pytest.raises(ArchiveError, match="damaged"):
