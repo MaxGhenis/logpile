@@ -36,6 +36,11 @@ BAD = (
     "not in the stored catalog yet",
 )
 
+
+def _bad(counts) -> bool:
+    return any(counts[reason] for reason in BAD)
+
+
 RECOVERY_NOTE = b"""Encrypted archive of agent sessions, made by Logpile.
 
 To recover on a new computer you need this bucket and the ten words.
@@ -242,7 +247,7 @@ def archive_push(policy, db, limit, settle_days):
             on_trial = not catalog.setting("opened")
             if on_trial:
                 # Nothing shows the owner can open real objects until one was.
-                left = max(0, TRIAL - len(catalog.names()))
+                left = max(0, TRIAL - catalog.archived())
                 limit = min(left if limit is None else limit, left)
             store_recovery(store, recipient, sealed_key, RECOVERY_NOTE)
             result = push(
@@ -295,7 +300,8 @@ def archive_verify(sample, everything, with_key):
                 own = _own_key(folder, catalog.setting("checked_recipient"))
                 identity = load_identity(own)
             counts = verify(_store(), catalog, None if everything else sample, identity)
-            if counts["opened and equal"]:
+            enough = max(1, min(TRIAL, catalog.archived()))
+            if counts["opened and equal"] >= enough and not _bad(counts):
                 catalog.set("opened", "yes")
     except ArchiveError as exc:
         _fail(exc)
@@ -306,7 +312,7 @@ def archive_verify(sample, everything, with_key):
         click.echo(f"Downloaded a random sample of up to {sample}, not everything.")
     if counts["catalog parts unknown here"]:
         click.echo("This machine's catalog is behind. Run 'archive rebuild'.")
-    if any(counts[reason] for reason in BAD):
+    if _bad(counts):
         raise SystemExit(1)
 
 
@@ -403,6 +409,10 @@ def archive_rebuild(head, key):
     click.echo(f"{found.sessions} archived objects known. HEAD {number} {sha256[:16]}")
     if found.set_aside:
         click.echo(f"{found.set_aside} catalog parts could not be read; set aside.")
+    if found.other_version:
+        click.echo(
+            f"{found.other_version} of them are from another version of Logpile."
+        )
     if found.missing:
         click.echo(f"{found.missing} of those objects are not in the bucket.")
     if found.unnamed:

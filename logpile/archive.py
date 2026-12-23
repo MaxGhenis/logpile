@@ -52,7 +52,7 @@ SESSION_PREFIX = f"{PREFIX}sessions/"
 CATALOG_PREFIX = f"{PREFIX}catalog/"
 RECOVERY_PREFIX = f"{PREFIX}recovery/"
 META_SUFFIX = ".logpile-archive.json"
-FORMAT = 1
+FORMAT = 2  # Drafts wrote 1; no archive of that format exists.
 UPLOADED = "uploaded"
 _CHUNK = 1024 * 1024
 _CLASSIC = re.compile(r"age1[02-9ac-hj-np-z]{58}")
@@ -76,6 +76,15 @@ class TransferError(ArchiveError):
 
 class Missing(TransferError):
     """The bucket says it holds no such object."""
+
+
+class UnreadablePart(ArchiveError):
+    """What is stored under a catalog part's name could not be used as one."""
+
+    def __init__(self, message: str, cipher: str, other_version: bool = False) -> None:
+        super().__init__(message)
+        self.cipher = cipher  # Hash of what came, so a change can be told apart.
+        self.other_version = other_version
 
 
 class SourceChanged(ArchiveError):
@@ -735,9 +744,11 @@ CREATE TABLE segments (
     sha256 TEXT,
     cipher_sha256 TEXT,
     -- 'sending' may or may not have arrived. 'damaged' was read once, and was
-    -- missing or different at its last check. 'set aside' was never readable.
-    state TEXT NOT NULL
-        CHECK (state IN ('sending', 'stored', 'damaged', 'set aside'))
+    -- missing or different at its last check. 'unread' was only ever seen in a
+    -- list. 'set aside' was tried, and never readable.
+    state TEXT NOT NULL CHECK (
+        state IN ('sending', 'stored', 'damaged', 'unread', 'set aside')
+    )
 );
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
@@ -917,9 +928,18 @@ class Catalog:
     def has_gaps(self) -> bool:
         return not self._chain()[1]
 
+    def notice(self, in_bucket: set[str]) -> None:
+        """Remember parts seen in the bucket, even if it leaves them out later."""
+
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO segments VALUES (?, NULL, NULL, NULL, NULL, 'unread')",
+            [(name,) for name in in_bucket],
+        )
+
     def check_chain(self, in_bucket: set[str]) -> None:
         """Refuse to add to a chain that this machine or the bucket has wrong."""
 
+        self.notice(in_bucket)
         if self.has_gaps():
             raise ArchiveError("The archive's catalog has gaps. Nothing more is added.")
         if self.segment_names("damaged"):
@@ -927,7 +947,7 @@ class Catalog:
                 "A part of the archive's catalog failed its last check. "
                 "Nothing more is added."
             )
-        if in_bucket - self.segment_names():
+        if self.segment_names("unread"):
             # Going on would start a second chain beside the one already there.
             raise ArchiveError(
                 "The archive has catalog parts this machine lacks. "
@@ -1006,9 +1026,12 @@ class Catalog:
             ).fetchall()
         )
 
-    def names(self) -> list[str]:
-        rows = self.conn.execute("SELECT name FROM objects WHERE state = 'verified'")
-        return [row["name"] for row in rows]
+    def archived(self) -> int:
+        """How many objects are there as far as anyone knows."""
+
+        return self.conn.execute(
+            "SELECT count(*) FROM objects WHERE state IN ('verified', 'unchecked')"
+        ).fetchone()[0]
 
     def checked(self, name: str, passed: bool) -> None:
         """Record a check. A failed object is sent again, and tried again too."""
@@ -1022,6 +1045,15 @@ class Catalog:
         self.conn.execute(
             "UPDATE segments SET state = ? WHERE name = ?",
             ("stored" if passed else "damaged", name),
+        )
+
+    def parts_came(self, ciphers: dict[str, str]) -> None:
+        """Record which known parts came back with other bytes than they had."""
+
+        self.conn.executemany(
+            "UPDATE segments SET state = 'damaged' "
+            "WHERE name = ? AND state = 'stored' AND cipher_sha256 != ?",
+            list(ciphers.items()),
         )
 
     def learn(self, parts: list[Segment], unreadable: list[str]) -> None:
@@ -1051,7 +1083,8 @@ class Catalog:
         self.conn.executemany(
             "INSERT INTO segments VALUES (?, NULL, NULL, NULL, NULL, 'set aside') "
             "ON CONFLICT(name) DO UPDATE SET state = "
-            "CASE state WHEN 'stored' THEN 'damaged' ELSE state END",
+            "CASE state WHEN 'stored' THEN 'damaged' "
+            "WHEN 'unread' THEN 'set aside' ELSE state END",
             [(name,) for name in [*unreadable, *replaced]],
         )
         pending = self.setting("pending")
@@ -1256,7 +1289,7 @@ def publish_catalog(store: Store, catalog: Catalog, recipient: str) -> int:
     """
 
     total = 0
-    catalog.check_chain({name for name, _ in store.sizes(CATALOG_PREFIX)})
+    _check_parts(store, catalog)
     while segment := catalog.next_segment():
         data = "".join(line + "\n" for line in segment["lines"]).encode()
         member = f"catalog-{segment['number']:06d}.jsonl"
@@ -1301,13 +1334,20 @@ def _same_bucket(store: Store, catalog: Catalog) -> None:
         raise ArchiveError("This catalog belongs to another bucket.")
 
 
+def _check_parts(store: Store, catalog: Catalog) -> None:
+    listed = {name for name, _ in store.sizes(CATALOG_PREFIX)}
+    if listed:
+        catalog.set("place", store.place)  # What is remembered is this bucket's.
+    catalog.check_chain(listed)
+
+
 def check_ready(store: Store, catalog: Catalog, recipient: str) -> None:
     """Everything that must hold before anything at all is written."""
 
     if catalog.setting("checked_recipient") != recipient:
         raise ArchiveError("The owner's key has not been proven here yet.")
     _same_bucket(store, catalog)
-    catalog.check_chain({name for name, _ in store.sizes(CATALOG_PREFIX)})
+    _check_parts(store, catalog)
 
 
 def push(
@@ -1448,18 +1488,28 @@ def _verify_segments(
         "SELECT * FROM segments WHERE state IN ('stored', 'damaged')"
     ).fetchall():
         try:
-            same = _intact(store, part["name"], part["cipher_sha256"])
+            if identity:
+                read = _read_segment(store, part["name"], identity)
+                same = (read.cipher_sha256, read.number, read.sha256) == (
+                    part["cipher_sha256"],
+                    part["number"],
+                    part["sha256"],
+                )
+            else:
+                same = _intact(store, part["name"], part["cipher_sha256"])
+            found = "equal" if same else "damaged"
         except Missing:
             found = "missing"
-        else:
-            if same and identity:
-                read = _read_segment(store, part["name"], identity)
-                same = (read.number, read.sha256) == (part["number"], part["sha256"])
-            found = "equal" if same else "damaged"
+        except UnreadablePart as exc:
+            if exc.cipher == part["cipher_sha256"]:
+                raise  # The bytes are right, so this key or version is wrong.
+            found = "damaged"
         catalog.part_checked(part["name"], found == "equal")
         counts[f"catalog parts {found}"] += 1
-    listed = {name for name, _ in store.sizes(CATALOG_PREFIX)}
-    counts["catalog parts unknown here"] = len(listed - catalog.segment_names())
+    if listed := {name for name, _ in store.sizes(CATALOG_PREFIX)}:
+        catalog.set("place", store.place)
+        catalog.notice(listed)
+    counts["catalog parts unknown here"] = len(catalog.segment_names("unread"))
     counts["catalog gaps"] = int(catalog.has_gaps())
     counts["not in the stored catalog yet"] = len(catalog.unlisted())
 
@@ -1515,6 +1565,7 @@ class Rebuilt:
     head: str
     set_aside: int  # Parts this key does not open, or that are not catalog parts.
     broken: bool  # Parts are missing, damaged or contradict each other.
+    other_version: int = 0  # Those set aside that another Logpile wrote.
     missing: int = 0  # Known objects that the bucket does not list.
     unnamed: int = 0  # Objects that no part names: cut-off uploads, or a lost part.
 
@@ -1530,21 +1581,38 @@ class Segment:
 
 
 def _read_segment(store: Store, name: str, identity: bytes) -> Segment:
+    """Read one part, or say what came instead. Downloads it once."""
+
     kept = _Kept()
-    with _opened(store.get(name), identity) as (plain, _, finish):
-        seen = _read_members(plain, lambda _name: kept)
-        cipher, _ = finish()
-    if len(seen) != 1:
-        raise ArchiveError("That is not a catalog part.")
-    first, *rows = [json.loads(line) for line in kept.getvalue().splitlines()]
-    if first["format"] != FORMAT:
-        raise ArchiveError("Another version of Logpile wrote that catalog part.")
-    if first["rows"] != len(rows) or any(set(row) != set(_ROW) for row in rows):
-        raise ArchiveError("That is not a catalog part.")
-    ((_, sha256),) = seen.values()
-    return Segment(
-        name, int(first["segment"]), str(first["previous"]), sha256, cipher, rows
-    )
+    with _opened(store.get(name), identity) as (plain, received, finish):
+        try:
+            seen = _read_members(plain, lambda _name: kept)
+            finish()
+        except TransferError:
+            raise
+        except ArchiveError:
+            seen = {}
+        cipher, _ = received()
+    try:
+        ((_, sha256),) = seen.values()
+        first, *rows = [json.loads(line) for line in kept.getvalue().splitlines()]
+        other_version = first["format"] != FORMAT
+        number, previous = int(first["segment"]), str(first["previous"])
+        # A part under another part's name is not the one that belongs there.
+        fits = (
+            number == _part_number(name)
+            and first["rows"] == len(rows)
+            and all(set(row) == set(_ROW) for row in rows)
+        )
+    except (ValueError, KeyError, TypeError):
+        raise UnreadablePart("That is not a catalog part.", cipher) from None
+    if other_version:
+        raise UnreadablePart(
+            "Another version of Logpile wrote that catalog part.", cipher, True
+        )
+    if not fits:
+        raise UnreadablePart("That is not a catalog part.", cipher)
+    return Segment(name, number, previous, sha256, cipher, rows)
 
 
 def rebuild_catalog(
@@ -1555,24 +1623,29 @@ def rebuild_catalog(
     Everything readable is loaded, so one damaged or foreign object never
     stands between the owner and the rest. Gaps are reported, and stop later
     uploads but not restores. What is read is added to what this machine knew.
-    A request that fails stops the rebuild and changes nothing.
+    A request that fails stops the rebuild and changes nothing. A rebuild that
+    is refused still records which known parts came back changed.
     """
 
     _same_bucket(store, catalog)
     loaded: list[Segment] = []
-    aside: list[str] = []
+    aside: dict[str, UnreadablePart] = {}
     listed = [name for name, _ in store.sizes(CATALOG_PREFIX)]
     for name in listed:
         try:
             loaded.append(_read_segment(store, name, identity))
-        except TransferError:
-            raise
-        except (ArchiveError, ValueError, KeyError, TypeError):
-            aside.append(name)
+        except UnreadablePart as exc:
+            aside[name] = exc
+    catalog.parts_came(
+        {part.name: part.cipher_sha256 for part in loaded}
+        | {name: exc.cipher for name, exc in aside.items()}
+    )
+    other_version = sum(exc.other_version for exc in aside.values())
+    if other_version and not loaded:
+        raise ArchiveError("Another version of Logpile wrote the archive's catalog.")
     if aside and not loaded:
         raise ArchiveError(
-            "Nothing in the archive's catalog could be read with this key and "
-            "this version of Logpile."
+            "Nothing in the archive's catalog could be read with this key."
         )
     if head is not None:
         number, _, start = head.strip().removeprefix("HEAD ").partition(" ")
@@ -1586,7 +1659,7 @@ def rebuild_catalog(
     there = dict(store.sizes(SESSION_PREFIX))
     catalog.conn.execute("BEGIN IMMEDIATE")
     try:
-        catalog.learn(loaded, aside)
+        catalog.learn(loaded, list(aside))
         sizes = catalog.object_sizes()
         missing = [name for name, size in sizes.items() if there.get(name) != size]
         # Look again before calling these archived, whatever was seen earlier.
@@ -1606,7 +1679,10 @@ def rebuild_catalog(
         sessions=len(sizes),
         head="{} {}".format(*catalog.chain()),
         set_aside=len(aside),
-        broken=bool(damaged or unseen or catalog.has_gaps()),
+        broken=bool(
+            damaged or unseen or catalog.segment_names("unread") or catalog.has_gaps()
+        ),
+        other_version=other_version,
         missing=len(missing),
         unnamed=len(there.keys() - sizes.keys()),
     )
