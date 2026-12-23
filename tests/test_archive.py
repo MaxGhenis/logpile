@@ -601,6 +601,19 @@ def test_a_failed_download_stops_a_rebuild_and_changes_nothing(world, tmp_path):
     assert (found.set_aside, found.broken) == (1, True)
 
 
+@pytest.mark.parametrize("length", [64, 16, 8, 0])
+def test_a_copy_must_match_the_indexs_hash_long_or_short(world, tmp_path, length):
+    copy = tmp_path / "copy.jsonl"
+    _, path = world.add(shared_path=str(copy))
+    path.rename(copy)
+    with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+        conn.execute(
+            "UPDATE sessions SET file_hash = substr(file_hash, 1, ?)", (length,)
+        )
+    outcome = "uploaded" if length >= 16 else "changed or unreadable"
+    assert world.push().counts == {outcome: 1}
+
+
 def test_a_stale_copy_never_stands_in_for_the_original(world, tmp_path):
     copy = tmp_path / "copy.jsonl"
     _, path = world.add(shared_path=str(copy))

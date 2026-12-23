@@ -1038,6 +1038,12 @@ def _intact(store: Store, name: str, cipher_sha256: str) -> bool:
     return digest.hexdigest() == cipher_sha256
 
 
+def _as_indexed(sha256: str, indexed: str | None) -> bool:
+    """Compare with the index, whose older rows keep only 16 characters."""
+
+    return len(indexed or "") in (16, 64) and sha256.startswith(indexed)
+
+
 def _covers(row: sqlite3.Row, files: list[dict]) -> bool:
     """Whether an archived version already has every one of these files."""
 
@@ -1099,7 +1105,10 @@ def upload_session(
         catalog.record_scan(mark, selection.rules.digest, verdict)
     if verdict != ALLOW:
         return f"left out after its text was checked ({verdict})"
-    if any(m.from_copy and scanned[m.name] != indexed.get(m.name) for m in members):
+    if any(
+        m.from_copy and not _as_indexed(scanned[m.name], indexed.get(m.name))
+        for m in members
+    ):
         raise SourceChanged("Logpile's copy differs from the indexed original.")
     records = _file_records(members, scanned)
     # Claude Code removes old files and Logpile's copy takes their place.
