@@ -562,7 +562,7 @@ def may_move_command(session_ids, db):
     """
     from contextlib import closing
 
-    from .discovery import discover_transcripts
+    from .discovery import every_transcript_file
     from .search import may_move_files
 
     ids: list[str] = []
@@ -580,7 +580,7 @@ def may_move_command(session_ids, db):
         uri = f"{Path(db).resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
-            here = (found.path for found in discover_transcripts(Path.home()))
+            here = every_transcript_file(Path.home())
             for session_id, reason in may_move_files(conn, ids, here):
                 all_may = all_may and reason is None
                 answer = "yes" if reason is None else f"no\t{reason}"

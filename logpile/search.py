@@ -1449,6 +1449,9 @@ def _why_not_move(
     own = _transcript_paths(row)
     if not own:
         return f"no file here; {reason}" if reason else "no file here"
+    if any(path.stem != row["session_id"] for path in own):
+        # Its id came from inside the file, so other files may have it too.
+        return "its id isn't its file's name"
     try:
         # A link would leave another name of the file behind, or take it away.
         if any(

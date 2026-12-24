@@ -1589,13 +1589,28 @@ class SearchBackfillTests(unittest.TestCase):
 
         names = (
             *("fine", "grown", "gone", "public", "short", "alone", "shut"),
-            *("copied", "older copy", "linked", "hard link", "torn"),
+            *("copied", "older copy", "linked", "hard link", "torn", "side"),
         )
         paths = {name: self._session(name, f"{name} needle") for name in names}
+        # A side chain in a file of its own has an id from inside the file.
+        paths["side"] = paths["side"].rename(self.root / "another name.jsonl")
+        self.conn.execute(
+            "UPDATE sessions SET source_path = ? WHERE session_id = 'side'",
+            (str(paths["side"]),),
+        )
         # Two sessions with one file, of which one was never recorded as it is.
-        for name in ("twin", "other"):
-            _insert_session(self.conn, name, path=paths["alone"])
-        _set_revision(self.conn, "twin", scan_transcript(paths["alone"]))
+        shared = self.root / "shared"
+        for name in ("alone", "twin", "other"):
+            (shared / name).mkdir(parents=True)
+            copy = shared / name / f"{name}.jsonl"
+            copy.write_bytes(paths["alone"].read_bytes())
+            if name != "alone":
+                _insert_session(self.conn, name, path=copy)
+        self.conn.execute(
+            "UPDATE sessions SET shared_path = ? WHERE session_id IN ('alone', 'other')",
+            (str(paths["alone"]),),
+        )
+        _set_revision(self.conn, "twin", scan_transcript(copy))
         # A last line without its end is indexed all the same.
         paths["torn"].write_bytes(paths["torn"].read_bytes() + b'{"type": "x"}')
         _set_revision(self.conn, "torn", scan_transcript(paths["torn"]))
@@ -1635,15 +1650,15 @@ class SearchBackfillTests(unittest.TestCase):
             "public": "public",
             "short": "no full hash",
             "alone": "shares its file",
-            "twin": "shares its file",
             "shut": "can't be read",
             "older copy": "another file with its id",
             "linked": "a link leads",
             "hard link": "a link leads",
             "nobody": "not in the index",
+            "side": "its id isn't its file's name",
         }.items():
             self.assertIn(reason, found.pop(name) or "yes", name)
-        self.assertEqual(found, dict.fromkeys(("fine", "copied", "torn")))
+        self.assertEqual(found, dict.fromkeys(("fine", "copied", "torn", "twin")))
 
         # What an older Logpile indexed counts for nothing until it was compared.
         self._as_an_older_logpile_left_it("fine", "gone")
@@ -1701,6 +1716,12 @@ class SearchBackfillTests(unittest.TestCase):
             older.write_bytes(newer.read_bytes())
             os.utime(older, (1_700_000_000, 1_700_000_000))
             self.assertEqual((ask().output, ask().exit_code), ("s1\tyes\n", 0))
+            # In a folder that can't be listed there may be another copy.
+            (projects / "C").mkdir(mode=0)
+            self.assertEqual(ask().exit_code, 1)
+            self.assertNotIn("yes", ask().output)
+            self.assertNotIn(str(home), ask().output)
+            (projects / "C").rmdir()
             with contextlib.closing(sqlite3.connect(db)) as conn:
                 (copy,) = conn.execute("SELECT shared_path FROM sessions").fetchone()
             for leaves in ([newer, Path(copy)], [older]):
