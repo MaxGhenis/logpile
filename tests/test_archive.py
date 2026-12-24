@@ -964,6 +964,37 @@ def test_one_object_without_an_answer_holds_nothing_up(world, monkeypatch):
         assert not _bad(counts) and counts["replaced by a good version"] == 1
 
 
+@pytest.mark.parametrize("answers", ["records", "nothing"])
+def test_a_push_after_a_rebuild_goes_on_past_an_object_without_an_answer(
+    world, answers
+):
+    ids = [world.add(text=str(index))[0] for index in range(4)]
+    world.push()
+    data = world.session_objects()[0]
+    lost = data.removesuffix("/data")
+    names = {name for name in world.store.objects if name.startswith(lost)}
+    before = dict(world.store.objects)
+    with pytest.MonkeyPatch.context() as patch:
+        # The rebuild may know the session by its record, or not at all.
+        _silent(world, patch, {data} if answers == "records" else names)
+        known, silent = (4, 0) if answers == "records" else (3, 1)
+        assert world.rebuild("new.db") == archive.Rebuilt(
+            known, known, known, 0, silent=silent
+        )
+        # What a rebuild adds isn't archived before its data was downloaded.
+        versions = [world.catalog.get(v) for v in world.catalog.ids()]
+        assert [version.read_back for version in versions] == [None] * known
+        for counts in ({"already archived": 3, "uploaded": 1}, {"already archived": 4}):
+            assert world.push().counts == counts
+        for session_id in ids:
+            assert any(v.read_back for v in world.catalog.find(session_id))
+    # Nothing stored before was changed, and only the one session went up again.
+    assert before.items() <= world.store.objects.items()
+    assert len(world.session_objects()) == 5
+    assert world.rebuild("newer.db") == archive.Rebuilt(4, 5, 5, 0)
+    assert world.push().counts == {"already archived": 4}
+
+
 def test_many_objects_without_an_answer_do_not_hide_the_others(world):
     for index in range(8):
         world.add(text=str(index))
