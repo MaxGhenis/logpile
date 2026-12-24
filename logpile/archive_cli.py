@@ -31,10 +31,12 @@ RECOVERY_NOTE = b"""Encrypted archive of agent sessions, made by Logpile.
 
 To recover on a new computer you need access to this bucket and the ten words.
 Type them in small letters with a dash between each two, as age showed them.
+If there are several README files here, follow the newest.
 
 With Logpile (https://github.com/MaxGhenis/logpile): install it with its "cloud"
 extra, age (1.3 or later) and zstd. Set LOGPILE_R2_BUCKET, LOGPILE_R2_ACCOUNT_ID,
-LOGPILE_R2_ACCESS_KEY_ID and LOGPILE_R2_SECRET_ACCESS_KEY. Then run
+LOGPILE_R2_ACCESS_KEY_ID and LOGPILE_R2_SECRET_ACCESS_KEY. (If this isn't Cloudflare
+R2, set LOGPILE_R2_ENDPOINT_URL instead of the account ID.) Then run
 
     logpile archive rebuild
     logpile archive restore --all
@@ -48,10 +50,11 @@ recovery/ and one object from sessions/ in it, open Terminal there, then run
 It must ask for the ten words. If it does not, stop: that is not your key file.
 Each folder under sessions/ holds one session. "data" is the session itself.
 "record-..." is small and says which session it is, so open the records first,
-with the same command. That gives record.json, and its "source_path" says where the
-session's .jsonl file was. If your home folder has another path now, put that in
-place of the start that "home" gives. The folder of the same name goes beside that
-file.
+with the same command. That gives record.json. Put the session's .jsonl file back
+where "source_path" in record.json says. If your home folder has another path now,
+change the start of it: "home" in record.json is the old home folder, so
+/Users/old/.claude/... becomes /Users/new/.claude/... The folder of the same name
+goes beside that file.
 Several .age files with the same start hold the same key; any one that opens will do.
 The file SESSION.logpile-archive.json lists the SHA-256 of every other file.
 
@@ -89,13 +92,15 @@ def _own_key(folder: Path, catalog) -> Path:
     if not recipient or not path.exists():
         raise ArchiveError(
             "This machine has no key file. Run 'archive rebuild'. If no copy in the "
-            "bucket opens, add --key FILE with the one you kept."
+            "bucket opens, run 'archive rebuild --key FILE' with the one you kept."
         )
     if _digest(path.read_bytes()) != catalog.setting("sealed_key"):
         raise ArchiveError(
             "This machine's key file isn't the one that the ten words opened. Run "
-            "'archive rebuild' to take the bucket's copy. If nothing was stored yet, "
-            "move catalog.db out of the .logpile-archive folder and run 'archive init'."
+            "'archive rebuild' to take the bucket's copy, or 'archive rebuild --key "
+            "FILE' with the one you kept if none of those opens. If nothing was stored "
+            "yet, move catalog.db out of the .logpile-archive folder and run "
+            "'archive init'."
         )
     return path
 
@@ -275,9 +280,9 @@ def archive_push(policy, db, settle_days, new_trial):
             if not recipient:
                 raise ArchiveError(
                     "This machine has no key yet. If this archive already exists, run "
-                    "'archive rebuild'. If no copy of the key in the bucket opens, add "
-                    "--key FILE with the one you kept. Only for a new archive does the "
-                    "owner run 'archive init'."
+                    "'archive rebuild', or 'archive rebuild --key FILE' with the copy "
+                    "you kept if none in the bucket opens. Only for a new archive does "
+                    "the owner run 'archive init'."
                 )
             sealed_key = _own_key(folder, catalog).read_bytes()
             store = _store()
@@ -377,8 +382,8 @@ def archive_verify(sample, everything, with_key):
             click.echo(f"{reason}: {count}")
     if not everything:
         click.echo(
-            f"This downloads what is in doubt and up to {sample} others, picked at "
-            "random. With --all it downloads everything whose loss would matter."
+            f"Downloaded: what was in doubt and up to {sample} others, picked at random. "
+            "That may not be everything; --all downloads every session noted here."
         )
     if counts[MISTAKEN]:
         click.echo(Contradiction())
@@ -465,8 +470,8 @@ def archive_restore(session_id, everything, dest, version, key):
     click.echo(f"Restored and checked: {path}")
     if ".claude/projects/" in str(path):
         click.echo(
-            "To reopen it, go to the folder where the session ran, at the same path as "
-            f"before, and run: claude --resume {session_id}"
+            f"To reopen it, run: claude --resume {session_id}\n"
+            "If Claude Code doesn't find it, run that in the folder where the session ran."
         )
         click.echo(TIDY)
 

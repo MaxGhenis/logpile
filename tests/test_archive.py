@@ -2835,7 +2835,7 @@ def test_rebuild_and_restore_commands_on_a_new_machine(
     monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
     for command in (["push"], ["verify"], ["restore", "--all"]):
         refused = owner(*command)  # After a failed rebuild, the only way on.
-        assert refused.exit_code == 1 and "--key FILE" in refused.output
+        assert refused.exit_code == 1 and "rebuild --key FILE" in refused.output
     rebuilt = owner("rebuild")
     assert rebuilt.exit_code == 0 and "1 sessions in 1 versions" in rebuilt.output
     restored = owner("restore", session_id)

@@ -392,10 +392,11 @@ A session's ID is the name of its `.jsonl` file.
 
 On a new computer, or after this one is lost, you need the ten words and the
 sign-in to the storage account, and nothing else from the old computer. So keep
-that sign-in somewhere else too. With it you can make a new access key for the
-bucket. Install Logpile with the `cloud` extra, age and zstd, set the bucket's
-settings (`LOGPILE_R2_BUCKET`, `LOGPILE_R2_ACCOUNT_ID`, `LOGPILE_R2_ACCESS_KEY_ID`
-and `LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain terminal:
+that sign-in somewhere other than on this computer. The account shows the bucket's
+name and the account ID, and there you can make a new access key. Install Logpile
+with the `cloud` extra, age and zstd, set the bucket's settings
+(`LOGPILE_R2_BUCKET`, `LOGPILE_R2_ACCOUNT_ID`, `LOGPILE_R2_ACCESS_KEY_ID` and
+`LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain terminal:
 
 ```bash
 # Take the sealed key from the bucket and learn what the archive holds.
@@ -412,8 +413,8 @@ one, then the bucket's, says which, and asks for the words each time. If no copy
 opens, check the words and run it again. If they are right, the copies are
 damaged: use the one you kept, with `logpile archive rebuild --key FILE`. With
 `--to`, all sessions lie side by side in that folder, without their project
-folders. Claude Code may tidy old sessions in the home folder away again, and the
-files come back with their old dates. The archive keeps them; `--to` puts them
+folders. Restored files keep their old dates, so Claude Code may soon tidy them away
+again from the home folder. The archive still has them, and with `--to` they go
 where Claude Code doesn't look.
 
 A restore never replaces a file. Each session comes
@@ -457,7 +458,7 @@ lists goes unnoticed, so keep the allow list to public code.
 
 The private key never reaches the screen, and reaches the disk and the bucket
 only sealed with the ten words. Whoever loses every copy of the words loses the
-archive. Restores need the bucket and the words, not this machine or Logpile:
+archive. Restores need access to the bucket and the words, not this machine or Logpile:
 the bucket holds the sealed key and instructions for age, zstd and tar.
 
 Each stored version of a session is two objects under `sessions/ID/`: `data`,
