@@ -2995,6 +2995,20 @@ def test_a_new_computer_is_told_what_it_lacks(world, owner, tmp_path, monkeypatc
     assert result.exit_code == 1 and "There is no policy.json" in result.output
 
 
+def test_a_silent_key_copy_is_not_called_damaged(world, owner, tmp_path, monkeypatch):
+    world.add()
+    owner("push")
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
+    copies = {name for name in world.store.objects if name.endswith(".age")}
+    with pytest.MonkeyPatch.context() as patch:
+        _silent(world, patch, copies)
+        result = owner("rebuild")
+    assert copies and result.exit_code == 1
+    assert "gave no key file. Run this again." in result.output
+    assert "the words" not in result.output
+    assert owner("rebuild").exit_code == 0
+
+
 def test_a_session_that_is_there_already_is_no_failure(world, owner):
     session_id, path = world.add(side=world.side)
     owner("push")
@@ -3234,6 +3248,32 @@ def test_every_session_has_its_turn_in_a_trial(world, owner, monkeypatch):
         result = owner("push", "--new-trial")
         assert world.catalog.trial() == turn
     assert result.exit_code == 0 and "uploaded: 2" in result.output
+    assert "trial is passed" in owner("verify", "--open").output
+
+
+def test_a_session_that_blocked_a_trial_does_not_block_the_next(
+    world, owner, monkeypatch
+):
+    """It is damaged in the bucket, never goes up again, and few others are left."""
+
+    for index in range(3):
+        world.add(text=str(index))
+    owner("push")
+    first = world.catalog.trial()
+    name = world.session_objects()[0]
+    world.store.objects[name] = b"damaged"
+    lost = world.catalog.get(name.split("/")[-2]).facts["session_id"]
+    real = archive.upload_session
+
+    def upload(store, catalog, unit, *rest):
+        if unit.main.session_id == lost:
+            raise OSError("never works")
+        return real(store, catalog, unit, *rest)
+
+    monkeypatch.setattr(archive, "upload_session", upload)
+    assert lost in first and owner("verify", "--open").exit_code == 1
+    assert owner("push", "--new-trial").exit_code == 0
+    assert lost not in world.catalog.trial()
     assert "trial is passed" in owner("verify", "--open").output
 
 

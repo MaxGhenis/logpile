@@ -486,7 +486,7 @@ def archive_rebuild(key):
         with single_run(folder):
             catalog = Catalog(folder / "catalog.db")
             own = folder / key_file_name(catalog.setting("checked_recipient") or "")
-            identity, patience = None, Patience(store)
+            identity, sealed, patience = None, None, Patience(store)
             for source in [key] if key else _key_files(store, folder, own, patience):
                 sealed = source.read_bytes()  # What the words will open.
                 which = {key: "the file you gave", own: "this machine's copy"}
@@ -499,6 +499,8 @@ def archive_rebuild(key):
                 except ArchiveError as exc:
                     identity = None
                     click.echo(exc)
+            if sealed is None:
+                raise ArchiveError("The bucket gave no key file. Run this again.")
             if identity is None:
                 raise ArchiveError(
                     "No key file could be opened. If you aren't sure of the words, run "
