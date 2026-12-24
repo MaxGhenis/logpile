@@ -499,8 +499,8 @@ def _shelve_text(conn: sqlite3.Connection, session_id: str) -> None:
 
     The caller deletes the indexed documents. If the shelf has that revision,
     its copy stays. Indexing a session's own file clears its shelf, so text
-    indexed since then can only come from a reviewed public artifact, which may
-    hold less.
+    indexed since then can only come from a reviewed public artifact with other
+    bytes, which may hold less.
     """
     revision = _indexed_revision(conn, session_id)
     if revision is _NO_TEXT:
@@ -781,7 +781,10 @@ def _replace_session_search_documents(
     ``digest`` takes in what is read, which must be the bytes of artifact_hash.
     """
     session_id = row["session_id"]
-    from_own_file = transcript_source is not None and artifact_hash is None
+    # A reviewed copy with the very bytes of the recorded revision counts too.
+    from_own_file = transcript_source is not None and (
+        artifact_hash is None or _same_revision(artifact_hash, row["file_hash"])
+    )
 
     conn.execute("SAVEPOINT replace_session_search_index")
     try:
@@ -1360,9 +1363,10 @@ def _waiting_ids(conn: sqlite3.Connection) -> list[str]:
 def _count_unconfirmed_files(conn: sqlite3.Connection) -> int:
     """Count the sessions with a file here that search has not confirmed.
 
-    A session's last file may only be moved once its own row is current; this
-    tells how many are left. It asks the disk, as no note in a row could tell
-    a file that came back.
+    It asks the disk, as no note in a row could tell a file that came back. 0
+    makes no file safe to move: a file may have grown since the last sync, and
+    a disk may be away. That takes three things for each session: it isn't
+    public, its own row is current, and the file's bytes have its file_hash.
     """
     waiting = set(_stale_candidate_ids(conn))
     return sum(

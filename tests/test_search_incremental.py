@@ -1539,6 +1539,43 @@ class SearchBackfillTests(unittest.TestCase):
         scan = scan_transcript(path)
         self.assertIsNone(search._resumable_checkpoint(self.conn, "a", scan))
 
+    def test_a_reviewed_copy_of_the_same_bytes_replaces_doubtful_text(self):
+        """A copy with other bytes, a redacted one say, replaces no kept text."""
+        copies = {}
+        for name in ("same", "redacted"):
+            path = self._session(name, f"{name} needle")
+            copies[name] = path.read_bytes()
+        copies["redacted"] = _line(_user("redacted"))
+        backfill_search_index(self.conn)
+        self.conn.execute(
+            "UPDATE session_search_documents SET transcript_text = 'wrong' "
+            "WHERE session_id = 'same' AND transcript_text IS NOT NULL"
+        )
+        self._as_an_older_logpile_left_it("same", "redacted")
+
+        def artifact(row, *, shared_dir):
+            return _public_copy(copies[row["session_id"]])
+
+        for name, content in copies.items():
+            self.conn.execute(
+                "UPDATE sessions SET visibility = 'public', reviewed_sha256 = ? "
+                "WHERE session_id = ?",
+                (hashlib.sha256(content).hexdigest(), name),
+            )
+            with mock.patch("logpile.publish.open_verified_public_artifact", artifact):
+                search.replace_session_search_index(
+                    self.conn, name, transcript_path=None, shared_dir=self.root
+                )
+            (self.root / f"{name}.jsonl").unlink()
+        self.assertEqual(_shelved(self.conn, "same"), [])
+        self.conn.execute(
+            "UPDATE sessions SET visibility = 'private', reviewed_sha256 = NULL"
+        )
+        backfill_search_index(self.conn)
+        self.assertTrue(search_sessions(self.conn, "same needle"))
+        self.assertEqual(search_sessions(self.conn, "wrong"), [])
+        self.assertTrue(search_sessions(self.conn, "redacted needle"))
+
     def test_a_session_made_public_just_before_its_turn_stops_nothing(self):
         for name in ("a", "b"):
             self._session(name, f"{name} needle").unlink()

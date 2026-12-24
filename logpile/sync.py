@@ -3888,8 +3888,7 @@ def _sync_sessions(
         if search_backfill.unconfirmed:
             print(
                 f"Search index: {search_backfill.unconfirmed} session(s) have a file "
-                "here that search has not confirmed yet. Keep those files; later "
-                "syncs go on.",
+                "here that search has not confirmed yet; later syncs go on.",
                 file=sys.stderr,
             )
         if (
