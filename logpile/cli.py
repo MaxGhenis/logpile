@@ -855,7 +855,9 @@ def sync(
         from .backup import check_readable_upload
 
         try:
-            check_readable_upload(readable, Path(db))  # Before anything starts.
+            check_readable_upload(
+                readable, Path.home(), Path(db)
+            )  # Before anything starts.
         except (RuntimeError, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
 
@@ -1801,7 +1803,7 @@ def backup_push(
 
     try:
         if not dry_run:
-            check_readable_upload(readable, Path(db))
+            check_readable_upload(readable, Path(home), Path(db))
         else:
             plan = plan_backup(
                 home=Path(home),

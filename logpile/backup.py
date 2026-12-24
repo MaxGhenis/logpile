@@ -474,7 +474,7 @@ def plan_backup(
     include_codex_db: bool = True,
     limit: int | None = None,
 ) -> BackupPlan:
-    check_backup_may_read(db_path)
+    check_backup_may_read(home, db_path)
     candidates: list[RawFileCandidate] = []
     seen_sha256s: set[str] = set()
     for discovered in _discover_raw_files(
@@ -1355,54 +1355,67 @@ class SupabaseArchive:
         return [dict(row) for row in rows]
 
 
-def _rules_in_use(db_path: Path | None) -> bool:
-    """Whether this machine has local rules, by its setting or by its index."""
+def _rules_in_use(home: Path, index: Path) -> bool:
+    """Whether this home has local rules, by its setting or by this index."""
 
-    if db_path is not None and Path(db_path).is_file():
-        conn = sqlite3.connect(_sqlite_readonly_uri(Path(db_path)), uri=True)
-        with closing(conn):
+    try:
+        os.stat(index)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    else:
+        with closing(sqlite3.connect(_sqlite_readonly_uri(index), uri=True)) as conn:
             known = "SELECT 1 FROM sqlite_master WHERE name = 'logpile_meta'"
             if conn.execute(known).fetchone():
-                return load_local_rules(Path.home(), conn, remember=False).in_use
+                return load_local_rules(home, conn, remember=False).in_use
     # No index, or one from before there were rules: only the setting counts.
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.execute("CREATE TABLE logpile_meta (key TEXT, value TEXT)")
-        return load_local_rules(Path.home(), conn, remember=False).in_use
+        return load_local_rules(home, conn, remember=False).in_use
 
 
-def check_backup_may_read(db_path: Path | None = None) -> None:
-    """Refuse where reading every transcript would pass by this machine's rules.
+def check_backup_may_read(home: Path, db_path: Path | None = None) -> None:
+    """Refuse where reading every transcript would pass by a machine's rules.
 
     A plan, a dry run and an upload all read every file, and none of them asks
     the rules (local_rules.py). So none runs where there are any, nor in an
-    agent's session.
+    agent's session. ``home`` is the one whose transcripts are read; its rules
+    count, and so do the caller's own. That rules were in use and their setting
+    is gone is noted in the index, so each home's usual one is asked as well.
     """
 
     if agent_session():
         raise ValueError(
             "This reads every transcript, so only the owner runs it, not an agent."
         )
-    try:
-        in_use = _rules_in_use(db_path)
-    except (OSError, sqlite3.Error) as exc:
-        raise RuntimeError(
-            f"Could not read configured Logpile database at {db_path}: {exc}"
-        ) from exc
-    if in_use:
-        raise ValueError(
-            f"This machine has rules about which transcripts may be opened (~/{SETTING})."
-            " This command would read all of them, so it doesn't run here."
-        )
+    for place in dict.fromkeys((Path.home(), Path(home).expanduser())):
+        indexes = [place / "logpile" / "logpile.db"]
+        if db_path is not None:
+            indexes.append(Path(db_path).expanduser())
+        for index in indexes:
+            try:
+                in_use = _rules_in_use(place, index)
+            except (OSError, sqlite3.Error) as exc:
+                raise RuntimeError(
+                    f"Could not read configured Logpile database at {index}: {exc}"
+                ) from exc
+            if in_use:
+                raise ValueError(
+                    "There are rules about which transcripts may be opened "
+                    f"({place / SETTING}). This command would read all of them, so it "
+                    "doesn't run here."
+                )
 
 
-def check_readable_upload(readable: bool, db_path: Path | None = None) -> None:
+def check_readable_upload(
+    readable: bool, home: Path, db_path: Path | None = None
+) -> None:
     """Refuse to upload transcripts as readable text unless the owner says so.
 
     This upload is neither encrypted nor filtered: it knows nothing of the lists
     that ``logpile archive`` keeps to.
     """
 
-    check_backup_may_read(db_path)
+    check_backup_may_read(home, db_path)
     if not readable:
         raise ValueError(
             "This uploads every transcript and Codex's log database as readable text "
@@ -1441,7 +1454,7 @@ def push_backup(
             "dry_run": True,
         }
 
-    check_readable_upload(readable, db_path)
+    check_readable_upload(readable, home, db_path)
     store = S3ObjectStore(storage_config)
     archive = SupabaseArchive(db_url)
     archive.ensure_schema(create_search_index=create_search_index)

@@ -125,15 +125,70 @@ def test_nothing_is_read_where_there_are_rules(
     rules = tmp_path / "rules.py"
     rules.write_text(CLOSED if state == "in use" else "nonsense(")
     if state == "lost":  # They were in use, and then the setting went missing.
-        init_db(machine.db)
-        with contextlib.closing(sqlite3.connect(machine.db)) as conn, conn:
-            set_meta(conn, "local_rules_in_use", "1")
+        _note_rules(machine.db)
     else:
         (tmp_path / ".logpile-rules").write_text(str(rules))
     more = ["--readable"] if command in COMMANDS.values() else []
     result = machine.run(command, *more)
     assert result.exit_code == 1 and "rules" in result.output
     assert not isinstance(result.exception, AssertionError) and machine.untouched()
+
+
+def _note_rules(index):
+    index.parent.mkdir(parents=True, exist_ok=True)
+    init_db(index)
+    with contextlib.closing(sqlite3.connect(index)) as conn, conn:
+        set_meta(conn, "local_rules_in_use", "1")
+
+
+@pytest.mark.parametrize("command", [*PLANS.values(), COMMANDS["push"]])
+@pytest.mark.parametrize("state", ["in use", "lost"])
+def test_another_homes_rules_count_too(
+    machine, transcript, tmp_path, monkeypatch, command, state
+):
+    read_nothing(monkeypatch)
+    other = tmp_path / "other-home"
+    other.mkdir()
+    if state == "in use":
+        rules = tmp_path / "rules.py"
+        rules.write_text(CLOSED)
+        (other / ".logpile-rules").write_text(str(rules))
+    else:
+        _note_rules(other / "logpile" / "logpile.db")
+    more = ["--readable"] if command == COMMANDS["push"] else []
+    result = machine.run(command, "--home", str(other), *more)
+    assert result.exit_code == 1 and "rules" in result.output
+    assert not isinstance(result.exception, AssertionError) and machine.untouched()
+
+
+@pytest.mark.parametrize("where", ["the usual index", "a short path"])
+def test_lost_rules_are_noticed_with_any_index(
+    machine, transcript, tmp_path, monkeypatch, where
+):
+    read_nothing(monkeypatch)
+    if where == "the usual index":  # And --db names another one.
+        _note_rules(tmp_path / "logpile" / "logpile.db")
+        result = machine.run(PLANS["plan"])
+    else:
+        _note_rules(tmp_path / "elsewhere.db")
+        result = machine.run(PLANS["plan"], "--db", "~/elsewhere.db")
+    assert result.exit_code == 1 and "rules" in result.output
+
+
+def test_an_index_that_cannot_be_looked_at_stops_a_plan(
+    machine, transcript, tmp_path, monkeypatch
+):
+    read_nothing(monkeypatch)
+    real = os.stat
+
+    def stat(path, **options):
+        if str(path) == str(machine.db):
+            raise PermissionError(13, "Permission denied")
+        return real(path, **options)
+
+    monkeypatch.setattr(backup.os, "stat", stat)
+    result = machine.run(PLANS["plan"])
+    assert result.exit_code == 1 and "Could not read" in result.output
 
 
 def test_the_word_none_means_that_there_are_no_rules(machine, transcript, tmp_path):
@@ -166,7 +221,7 @@ def test_the_suite_stops_if_it_sees_the_real_home():
     root = Path(__file__).parents[1]
     code = (
         "import sys, logpile.cli, pytest; "
-        "sys.exit(pytest.main(['-q', 'tests/test_readable_upload.py', '-k', 'nothing']))"
+        "sys.exit(pytest.main(['--collect-only', 'tests/test_readable_upload.py']))"
     )
     env = {
         **os.environ,

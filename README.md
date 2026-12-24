@@ -678,7 +678,8 @@ stops if the setting is gone. Write `none` into it to sync without rules again.
 - `logpile may-move` asks the rules too. `logpile show`, `logpile search --raw`,
   `logpile publish`, `logpile reclone-shared` and the web page don't. A cloud sync
   and `logpile backup plan` and `push`, a dry run too, would read every file, so
-  they don't run where there are rules, nor in an agent's session.
+  they don't run where there are rules, nor in a Claude Code, Codex or Gemini
+  session.
 
 `~/.logpile-ignore` (and legacy `~/.agentus-ignore`) skip files at sync time, gitignore-style:
 
