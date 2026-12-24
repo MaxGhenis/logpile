@@ -56,7 +56,7 @@ from .db import (
 )
 from .discovery import claude_projects_root, codex_session_roots, discover_transcripts
 from .diskguard import DiskGuardPolicy, check_disk_space, list_local_snapshots
-from .local_rules import Gate, folders_named, load_local_rules
+from .local_rules import Gate, load_local_rules
 from .objectives import SESSION_OBJECTIVE_VERSION, derive_session_objective
 from .origins import SESSION_ORIGIN_VERSION, derive_session_origin
 from .parsers import (
@@ -1906,6 +1906,18 @@ def _normalize_workspace_root(workspace_root: str | None) -> str | None:
     return str(path)
 
 
+def repository_roots(
+    cache: dict[str, dict[str, str | int | None]],
+) -> Callable[[str], list[str | None]]:
+    """A function that names the repository and the worktree around a folder."""
+
+    def roots(folder: str) -> list[str | None]:
+        found = _resolve_repo_metadata(_normalize_workspace_root(folder), cache)
+        return [found["repo_root"], found["worktree_root"]]
+
+    return roots
+
+
 def _repo_relative_path(normalized_path: str | None, root: str | None) -> str | None:
     if not normalized_path or not root:
         return None
@@ -2288,6 +2300,9 @@ def _backfill_tokens_from_shared(
             else parse_codex_session
         )
         try:
+            size = shared_file.stat().st_size
+            if gate is not None and not gate.looks_open(shared_file, size, row=row):
+                continue
             info = parser(shared_file)
         except OSError as exc:
             if exc.errno == errno.ENOSPC:
@@ -3070,7 +3085,10 @@ def _sync_sessions(
                 """
             )
         }
-        gate = Gate(load_local_rules(home, conn), conn)
+        repo_metadata_cache: dict[str, dict[str, str | int | None]] = {}
+        gate = Gate(
+            load_local_rules(home, conn), conn, repository_roots(repo_metadata_cache)
+        )
         _planned_bytes, _planned_files, preflight_source_hashes = (
             _preflight_shared_copy_volume(
                 home=home,
@@ -3083,7 +3101,6 @@ def _sync_sessions(
             )
         )
         processed_count = 0
-        repo_metadata_cache: dict[str, dict[str, str | int | None]] = {}
         # Sessions whose native_* aggregates must be recomputed before this
         # sync finishes: everything (re)parsed plus previous owners of stolen
         # claims. Each is also queued durably (native_refresh_queue) in the
@@ -3120,23 +3137,6 @@ def _sync_sessions(
                 if verbose:
                     print(f"  Search index deferred for {path}: {exc}", file=sys.stderr)
 
-        def named_folders(path: Path, scan: TranscriptScan) -> set[str] | None:
-            if not gate.rules.in_use:
-                return None
-            return folders_named(path, scan.size, scan.sha256)
-
-        def stays_open(
-            path: Path, scan: TranscriptScan, workspace_root, repo_metadata
-        ) -> bool:
-            """Ask about the folder and the repository that a parse has found."""
-            roots = (repo_metadata["repo_root"], repo_metadata["worktree_root"])
-            found = [folder for folder in (workspace_root, *roots) if folder]
-            if not found or gate.allows_folders(path, found, scan.size):
-                return True
-            parse_slot.release()
-            remove_parse_state(state_dir / _parse_state_name(path))
-            return False
-
         def flush_if_needed() -> None:
             nonlocal processed_count
             processed_count += 1
@@ -3152,7 +3152,7 @@ def _sync_sessions(
             if claude_root.exists():
                 claude_paths = sorted(claude_root.rglob("*.jsonl"))
                 canonical = _canonical_claude_copies(
-                    [path for path in claude_paths if not gate.has_closed_copy(path)],
+                    [path for path in claude_paths if gate.may_count(path)],
                     patterns,
                     _CopyMarkerCache(state_dir),
                 )
@@ -3214,9 +3214,6 @@ def _sync_sessions(
                         else:
                             skipped_count += 1
                         continue
-                    if gate.has_closed_copy(jsonl_path):
-                        skipped_count += 1
-                        continue
                     if canonical.get(session_id, jsonl_path) != jsonl_path:
                         # Another copy of this session id is the one synced.
                         skipped_count += 1
@@ -3259,7 +3256,10 @@ def _sync_sessions(
                             session_id,
                             resume=not needs_structure_backfill,
                         )
-                        folders = named_folders(jsonl_path, transcript.scan)
+                        scan = transcript.scan
+                        looks_open = gate.looks_open(
+                            jsonl_path, scan.size, scan.sha256, existing_row
+                        )
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3267,8 +3267,7 @@ def _sync_sessions(
                         skipped_count += 1
                         continue
 
-                    scan = transcript.scan
-                    if not gate.allows_folders(jsonl_path, folders, scan.size):
+                    if not looks_open:
                         skipped_count += 1
                         continue
                     fhash = scan.sha256
@@ -3398,9 +3397,6 @@ def _sync_sessions(
                     repo_metadata = _resolve_repo_metadata(
                         workspace_root, repo_metadata_cache
                     )
-                    if not stays_open(jsonl_path, scan, workspace_root, repo_metadata):
-                        skipped_count += 1
-                        continue
                     session_paths = _annotate_session_paths(
                         info.session_paths,
                         repo_root=repo_metadata["repo_root"],
@@ -3612,6 +3608,8 @@ def _sync_sessions(
                         skipped_count += 1
                         continue
                     if not gate.allows(jsonl_path, existing_row):
+                        if gate.names_nothing(jsonl_path):
+                            seen_codex_stems.discard(session_id)
                         skipped_count += 1
                         continue
 
@@ -3623,7 +3621,10 @@ def _sync_sessions(
                             session_id,
                             resume=not needs_structure_backfill,
                         )
-                        folders = named_folders(jsonl_path, transcript.scan)
+                        scan = transcript.scan
+                        looks_open = gate.looks_open(
+                            jsonl_path, scan.size, scan.sha256, existing_row
+                        )
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3632,8 +3633,9 @@ def _sync_sessions(
                         skipped_count += 1
                         continue
 
-                    scan = transcript.scan
-                    if not gate.allows_folders(jsonl_path, folders, scan.size):
+                    if not looks_open:
+                        if gate.names_nothing(jsonl_path):
+                            seen_codex_stems.discard(session_id)
                         skipped_count += 1
                         continue
                     fhash = scan.sha256
@@ -3777,9 +3779,6 @@ def _sync_sessions(
                     repo_metadata = _resolve_repo_metadata(
                         workspace_root, repo_metadata_cache
                     )
-                    if not stays_open(jsonl_path, scan, workspace_root, repo_metadata):
-                        skipped_count += 1
-                        continue
                     session_paths = _annotate_session_paths(
                         info.session_paths,
                         repo_root=repo_metadata["repo_root"],
@@ -3998,7 +3997,7 @@ def _sync_sessions(
             verbose=verbose,
             deadline=control.deadline,
             should_stop=control.stop_requested,
-            closed_rows=gate.closed_rows,
+            gate=gate,
         )
         if gate.closed_files:
             print(

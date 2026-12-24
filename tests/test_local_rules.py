@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -75,6 +76,7 @@ class World:
         """Sync, and return the transcripts it opened, by name."""
 
         self.opened.clear()
+        self.places = []
         said = io.StringIO()
         real_open, real_os_open = builtins.open, os.open
 
@@ -82,6 +84,7 @@ class World:
             def opening(file, *args, **kwargs):
                 if str(file).endswith(".jsonl") and str(file).startswith(str(where)):
                     self.opened.append(Path(file).stem)
+                    self.places.append(str(file))
                 return real(file, *args, **kwargs)
 
             return opening
@@ -231,22 +234,160 @@ def test_a_repair_from_logpiles_own_copy_asks_first(world):
     assert world.rows() == {"one", "two", "three"} and world.finds("applesauce")
 
 
-def test_every_folder_that_a_transcript_names_counts(world):
-    """A session can move, and a fork carries another one's history."""
-    world.use()
+def _add(path, *lines):
+    with path.open("a") as handle:
+        handle.writelines(json.dumps(line) + "\n" for line in lines)
+
+
+def _moves(world):
+    """A session that moved into a closed folder, and a fork of a closed one."""
+
     moved = world.claude("one", "applesauce", ran_in="/open/a")
+    _add(moved, {"type": "user", "cwd": "/closed/a", "message": {"content": "x"}})
     fork = world.codex("two", "bananabread", ran_in="/open/b")
-    for path, line in (
-        (moved, {"type": "user", "cwd": "/closed/a", "message": {"content": "x"}}),
-        (fork, {"type": "session_meta", "payload": {"id": "o", "cwd": "/closed/b"}}),
-    ):
-        with path.open("a") as handle:
-            handle.write(json.dumps(line) + "\n")
-    told = {"type": "text", "text": 'they set "cwd": "/closed/c" there'}
-    world.claude("three", json.dumps(told))  # Only talk about a folder.
-    assert world.sync() == {"one", "two", "three"} and world.rows() == {"three"}
+    _add(fork, {"type": "session_meta", "payload": {"id": "o", "cwd": "/closed/b"}})
+    return moved, fork
+
+
+def test_every_folder_that_a_transcript_names_counts(world):
+    world.use()
+    _moves(world)
+    assert world.sync() == {"one", "two"} and world.rows() == set()
     assert not world.holds("applesauce") and not world.holds("bananabread")
     assert world.sync() == set()
+
+
+@pytest.mark.parametrize("sources", ["here", "gone"])
+@pytest.mark.parametrize("due", ["search", "tokens"])
+def test_sessions_indexed_before_get_their_look_from_any_reader(world, due, sources):
+    paths = _moves(world)
+    world.claude("three", "cherrypie")
+    world.sync()
+    if sources == "gone":
+        for path in paths:
+            path.unlink()
+    world.use()
+    with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+        if due == "search":
+            conn.execute("DELETE FROM session_search_documents")
+            conn.execute("DELETE FROM session_search_state")
+        else:
+            conn.execute(
+                "UPDATE sessions SET token_version = 1, first_user_message = 'old'"
+            )
+    assert {"one", "two"} <= world.sync()
+    with contextlib.closing(sqlite3.connect(world.db)) as conn:
+        texts = conn.execute(
+            "SELECT DISTINCT session_id FROM session_search_documents "
+            "WHERE transcript_text IS NOT NULL"
+        ).fetchall()
+        # The search index was emptied, and only the open session came back.
+        assert due == "tokens" or texts == [("three",)]
+        told = dict(conn.execute("SELECT session_id, first_user_message FROM sessions"))
+        assert (told["one"] == "old") == (due == "tokens") and len(told) == 3
+    assert world.sync() == set()
+
+
+def test_may_move_looks_too(world):
+    _moves(world)
+    world.claude("three", "cherrypie")
+    world.sync()
+    world.use()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "home", lambda: world.home)
+        asked = CliRunner().invoke(
+            cli, ["may-move", "one", "two", "three", "--db", str(world.db)]
+        )
+    assert [line.split("\t")[1] for line in asked.output.splitlines()] == [
+        *("no", "no", "yes")
+    ]
+
+
+def test_what_one_look_shows_holds_for_the_rest_of_the_sync(world):
+    path = world.claude("one", "applesauce")
+    world.sync()
+    world.use()
+    with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+        conn.execute("UPDATE session_search_state SET last_error = 'x'")
+    _add(path, {"type": "user", "cwd": "/closed/a", "message": {"content": "x"}})
+    copies = world.shared.rglob("*.jsonl")
+    before = {copy: copy.stat().st_atime_ns for copy in copies}
+    assert world.sync() == {"one"}
+    assert not any(str(world.shared) in name for name in world.places)
+    assert before and world.finds("applesauce")
+
+
+def test_only_a_records_own_folder_counts(world):
+    """Not one that a tool was called with, and never a relative one."""
+    world.use(
+        "import os\n\ndef closed(paths):\n"
+        "    return {p for p in paths if os.path.commonpath([p, '/closed']) != '/'}\n"
+    )
+    for name, folder in (("one", "web"), ("two", "/closed/a")):
+        call = {"type": "tool_use", "name": "x", "input": {"cwd": folder}}
+        path = world.claude(name, name + "needle")
+        _add(path, {"type": "assistant", "message": {"content": [call]}})
+    world.claude("three", json.dumps('they set "cwd": "/closed/c" there'))
+    world.claude("four", "applesauce", ran_in="web")  # Its own, but relative.
+    world.sync()
+    assert world.rows() == {"one", "two", "three"}
+    assert world.sync() == set()
+
+
+def test_a_folder_that_codex_tells_only_in_a_message(world):
+    def write(name, text, *folders):
+        path = world.codex(name, text, ran_in=None)
+        for folder in folders:
+            said = {
+                "type": "input_text",
+                "text": f"<env>\n  <cwd>{folder}</cwd>\n</env>",
+            }
+            message = {"type": "message", "role": "user", "content": [said]}
+            _add(path, {"type": "response_item", "payload": message})
+        return path
+
+    before = write("before", "damsonjam", "/open/a")
+    world.sync()
+    world.use()
+    write("one", "applesauce", "/open/a")
+    write("two", "bananabread", "/open/a", "/closed/a")
+    _add(before, {"type": "event_msg", "payload": {"type": "x"}})
+    assert world.sync() == {"before", "one", "two"}
+    assert world.rows() == {"before", "one"} and not world.holds("bananabread")
+    assert world.sync() == set()
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("write", ["claude", "codex"])
+def test_a_copy_without_a_folder_shuts_nobody_out(world, write, known):
+    world.use()
+    make = getattr(world, write)
+    stub = make("one", "stub", ran_in=None, folder="a")
+    os.utime(stub, (time.time() + 9, time.time() + 9))  # The newer one counts.
+    if known:
+        assert world.sync() == {"one"} and world.rows() == set()
+    make("one", "applesauce", folder="b")
+    world.sync()
+    if write == "claude" and not known:
+        world.sync()  # Which one counts was settled before the look.
+    assert world.rows() == {"one"} and world.finds("applesauce")
+
+
+def test_nothing_runs_in_a_closed_folder(tmp_path):
+    """Git tells the repository, so it is asked last, and not through a link."""
+    (tmp_path / "closed").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "closed")
+    init_db(tmp_path / "x.db")
+    rules = LocalRules(lambda paths: [p for p in paths if "/closed" in p])
+    asked = []
+    with contextlib.closing(sqlite3.connect(tmp_path / "x.db")) as conn:
+        gate = Gate(rules, conn, lambda folder: asked.append(folder) or ())
+        for name in ("closed", "link", "open"):
+            path = tmp_path / f"{name}.jsonl"
+            _add(path, {"cwd": str(tmp_path / name)})
+            size = path.stat().st_size
+            assert gate.looks_open(path, size) == (name == "open")
+    assert asked == [str(tmp_path / "open")]
 
 
 def test_a_later_folder_may_be_a_link_to_a_closed_one(world, tmp_path):
@@ -254,8 +395,7 @@ def test_a_later_folder_may_be_a_link_to_a_closed_one(world, tmp_path):
     (tmp_path / "link").symlink_to(tmp_path / "closed")
     world.use()
     path = world.claude("one", "applesauce")
-    with path.open("a") as handle:
-        handle.write(json.dumps({"type": "x", "cwd": str(tmp_path / "link")}) + "\n")
+    _add(path, {"type": "x", "cwd": str(tmp_path / "link")})
     assert world.sync() == {"one"} and world.rows() == set()
 
 
@@ -278,7 +418,8 @@ def test_a_folder_counts_by_each_of_its_names(world, tmp_path, kind):
         closed = real.resolve()
     world.use(f"def closed(paths):\n    return {{{str(closed)!r}}} & set(paths)\n")
     world.claude("one", "applesauce", ran_in=str(ran_in))
-    assert world.sync() == {"one"} and world.rows() == set()
+    world.claude("two", "logpile:private", ran_in=str(ran_in))
+    assert world.sync() == {"one", "two"} and world.rows() == set()
     assert not world.holds("applesauce")
     assert world.sync() == set()
 
@@ -298,7 +439,7 @@ def test_a_look_is_remembered_however_the_sync_ends(world):
         "def closed(paths):\n    assert not any('/odd' in p for p in paths)\n"
         "    return {p for p in paths if '/closed' in p}\n"
     )
-    for opened in ({"one", "two"}, {"two"}):
+    for opened in ({"one", "two"}, set()):  # Then it stops at the name alone.
         with pytest.raises(LocalRulesError):
             world.sync()
         assert set(world.opened) == opened
@@ -315,9 +456,18 @@ def test_a_file_that_names_no_folder_yet_is_looked_at_again_once_it_grew(world):
     assert world.sync() == {"one", "two"} and world.rows() == {"two"}
     assert world.sync() == set()
     path = world.claude("one", "applesauce", ran_in=None)
-    with path.open("a") as handle:
-        handle.write(json.dumps({"type": "user", "cwd": "/open/a"}) + "\n")
+    _add(path, {"type": "user", "cwd": "/open/a"})
     assert world.sync() == {"one"} and world.rows() == {"one", "two"}
+
+
+def test_a_file_that_names_no_folder_goes_by_its_row(world):
+    path = world.claude("one", "applesauce", ran_in=None)
+    world.sync()
+    with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+        conn.execute("UPDATE sessions SET workspace_root = '/open/a'")
+    world.use()
+    _add(path, {"type": "user", "message": {"role": "user", "content": "damsonjam"}})
+    assert world.sync() == {"one"} and world.finds("damsonjam")
 
 
 def test_an_indexed_session_without_a_folder_is_a_doubt(world):
@@ -347,9 +497,8 @@ def test_a_closed_public_session_stays_searchable_here(world):
         conn.row_factory = sqlite3.Row
         conn.execute("UPDATE sessions SET visibility = 'public', session_goal = 'new'")
         for _ in range(2):
-            stats = backfill_search_index(
-                conn, closed_rows=lambda rows: {row["session_id"] for row in rows}
-            )
+            rules = LocalRules(lambda paths: [p for p in paths if "/closed" in p])
+            stats = backfill_search_index(conn, gate=Gate(rules, conn))
             assert (stats.closed, stats.errors, stats.unconfirmed) == (1, 0, 0)
             assert search_sessions(conn, "applesauce")
 
@@ -462,7 +611,7 @@ STEPS = st.lists(
 
 
 @settings(
-    max_examples=60,
+    max_examples=int(os.environ.get("RULE_RUNS", "60")),
     deadline=None,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )

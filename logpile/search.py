@@ -1073,7 +1073,13 @@ def _recorded_sizes(row: Any, path: Path) -> Iterator[int | None]:
         yield found
 
 
-def _index_backfill_transcript(conn: sqlite3.Connection, row: Any, path: Path) -> bool:
+class _ClosedTranscript(Exception):
+    """A look at the file showed that the local rules keep it closed."""
+
+
+def _index_backfill_transcript(
+    conn: sqlite3.Connection, row: Any, path: Path, gate: Gate | None = None
+) -> bool:
     """Index exactly the session's recorded revision from ``path``, if it is there.
 
     A live transcript may have grown since sync recorded it, so only the
@@ -1097,6 +1103,10 @@ def _index_backfill_transcript(conn: sqlite3.Connection, row: Any, path: Path) -
                     f"Transcript replaced while indexing: {path}"
                 )
             if not row["file_hash"] or _same_revision(row["file_hash"], scan.sha256):
+                if gate is not None and not gate.looks_open(
+                    path, scan.size, scan.sha256, row
+                ):
+                    raise _ClosedTranscript
                 _update_session_search_documents(conn, row, handle=handle, scan=scan)
                 return True
     return False
@@ -1448,12 +1458,14 @@ def may_move_files(
             if session_id not in rows:
                 yield session_id, "not in the index"
             elif session_id in closed:
-                yield session_id, "local rules keep its file closed"
+                yield session_id, _SHUT
             else:
                 others = copies.get(session_id, set())
                 yield (
                     session_id,
-                    _why_not_move(conn, rows[session_id], sharing, others, linked),
+                    _why_not_move(
+                        conn, rows[session_id], sharing, others, linked, gate
+                    ),
                 )
     finally:
         conn.rollback()
@@ -1461,6 +1473,7 @@ def may_move_files(
 
 _NO_HASH = "no full hash of its file is recorded"
 _UNCONFIRMED = "search has not confirmed its text"
+_SHUT = "local rules keep its file closed"
 
 
 def _why_not_move(
@@ -1469,6 +1482,7 @@ def _why_not_move(
     sharing: dict[str, set[str]],
     copies: set[Path],
     linked: set[str],
+    gate: Gate | None = None,
 ) -> str | None:
     reason = _why_unproven(row)
     if reason == _NO_HASH:
@@ -1493,6 +1507,10 @@ def _why_not_move(
             return "its file has other bytes than the recorded version"
         if any(file_hash(path) != row["file_hash"] for path in copies - set(own)):
             return "another file with its id has other bytes"
+        if gate is not None and not gate.looks_open(
+            own[0], scans[0].size, scans[0].sha256, row
+        ):
+            return _SHUT
     except OSError:
         return "a file of it can't be read"
     if reason:
@@ -1654,10 +1672,10 @@ class _BackfillRun:
         verbose: bool,
         deadline: float | None,
         should_stop: Callable[[], bool] | None = None,
-        closed_rows: Callable[[list[Any]], set[str]] | None = None,
+        gate: Gate | None = None,
     ) -> None:
         self.conn = conn
-        self.closed_rows = closed_rows or (lambda rows: set())
+        self.gate = gate if gate is not None and gate.rules.in_use else None
         self.closed: set[str] = set()
         self.shared_dir = shared_dir
         self.batch_size = max(1, batch_size)
@@ -1706,9 +1724,10 @@ class _BackfillRun:
         handled row (-1 for none) when the deadline or ``should_stop`` ended
         the run. Both are checked before every row (see must_stop_before_row).
         """
-        self.closed |= self.closed_rows(
-            [row for row in rows if not _state_is_current(row)]
-        )
+        if self.gate is not None:
+            self.closed |= self.gate.closed_rows(
+                row for row in rows if not _state_is_current(row)
+            )
         for position, row in enumerate(rows):
             if row["session_id"] in self.attempted:
                 continue
@@ -1805,7 +1824,11 @@ class _BackfillRun:
         failure: Exception | None = None
         for path in paths:
             try:
-                indexed = _index_backfill_transcript(conn, row, path)
+                indexed = _index_backfill_transcript(conn, row, path, self.gate)
+            except _ClosedTranscript:
+                self.closed.add(row["session_id"])
+                self._keep_without_reading(row, _CLOSED)
+                return
             except (OSError, SearchTranscriptReadError) as exc:
                 failure = failure or exc
                 continue
@@ -1837,6 +1860,8 @@ class _BackfillRun:
         False if the row can't be written because it changed meanwhile.
         """
         conn = self.conn
+        if not conn.in_transaction:
+            conn.execute("BEGIN")  # A look that is remembered commits.
         if _holds_its_text(conn, row):
             status = "complete"
         elif not failed or _indexed_revision(conn, row["session_id"]) is _NO_TEXT:
@@ -1885,7 +1910,7 @@ def backfill_search_index(
     verbose: bool = False,
     deadline: float | None = None,
     should_stop: Callable[[], bool] | None = None,
-    closed_rows: Callable[[list[Any]], set[str]] | None = None,
+    gate: Gate | None = None,
 ) -> SearchBackfillStats:
     """Resume the extracted-text index across every durable session row.
 
@@ -1904,8 +1929,8 @@ def backfill_search_index(
     transcript. Finished work is committed and verification keeps its
     cursor. Stale rows that this kept back are reported as ``deferred``, and
     sessions whose file here isn't confirmed yet as ``unconfirmed``.
-    ``closed_rows`` says which of some rows' files stay closed (local_rules.py);
-    their text stays as it is.
+    The ``gate`` keeps files closed (local_rules.py); the text that such a
+    session has stays as it is.
     """
     started = time.monotonic()
     now = datetime.now(UTC)
@@ -1916,7 +1941,7 @@ def backfill_search_index(
         verbose=verbose,
         deadline=deadline,
         should_stop=should_stop,
-        closed_rows=closed_rows,
+        gate=gate,
     )
     waiting = _waiting_ids(conn)
     known = set(waiting)

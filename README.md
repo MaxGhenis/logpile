@@ -521,10 +521,10 @@ repository. If one of them is closed, so is the session. Any doubt closes: with 
 missing or broken rule file a sync stops, and once rules were in use, it also
 stops if the setting is gone. Write `none` into it to sync without rules again.
 
-- A new or changed file may name a folder that nothing told of before. So it is
-  opened once, and every folder in it is asked about before anything of it is
-  kept. If one is closed, the file isn't opened again. If it names none, it is
-  looked at again once it has grown.
+- A file may name a folder that nothing told of before. So each one is looked at
+  before anything of it is used, for every folder that its records give, and for
+  the repository around each. If one is closed, the file isn't opened again. If
+  it names none and the index knows none, it is looked at again once it has grown.
 - What is in the index already stays there, and stays searchable.
 - `logpile may-move` asks the rules too. `logpile show`, `logpile search --raw`,
   `logpile publish`, `logpile reclone-shared`, `logpile backup` and the web page

@@ -565,6 +565,7 @@ def may_move_command(session_ids, db):
     from .discovery import every_transcript_file
     from .local_rules import Gate, LocalRulesError, load_local_rules
     from .search import may_move_files
+    from .sync import repository_roots
 
     ids: list[str] = []
     for item in session_ids:
@@ -582,7 +583,8 @@ def may_move_command(session_ids, db):
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             here = every_transcript_file(Path.home())
-            gate = Gate(load_local_rules(Path.home(), conn, remember=False), conn)
+            rules = load_local_rules(Path.home(), conn, remember=False)
+            gate = Gate(rules, conn, repository_roots({}), remember=False)
             for session_id, reason in may_move_files(conn, ids, here, gate):
                 all_may = all_may and reason is None
                 answer = "yes" if reason is None else f"no\t{reason}"
