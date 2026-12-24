@@ -350,9 +350,8 @@ def load_identity(path: Path, *, plain_allowed: bool = False) -> bytes:
         )
         if result.returncode:
             raise ArchiveError(
-                "The key file could not be opened. If age said 'incorrect passphrase', "
-                "check the ten words and run this again. Otherwise the file is damaged, "
-                "and your words are not the problem."
+                "The key file could not be opened. Either the ten words were wrong, or "
+                "this copy of the file is damaged or another key's."
             )
         data = result.stdout
     secret = _SECRET.findall(data)
@@ -2074,8 +2073,8 @@ def _place(
 
     if os.path.lexists(base / transcript):
         raise ArchiveError(
-            "Something else is already there under that session's name; left alone. "
-            "Use --to for the archived one."
+            "That session is already there, but not all of it is as archived; left "
+            "alone. Use --to with another folder for the archived one."
         )
     # A restore that was cut off left some of the same files behind.
     todo = [name for name, r in records.items() if not _holds(base / name, r)]

@@ -368,7 +368,7 @@ settings as `logpile backup`.
 
 ```bash
 # Owner, in a plain terminal: make the key and keep its ten words in two places,
-# with the dashes and in small letters.
+# with the dashes and in small letters. Keep a copy of the .age file it names too.
 logpile archive init
 
 # Count what may go up. Contacts nothing.
@@ -389,10 +389,10 @@ logpile archive restore --all
 A session's ID is the name of its `.jsonl` file.
 
 On a new computer, or after this one is lost, you need the bucket and the ten
-words, and nothing else from the old computer. Install Logpile, age and zstd, set
-the bucket's settings (`LOGPILE_R2_BUCKET`, `LOGPILE_R2_ACCOUNT_ID`,
-`LOGPILE_R2_ACCESS_KEY_ID` and `LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain
-terminal:
+words, and nothing else from the old computer. Install Logpile with the `cloud`
+extra, age and zstd, set the bucket's settings (`LOGPILE_R2_BUCKET`,
+`LOGPILE_R2_ACCOUNT_ID`, `LOGPILE_R2_ACCESS_KEY_ID` and
+`LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain terminal:
 
 ```bash
 # Take the sealed key from the bucket and learn what the archive holds.
@@ -404,10 +404,12 @@ logpile archive restore --all --to ~/restored-sessions
 ```
 
 Both ask for the ten words: in small letters with a dash between each two, as age
-showed them. If age says "incorrect passphrase", check the words and run the
-command again. `rebuild` first tries this machine's copy of the key, if there is
-one, then the bucket's, and says which. With `--to`, all sessions lie side by side
-in that folder, without their project folders.
+showed them. `rebuild` first tries this machine's copy of the key, if there is
+one, then the bucket's, says which, and asks for the words each time. If no copy
+opens, check the words and run it again. If they are right, the copies are
+damaged: use the one you kept, with `logpile archive rebuild --key FILE`. With
+`--to`, all sessions lie side by side in that folder, without their project
+folders.
 
 A restore never replaces a file. Each session comes
 back in its newest version; if that one is damaged, in the newest whole one, and
@@ -415,10 +417,11 @@ the command says so. It ends with exit 1 if any session isn't back in its newest
 version, also if the bucket lists something that `rebuild` couldn't read. If it
 stops, run it again: it goes on with what isn't there yet.
 
-To upload from the new computer too, write `policy.json` and its lists again (see
-below) or bring them from a backup. They aren't in the bucket. Don't run `init`
-there: it makes the key of a new archive. A push leaves out every session with a
-file that is gone, changing or unreadable, counts it and tries again next time.
+To upload from the new computer too, run `logpile sync` first, and write
+`policy.json` and its lists again (see below) or bring them from a backup. They
+aren't in the bucket. Don't run `init` there: it makes the key of a new archive. A
+push leaves out every session with a file that is gone, changing or unreadable,
+counts it and tries again next time.
 
 `push` sends only what `~/.logpile-archive/policy.json` allows, and leaves out
 and counts everything else:

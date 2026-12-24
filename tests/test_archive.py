@@ -2986,9 +2986,27 @@ def test_a_new_computer_is_told_what_it_lacks(world, owner, tmp_path, monkeypatc
     monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
     result = owner("push")
     assert result.exit_code == 1 and "run 'archive rebuild'" in result.output
+    away = world.db.rename(world.db.with_name("away.db"))
+    result = owner("push")
+    assert result.exit_code == 1 and "Run 'logpile sync' first" in result.output
+    away.rename(world.db)
     world.policy.unlink()
     result = owner("push")
     assert result.exit_code == 1 and "There is no policy.json" in result.output
+
+
+def test_a_session_that_is_there_already_is_no_failure(world, owner):
+    session_id, path = world.add(side=world.side)
+    owner("push")
+    for args in ((session_id,), ("--all",)):
+        result = owner("restore", *args)
+        assert result.exit_code == 0 and "already there" in result.output
+        assert "What came back" not in result.output
+    path.write_text("mine")
+    for args in ((session_id,), ("--all",)):
+        result = owner("restore", *args)
+        assert result.exit_code == 1 and "not all of it is as archived" in result.output
+    assert path.read_text() == "mine"
 
 
 def test_restore_wants_one_session_or_all(world, owner):

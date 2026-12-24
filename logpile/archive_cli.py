@@ -31,8 +31,9 @@ RECOVERY_NOTE = b"""Encrypted archive of agent sessions, made by Logpile.
 To recover on a new computer you need this bucket and the ten words. Type them
 in small letters with a dash between each two, as age showed them.
 
-With Logpile (https://github.com/MaxGhenis/logpile): install it with age (1.3 or
-later) and zstd, then run
+With Logpile (https://github.com/MaxGhenis/logpile): install it with its "cloud"
+extra, age (1.3 or later) and zstd. Set LOGPILE_R2_BUCKET, LOGPILE_R2_ACCOUNT_ID,
+LOGPILE_R2_ACCESS_KEY_ID and LOGPILE_R2_SECRET_ACCESS_KEY. Then run
 
     logpile archive rebuild
     logpile archive restore --all
@@ -46,9 +47,10 @@ recovery/ and one object from sessions/ in it, open Terminal there, then run
 It must ask for the ten words. If it does not, stop: that is not your key file.
 Each folder under sessions/ holds one session. "data" is the session itself.
 "record-..." is small and says which session it is, so open the records first,
-with the same command. Its "source_path" says where the session's files belong.
+with the same command. That gives record.json, and its "source_path" says where the
+session's .jsonl file belongs. The folder of the same name goes beside that file.
 Several .age files with the same start hold the same key; any one that opens will do.
-The last file in each session lists the SHA-256 of every other file.
+The file SESSION.logpile-archive.json lists the SHA-256 of every other file.
 
 If the ten words are lost, nobody can open this archive.
 """
@@ -120,6 +122,8 @@ def _choose(policy: Path, db: Path):
             f"There is no {policy.name} in {policy.parent}, so nothing may go up. The "
             "README says how to write it. A new computer needs it again."
         )
+    if not db.exists():
+        raise PolicyError(f"There is no index at {db}. Run 'logpile sync' first.")
     rules = load_rules(policy)
     before = index_stamp(db)
     conn = open_index(db)
@@ -207,12 +211,16 @@ def archive_init():
                     click.echo("Those words did not open the key. Try again.")
         if not click.confirm("Did age make those words (not you)?"):
             raise ArchiveError("Run init again; the words must be age's own.")
-        key.rename(folder / key_file_name(recipient))
+        own = key.rename(folder / key_file_name(recipient))
         catalog.set(checked_recipient=recipient, sealed_key=sealed_key)
         catalog.close()
     except ArchiveError as exc:
         _fail(exc)
-    click.echo("Both copies of the words work. Press Cmd-K to clear this window.")
+    click.echo(
+        "Both copies of the words work. Press Cmd-K to clear this window.\n"
+        f"Keep a copy of this file too, in your password manager for example: {own}\n"
+        "It is useless without the words, but without any copy of it so are they."
+    )
 
 
 @archive_group.command("plan")
@@ -320,7 +328,7 @@ def archive_push(policy, db, settle_days, new_trial):
 )
 @click.option("--open", "with_key", is_flag=True, help="Owner: also open each one.")
 def archive_verify(sample, everything, with_key):
-    """Compare the bucket with the catalog. Needs no key unless --open."""
+    """Compare the bucket with the catalog. Asks for the words only with --open."""
 
     from .archive import (
         MISTAKEN,
@@ -392,7 +400,10 @@ def archive_restore(session_id, everything, dest, version, key):
         raise click.UsageError("Give one session's ID, or --all without --version.")
     _owner_only()
     from .archive import (
+        OLDER,
+        RESTORED,
         UNKNOWN,
+        AlreadyThere,
         ArchiveError,
         Catalog,
         Contradiction,
@@ -419,8 +430,9 @@ def archive_restore(session_id, everything, dest, version, key):
             counts = restore_all(_store(), catalog, identity, dest=dest, say=click.echo)
             for reason, count in sorted(counts.items()):
                 click.echo(f"{reason}: {count}")
-            place = dest.resolve() if dest else "their old places in the home folder"
-            click.echo(f"What came back is in {place}.")
+            place = dest.resolve() if dest else "its old place in the home folder"
+            if counts[RESTORED] or counts[OLDER]:
+                click.echo(f"What came back is in {place}.")
             if counts[UNKNOWN]:
                 click.echo(BEHIND)
             if not all_restored(counts):
@@ -434,6 +446,9 @@ def archive_restore(session_id, everything, dest, version, key):
             dest=dest,
             version=version,
         )
+    except AlreadyThere as exc:
+        click.echo(exc)
+        return
     except (ArchiveError, OSError) as exc:
         _fail(exc)
     if (versions := len(catalog.find(session_id))) > 1:
@@ -486,8 +501,9 @@ def archive_rebuild(key):
                     click.echo(exc)
             if identity is None:
                 raise ArchiveError(
-                    "No key file could be opened. If you have another copy of the "
-                    "archive's .age file, use it with --key."
+                    "No key file could be opened. If you aren't sure of the words, run "
+                    "this again. If they are right, use another copy of the archive's "
+                    ".age file with --key FILE."
                 )
 
             def keep_key(recipient: str) -> str:
@@ -495,7 +511,11 @@ def archive_rebuild(key):
 
                 place = folder / key_file_name(recipient)
                 if place.exists() and place.read_bytes() != sealed:
-                    place.rename(folder / f"earlier-{time.time_ns()}.age")
+                    earlier = place.rename(folder / f"earlier-{time.time_ns()}.age")
+                    click.echo(
+                        f"The words opened this copy, so it replaces {place.name}. The "
+                        f"old file is kept as {earlier.name}."
+                    )
                 if not place.exists():
                     place.write_bytes(sealed)
                     place.chmod(0o600)
