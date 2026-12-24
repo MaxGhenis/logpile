@@ -8,6 +8,7 @@ leaving a managed artifact as the only copy of an indexed revision.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import stat
@@ -191,10 +192,17 @@ def every_transcript_file(home: Path) -> Iterator[Path]:
     def fail(error: OSError) -> None:
         raise error
 
-    for root in transcript_roots(home):
-        if not root.path.exists():
+    missing = (FileNotFoundError, NotADirectoryError)
+    roots = {root.path for root in transcript_roots(home)}
+    with contextlib.suppress(*missing):  # Among the roots only if it can be read.
+        for agent in (Path(home) / ".openclaw" / "agents").iterdir():
+            roots.add(agent / "agent" / "codex-home" / "sessions")
+    for root in sorted(roots):
+        try:
+            root.stat()  # exists() may take a closed folder for a missing one.
+        except missing:
             continue
-        for folder, _folders, names in os.walk(root.path, onerror=fail):
+        for folder, _folders, names in os.walk(root, onerror=fail):
             for name in names:
                 if name.endswith(".jsonl"):
                     yield Path(folder) / name
