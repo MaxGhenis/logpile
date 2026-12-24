@@ -2706,6 +2706,60 @@ def test_rebuild_and_restore_commands_on_a_new_machine(
     assert "uploaded: 1" in owner("push").output
 
 
+def test_everything_comes_back_on_a_new_machine(world, owner, tmp_path, monkeypatch):
+    monkeypatch.setattr(archive, "TRIAL", 25)
+    paths = [world.add(text=str(i), side=world.side)[1] for i in range(3)]
+    owner("push")
+    before = snapshot(world.home)
+    paths[0].write_text(paths[0].read_text().replace('"0"', '"changed"'))
+    os.utime(paths[0], ns=(OLD_NS, OLD_NS))
+    owner("push")  # So there are two versions of the first one.
+    newest = world.catalog_now().find(paths[0].stem)[0]
+    shutil.rmtree(world.home / ".claude")
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
+    assert owner("rebuild").exit_code == 0
+    # The bucket lost the newer version, and one session gives no answer.
+    whole = world.store.objects.pop(archive._data_name(newest.id))
+    silent = world.catalog_now().find(paths[1].stem)[0]
+    with pytest.MonkeyPatch.context() as patch:
+        _silent(world, patch, {archive._data_name(silent.id)})
+        result = owner("restore", "--all")
+    assert result.exit_code == 1
+    for line in (f"{archive.OLDER}: 1", "no answer: 1", "restored: 1"):
+        assert line in result.output.splitlines()
+    # The next run brings the rest, and leaves alone what is there.
+    result = owner("restore", "--all")
+    assert result.exit_code == 1 and "restored: 1" in result.output.splitlines()
+    assert "already there: 1" in result.output.splitlines()
+    assert snapshot(world.home) == before
+
+    # Into another folder, all in their newest versions, and with a file in the way.
+    world.store.objects[archive._data_name(newest.id)] = whole
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / paths[2].name).write_text("mine")
+    result = owner("restore", "--all", "--to", str(out))
+    assert result.exit_code == 1 and "not restored: 1" in result.output
+    assert f"{paths[2].stem}: " in result.output
+    assert (out / paths[2].name).read_text() == "mine"
+    (out / paths[2].name).unlink()
+    result = owner("restore", "--all", "--to", str(out))
+    assert result.exit_code == 0, result.output
+    assert "already there: 2" in result.output and "restored: 1" in result.output
+    assert '"changed"' in (out / paths[0].name).read_text()
+
+
+def test_restore_wants_one_session_or_all(world, owner):
+    for args in ((), ("x", "--all"), ("--all", "--version", "2")):
+        assert owner("restore", *args).exit_code == 2
+    world.add()
+    owner("push")
+    with pytest.raises(ArchiveError, match="not this archive's key"):
+        archive.restore_all(
+            world.store, world.catalog, OneTimeKey.like(CLASSIC).identity
+        )
+
+
 def test_a_key_file_always_belongs_to_the_archives_key(
     world, owner, tmp_path, monkeypatch
 ):

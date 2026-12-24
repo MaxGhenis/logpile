@@ -65,6 +65,9 @@ FORMAT = 3  # Drafts wrote 1 and 2; no archive of those formats exists.
 TRIAL = 25
 UPLOADED = "uploaded"
 UNREAD = "changed or unreadable"
+RESTORED = "restored"
+PRESENT = "already there"
+OLDER = "restored in an older version, because the newer one is damaged or gone"
 # What makes a check fail.
 DAMAGED = "damaged or gone"
 UNKNOWN = "unknown here"
@@ -122,6 +125,10 @@ class Contradiction(ArchiveError):
             "itself says. Move catalog.db out of the .logpile-archive folder and run "
             "'archive rebuild'."
         )
+
+
+class AlreadyThere(ArchiveError):
+    """Exactly what was to be restored is in its place."""
 
 
 class SourceChanged(ArchiveError):
@@ -899,6 +906,10 @@ class Catalog:
 
     def ids(self) -> list[str]:
         return [row["id"] for row in self.conn.execute("SELECT id FROM versions")]
+
+    def sessions(self) -> list[str]:
+        rows = self.conn.execute("SELECT DISTINCT session_id FROM versions")
+        return sorted(row["session_id"] for row in rows)
 
     def get(self, version_id: str) -> Version:
         return self._versions("id = ?", version_id)[0]
@@ -1889,6 +1900,8 @@ def restore_session(
     else:
         raise ArchiveError("That session lay outside the home folder; use --to.")
     _folders(anchor, [base / name for name in records], create=False)
+    if all(_holds(base / name, record) for name, record in records.items()):
+        raise AlreadyThere("That session is already there; left alone.")
     scratch = Path(tempfile.mkdtemp(prefix=".logpile-restore-", dir=folder))
     try:
 
@@ -1911,6 +1924,59 @@ def restore_session(
         return base / original.name
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def restore_all(
+    store: Store,
+    catalog: Catalog,
+    identity: bytes,
+    *,
+    dest: Path | None = None,
+    say: Callable[[str], None] = lambda _: None,
+) -> Counter:
+    """Bring every session back, each in its newest version that is whole.
+
+    One that can't be restored holds up no other. Run again, it goes on with
+    what isn't there yet.
+    """
+
+    _same_bucket(store, catalog)
+    if recipient_of(identity) != catalog.setting("checked_recipient"):
+        raise ArchiveError("That is not this archive's key.")
+    counts: Counter = Counter()
+    patience = Patience(store)
+    for session_id in catalog.sessions():
+        outcome = SILENT
+        with patience.asking():
+            for version in range(1, len(catalog.find(session_id)) + 1):
+                try:
+                    restore_session(
+                        *(store, catalog, session_id, identity),
+                        dest=dest,
+                        version=version,
+                    )
+                    outcome = RESTORED if version == 1 else OLDER
+                except AlreadyThere:
+                    outcome = PRESENT if version == 1 else OLDER
+                except IntegrityError:
+                    outcome = DAMAGED
+                    continue
+                except TransferError:
+                    raise
+                except ArchiveError as exc:
+                    outcome = "not restored"
+                    say(f"{session_id}: {exc}")
+                break
+        counts[outcome] += 1
+        if outcome in (SILENT, DAMAGED, OLDER):
+            say(f"{session_id}: {outcome}")
+    return counts
+
+
+def all_restored(counts: Counter) -> bool:
+    """Whether every session is there, in its newest version."""
+
+    return bool(counts) and counts.keys() <= {RESTORED, PRESENT}
 
 
 def _existing_parent(folder: Path) -> Path:

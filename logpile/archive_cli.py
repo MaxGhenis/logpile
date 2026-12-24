@@ -32,7 +32,7 @@ To recover on a new computer you need this bucket and the ten words.
 With Logpile: install it with age (1.3 or later) and zstd, then run
 
     logpile archive rebuild
-    logpile archive restore SESSION_ID
+    logpile archive restore --all
 
 Without Logpile: make a new, empty folder. Put the .age file from recovery/ and
 one object from sessions/ in it, open Terminal there, then run
@@ -354,19 +354,24 @@ def archive_verify(sample, everything, with_key):
 
 
 @archive_group.command("restore")
-@click.argument("session_id")
+@click.argument("session_id", required=False)
+@click.option("--all", "everything", is_flag=True, help="Every session noted here.")
 @click.option("--to", "dest", type=click.Path(path_type=Path), help="Another folder.")
 @click.option("--version", type=click.IntRange(min=1), default=1, help="1 is newest.")
 @_key
-def archive_restore(session_id, dest, version, key):
-    """Bring one session back exactly as it was. Never replaces a file."""
+def archive_restore(session_id, everything, dest, version, key):
+    """Bring sessions back exactly as they were. Never replaces a file."""
 
+    if bool(session_id) == everything or (everything and version != 1):
+        raise click.UsageError("Give one session's ID, or --all without --version.")
     _owner_only()
     from .archive import (
         ArchiveError,
         Catalog,
         Contradiction,
+        all_restored,
         load_identity,
+        restore_all,
         restore_session,
     )
 
@@ -380,11 +385,19 @@ def archive_restore(session_id, dest, version, key):
             )
         if catalog.mistaken():
             click.echo(Contradiction())
+        identity = load_identity(key or _own_key(folder, catalog))
+        if everything:
+            counts = restore_all(_store(), catalog, identity, dest=dest, say=click.echo)
+            for reason, count in sorted(counts.items()):
+                click.echo(f"{reason}: {count}")
+            if not all_restored(counts):
+                raise SystemExit(1)
+            return
         path = restore_session(
             _store(),
             catalog,
             session_id,
-            load_identity(key or _own_key(folder, catalog)),
+            identity,
             dest=dest,
             version=version,
         )
@@ -436,7 +449,10 @@ def archive_rebuild(key):
                     identity = None
                     click.echo(f"{exc} That was {source.name}.")
             if identity is None:
-                raise ArchiveError("No key file could be opened.")
+                raise ArchiveError(
+                    "No key file could be opened. If you have another copy of the "
+                    "archive's .age file, use it with --key."
+                )
 
             def keep_key(recipient: str) -> str:
                 """Keep the file that was just tested, under its own key's name."""

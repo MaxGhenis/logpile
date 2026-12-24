@@ -380,10 +380,30 @@ logpile archive push
 logpile archive verify
 logpile archive verify --open
 
-# Bring one session back exactly, or learn what the archive holds.
+# Bring one session back exactly, or all of them.
 logpile archive restore SESSION_ID
-logpile archive rebuild
+logpile archive restore --all
 ```
+
+On a new computer, or after this one is lost, you need the bucket and the ten
+words, and nothing else from the old computer. Install Logpile, age and zstd, set
+the bucket's settings (`LOGPILE_R2_BUCKET`, `LOGPILE_R2_ACCOUNT_ID`,
+`LOGPILE_R2_ACCESS_KEY_ID` and `LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain
+terminal:
+
+```bash
+# Take the sealed key from the bucket and learn what the archive holds.
+logpile archive rebuild
+
+# Bring everything back to where it was in the home folder, or into a new folder.
+logpile archive restore --all
+logpile archive restore --all --to ~/restored-sessions
+```
+
+Both ask for the ten words. A restore never replaces a file. Each session comes
+back in its newest version; if that one is damaged, in the newest whole one, and
+the command says so and ends with exit 1. If it stops, run it again: it goes on
+with what isn't there yet.
 
 `push` sends only what `~/.logpile-archive/policy.json` allows, and leaves out
 and counts everything else:
