@@ -19,6 +19,7 @@ from hypothesis import strategies as st
 from logpile import sync
 from logpile.cli import cli
 from logpile.db import get_meta, init_db
+from logpile.discovery import every_transcript_file
 from logpile.local_rules import Gate, LocalRules, LocalRulesError, load_local_rules
 from logpile.search import backfill_search_index, search_sessions
 from logpile.sync import sync_sessions
@@ -647,6 +648,79 @@ def test_rules_are_asked_in_few_calls(world):
     )
     assert len(world.sync()) == 12
     assert len(calls.read_text()) <= 4
+
+
+@pytest.mark.parametrize("odd", ["\0", "\ud800"], ids=["null", "surrogate"])
+@pytest.mark.parametrize("write", [World.claude, World.codex])
+def test_a_folder_that_no_disk_can_have_stops_nothing(world, write, odd):
+    world.use()
+    write(world, "shut", "applesauce", ran_in=f"/closed/a{odd}b")
+    write(world, "one", "bananabread")
+    # Only its first record counts for the index, and all of them for the rules.
+    _add(write(world, "two", "cherrypie"), {"cwd": f"/open/b{odd}"})
+    world.sync()
+    assert world.rows() == {"one", "two"}
+    assert world.sync() == set()  # A no is remembered under any name.
+
+
+def test_a_name_on_which_the_rules_fail_is_asked_first_from_then_on(world, tmp_path):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "sub").mkdir()
+    (tmp_path / "link").symlink_to(repo / "sub")
+    fails = "def closed(paths):\n    if {!r} in paths:\n        1 / 0\n    return []\n"
+    for name, ran_in in ((repo, repo / "sub"), (repo / "sub", tmp_path / "link")):
+        path = world.claude("one", "applesauce", ran_in=str(ran_in))
+        world.use(fails.format(str(name.resolve())))
+        for opened in ({"one"}, set(), set()):
+            with pytest.raises(LocalRulesError):
+                world.sync()
+            assert set(world.opened) == opened
+        world.use()  # Once they work, nothing holds the session back.
+        world.sync()
+        assert world.rows() == {"one"}
+        path.unlink()
+        world.db.unlink()
+
+
+def test_a_bare_carriage_return_ends_a_record(world):
+    world.use()
+    path = world.claude("one", "applesauce")
+    with path.open("ab") as handle:
+        handle.write(b'{"type": "user"}\r{"type": "user", "cwd": "/closed/a"}\r')
+    world.sync()
+    assert world.rows() == set()
+
+
+def test_no_file_of_a_public_session_is_hashed_without_a_look(world):
+    # The plan looks at the first of its files, and the work at the newest.
+    first = world.claude("one", "applesauce", folder="a")
+    os.utime(first, (1_700_000_000,) * 2)
+    path = world.claude("one", "applesauce", folder="b")
+    _add(path, {"type": "user", "cwd": "/closed/a", "message": {"content": "x"}})
+    world.sync()
+    options = ["--db", str(world.db), "--shared", str(world.shared)]
+    approve = ["publish", "approve", "one", *options, "--visibility", "public"]
+    assert CliRunner().invoke(cli, approve).exit_code == 0
+    world.sync()
+    world.use()
+    with mock.patch("logpile.sync.file_hash", side_effect=sync.file_hash) as hashed:
+        world.sync()
+        assert world.sync() == set()
+    assert path not in [call.args[0] for call in hashed.call_args_list]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+def test_a_folder_that_cannot_be_looked_into_is_not_a_missing_one(world):
+    path = world.codex("one", "applesauce")
+    assert list(every_transcript_file(world.home)) == [path]
+    around = world.home / ".codex"
+    around.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            list(every_transcript_file(world.home))
+    finally:
+        around.chmod(0o700)
 
 
 BROKEN = {

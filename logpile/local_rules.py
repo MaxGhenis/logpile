@@ -171,12 +171,13 @@ def folders_named(path: Path, size: int, sha256: str | None = None) -> set[str]:
         while size > 0 and (line := handle.readline(size)):
             size -= len(line)
             digest.update(line)
-            # Most lines repeat a folder that was read before.
-            if hints := set(_HINT.findall(line)) - seen:
-                own, others = _own_folders(line)
-                folders |= own
-                mentioned |= others
-                seen |= {hint for hint in hints if _plain(hint) in own}
+            for part in line.split(b"\r"):  # The parser ends a line there too.
+                # Most lines repeat a folder that was read before.
+                if hints := set(_HINT.findall(part)) - seen:
+                    own, others = _own_folders(part)
+                    folders |= own
+                    mentioned |= others
+                    seen |= {hint for hint in hints if _plain(hint) in own}
     if sha256 is not None and digest.hexdigest() != sha256:
         raise OSError(errno.ESTALE, "The transcript changed while it was read")
     return folders or mentioned
@@ -207,6 +208,16 @@ def _resolved(folder: str) -> str:
         return str(Path(folder).expanduser().resolve())
     except (OSError, RuntimeError, ValueError):
         return folder
+
+
+def _storable(folder: str) -> str | bytes:
+    """A name for the index, whose text can't hold every string JSON can."""
+
+    try:
+        folder.encode()
+    except UnicodeEncodeError:
+        return folder.encode("utf-8", "surrogatepass")
+    return folder
 
 
 class Gate:
@@ -243,8 +254,10 @@ class Gate:
                 self._note(*known)
 
     def _note(
-        self, path: str, session_id: str, folder: str, size: int, marked: int
+        self, path: str, session_id: str, folder: str | bytes, size: int, marked: int
     ) -> None:
+        if isinstance(folder, bytes):
+            folder = folder.decode("utf-8", "surrogatepass")
         if folder:
             self._folders.setdefault(session_id, set()).add(folder)
         else:
@@ -344,33 +357,25 @@ class Gate:
                 return True
             self._shut_out(path, row, [""], size)
             return False
-        try:
-            shut = (
-                self._closed_among(folders)
-                or self._closed_among(map(_resolved, folders))
-                or self._closed_among(
-                    root for folder in folders for root in self._roots_of(folder)
-                )
-            )
-        except LocalRulesError:
-            # The next work stops at these names, before it opens the file.
-            self._shut_out(path, row, folders, size)
-            raise
-        if shut:
-            self._shut_out(path, row, [shut], size)
-        return shut is None
-
-    def _closed_among(self, folders: Iterable[str | None]) -> str | None:
-        folders = sorted({folder for folder in folders if folder})
-        self.rules.learn(folders)
-        return next((f for f in folders if not self.rules.allow([f])), None)
+        for names_of in (lambda f: [f], lambda f: [_resolved(f)], self._roots_of):
+            names = {name for folder in folders for name in names_of(folder) if name}
+            try:
+                self.rules.learn(names)
+            except LocalRulesError:
+                # The next work stops at these names, before it opens the file.
+                self._shut_out(path, row, sorted({*folders, *names}), size)
+                raise
+            if shut := [name for name in sorted(names) if not self.rules.allow([name])]:
+                self._shut_out(path, row, shut[:1], size)
+                return False
+        return True
 
     def _shut_out(self, path: Path, row: Any, folders: list[str], size: int) -> None:
         self.closed_files.add(str(path))
         session_id = path.stem if row is None else row["session_id"]
         for folder in folders:
             marked = not folder and find_private_marker(path) is not None
-            known = (str(path), session_id, folder, size, int(marked))
+            known = (str(path), session_id, _storable(folder), size, int(marked))
             self._note(*known)
             if self._conn is not None:
                 self._conn.execute(

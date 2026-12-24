@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -1915,11 +1915,16 @@ def repository_roots() -> Callable[[str], list[str]]:
     def roots(folder: str) -> list[str]:
         workspace = _normalize_workspace_root(folder) or folder
         if workspace not in known:
-            found = _git_output(
-                Path(workspace),
-                *("rev-parse", "--path-format=absolute"),
-                *("--show-toplevel", "--git-common-dir"),
-            )
+            try:
+                found = _git_output(
+                    Path(workspace),
+                    *("rev-parse", "--path-format=absolute"),
+                    *("--show-toplevel", "--git-common-dir"),
+                )
+            except UnicodeDecodeError:
+                raise  # There is a repository, and its name can't be read.
+            except ValueError:
+                found = None  # No folder can have such a name.
             known[workspace] = [
                 # A repository's own folder is the one that .git lies in.
                 str(Path(line).parent) if Path(line).name == ".git" else line
@@ -1928,6 +1933,26 @@ def repository_roots() -> Callable[[str], list[str]]:
         return known[workspace]
 
     return roots
+
+
+def _public_source_closed(
+    gate: Gate, path: Path, row, looked_at: Mapping[str, object]
+) -> bool:
+    """Whether a public session's file must stay shut.
+
+    Unlike others it is read even if nothing changed. The space plan looks at
+    only one of a session's files, and another may be the one that counts.
+    """
+    if row is None or row["visibility"] != "public":
+        return False
+    if not gate.allows(path, row):
+        return True
+    if not gate.rules.in_use or str(path) in looked_at:
+        return False
+    try:
+        return not gate.looks_open(path, path.stat().st_size, row=row)
+    except OSError:
+        return True
 
 
 def _repo_relative_path(normalized_path: str | None, root: str | None) -> str | None:
@@ -3230,10 +3255,8 @@ def _sync_sessions(
                         continue
                     needs_structure_backfill = _needs_structure_backfill(existing_row)
 
-                    if (
-                        existing_row
-                        and existing_row["visibility"] == "public"
-                        and not gate.allows(jsonl_path, existing_row)
+                    if _public_source_closed(
+                        gate, jsonl_path, existing_row, preflight_source_hashes
                     ):
                         skipped_count += 1
                         continue
@@ -3596,10 +3619,8 @@ def _sync_sessions(
                     existing_row = existing.get(session_id)
                     needs_structure_backfill = _needs_structure_backfill(existing_row)
 
-                    if (
-                        existing_row
-                        and existing_row["visibility"] == "public"
-                        and not gate.allows(jsonl_path, existing_row)
+                    if _public_source_closed(
+                        gate, jsonl_path, existing_row, preflight_source_hashes
                     ):
                         skipped_count += 1
                         continue

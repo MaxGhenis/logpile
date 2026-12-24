@@ -192,7 +192,9 @@ def every_transcript_file(home: Path) -> Iterator[Path]:
         raise error
 
     for root in transcript_roots(home):
-        if not root.path.exists():
+        try:
+            root.path.stat()  # exists() may take a closed folder for a missing one.
+        except (FileNotFoundError, NotADirectoryError):
             continue
         for folder, _folders, names in os.walk(root.path, onerror=fail):
             for name in names:
