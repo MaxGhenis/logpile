@@ -8,7 +8,7 @@ import sqlite3
 import time
 import uuid
 from bisect import bisect_right
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -19,6 +19,7 @@ from .db import SEARCH_INDEX_VERSION, _ensure_column, get_meta, set_meta
 from .parsers import (
     SearchTranscriptReadError,
     clean_search_text,
+    file_hash,
     iter_session_search_text,
 )
 from .transcript_io import (
@@ -1376,6 +1377,73 @@ def _count_unconfirmed_files(conn: sqlite3.Connection) -> int:
         )
         if row["session_id"] in waiting
     )
+
+
+def may_move_files(
+    conn: sqlite3.Connection, session_ids: Iterable[str]
+) -> Iterator[tuple[str, str | None]]:
+    """Whether search keeps each session's text once its own file is gone.
+
+    Yields each id with None for yes, or with the reason for no. Yes means that
+    every file at the session's paths has the very bytes its indexed text was
+    read from, at this moment, for every session that has this file. So ask
+    again right before each file goes: it may have grown.
+
+    This speaks for search only, and for the transcript file itself, not for the
+    folder beside it. The bytes have to be kept elsewhere first.
+    """
+    if get_meta(conn, "search_text_rechecked") is None or get_meta(
+        conn, "search_fts_generation"
+    ) != str(SEARCH_INDEX_VERSION):
+        # An older Logpile's rows all look complete, though it compared nothing.
+        raise ValueError("This index has not been upgraded, so it proves nothing.")
+    sharing: dict[str, set[str]] = {}
+    for row in conn.execute(
+        "SELECT session_id, shared_path, source_path FROM sessions"
+    ):
+        for name in {row["shared_path"], row["source_path"]} - {None, ""}:
+            sharing.setdefault(str(Path(name)), set()).add(row["session_id"])
+    for session_id in session_ids:
+        found = _candidate_rows(conn, [session_id])
+        yield session_id, _why_not_move(conn, found[0], sharing) if found else _UNKNOWN
+
+
+_UNKNOWN = "not in the index"
+_NO_HASH = "no full hash of its file is recorded"
+
+
+def _why_not_move(
+    conn: sqlite3.Connection, row: Any, sharing: dict[str, set[str]]
+) -> str | None:
+    reason = _why_unproven(row)
+    if reason == _NO_HASH:
+        return reason
+    paths = _transcript_paths(row)
+    if not paths:
+        return f"no file here; {reason}" if reason else "no file here"
+    try:
+        if any(file_hash(path) != row["file_hash"] for path in paths):
+            return "its file has other bytes than the recorded version"
+    except OSError:
+        return "its file can't be read"
+    if reason:
+        return reason
+    others = {name for path in paths for name in sharing[str(path)]}
+    for other in _candidate_rows(conn, sorted(others - {row["session_id"]})):
+        if _why_unproven(other) or other["file_hash"] != row["file_hash"]:
+            return "it shares its file with a session that search has not confirmed"
+    return None
+
+
+def _why_unproven(row: Any) -> str | None:
+    """Why the row alone doesn't prove that its text came from its own file."""
+    if row["visibility"] == "public":
+        return "it is public, so its text comes from the reviewed copy"
+    if len(row["file_hash"] or "") != 64:
+        return _NO_HASH
+    if not _state_is_current(row) or row["indexed_artifact_hash"] is not None:
+        return "search has not confirmed its text"
+    return None
 
 
 def _id_range_sql(column: str, after: str | None, through: str | None) -> str:

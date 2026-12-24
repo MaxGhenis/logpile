@@ -24,10 +24,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from click.testing import CliRunner
 from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
 
 from logpile import search
+from logpile.cli import cli
 from logpile.db import (
     SEARCH_INDEX_VERSION,
     get_db,
@@ -1576,6 +1578,94 @@ class SearchBackfillTests(unittest.TestCase):
         self.assertEqual(search_sessions(self.conn, "wrong"), [])
         self.assertTrue(search_sessions(self.conn, "redacted needle"))
 
+    def test_a_file_may_move_only_once_its_very_bytes_were_indexed(self):
+        def answers(*names):
+            return dict(search.may_move_files(self.conn, names))
+
+        names = ("fine", "grown", "gone", "public", "short", "alone", "shut")
+        paths = {name: self._session(name, f"{name} needle") for name in names}
+        # Two sessions with one file, of which one was never recorded as it is.
+        for name in ("twin", "other"):
+            _insert_session(self.conn, name, path=paths["alone"])
+        _set_revision(self.conn, "twin", scan_transcript(paths["alone"]))
+        set_meta(self.conn, "search_text_rechecked", None)
+        with self.assertRaisesRegex(ValueError, "not been upgraded"):
+            answers("fine")
+        migrate_db(self.conn)
+        self.assertEqual(set(answers("fine").values()), {_UNCONFIRMED})
+        backfill_search_index(self.conn)
+
+        self.assertEqual(answers("fine"), {"fine": None})
+        with paths["grown"].open("ab") as handle:
+            handle.write(_line(_user("not recorded yet")))
+        paths["gone"].unlink()
+        self.conn.execute(
+            "UPDATE sessions SET visibility = 'public' WHERE session_id = 'public'"
+        )
+        self.conn.execute(
+            "UPDATE sessions SET file_hash = substr(file_hash, 1, 16) "
+            "WHERE session_id = 'short'"
+        )
+        paths["shut"].chmod(0)
+        found = answers(*names, "twin", "nobody")
+        paths["shut"].chmod(0o600)
+        self.assertEqual(list(found), [*names, "twin", "nobody"])
+        for name, reason in {
+            "grown": "other bytes",
+            "gone": "no file here",
+            "public": "public",
+            "short": "no full hash",
+            "alone": "shares its file",
+            "twin": "shares its file",
+            "shut": "can't be read",
+            "nobody": "not in the index",
+        }.items():
+            self.assertIn(reason, found[name], name)
+        self.assertIsNone(found["fine"])
+
+        # What an older Logpile indexed counts for nothing until it was compared.
+        self._as_an_older_logpile_left_it("fine", "gone")
+        self.assertEqual(
+            answers("fine", "gone"),
+            {"fine": _UNCONFIRMED, "gone": f"no file here; {_UNCONFIRMED}"},
+        )
+
+    def test_the_command_says_yes_or_no_and_changes_nothing(self):
+        self._session("one", "one needle")
+        self._session("two", "two needle")
+        backfill_search_index(self.conn)
+        (self.root / "two.jsonl").write_bytes(_line(_user("another")))
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "a #1.db"
+            with contextlib.closing(sqlite3.connect(db)) as copy:
+                self.conn.commit()
+                self.conn.backup(copy)
+            before = db.read_bytes()
+
+            def ask(*args, **options):
+                return CliRunner().invoke(
+                    cli, ["may-move", *args, "--db", str(db)], **options
+                )
+
+            yes = ask("one")
+            self.assertEqual((yes.exit_code, yes.output), (0, "one\tyes\n"))
+            both = ask("-", input="one\ntwo\n")
+            self.assertEqual(both.exit_code, 1)
+            self.assertEqual(both.output.splitlines()[0], "one\tyes")
+            self.assertTrue(both.output.splitlines()[1].startswith("two\tno\tits file"))
+            self.assertEqual(db.read_bytes(), before)
+            self.assertNotIn("needle", both.output)
+            with contextlib.closing(sqlite3.connect(db)) as copy:
+                copy.execute(
+                    "DELETE FROM logpile_meta WHERE key = 'search_text_rechecked'"
+                )
+                copy.commit()
+            refused = ask("one")
+            self.assertEqual(refused.exit_code, 1)
+            self.assertNotIn("yes", refused.output)
+            self.assertEqual(ask("one", "--db", f"{db}.none").exit_code, 1)
+            self.assertFalse(Path(f"{db}.none").exists())
+
     def test_a_session_made_public_just_before_its_turn_stops_nothing(self):
         for name in ("a", "b"):
             self._session(name, f"{name} needle").unlink()
@@ -1889,6 +1979,9 @@ RETENTION_STEPS = st.lists(
 )
 
 
+_UNCONFIRMED = "search has not confirmed its text"
+
+
 class TextRetentionPropertyTests(unittest.TestCase):
     """Whatever happens to its file, a session's text survives.
 
@@ -1955,6 +2048,9 @@ class TextRetentionPropertyTests(unittest.TestCase):
             conn.commit()
             migrate_db(conn)
 
+        def may_move():
+            return dict(search.may_move_files(conn, ["a"]))["a"] is None
+
         def kept():
             return {
                 row[0]
@@ -2009,7 +2105,15 @@ class TextRetentionPropertyTests(unittest.TestCase):
             elif step == "index":
                 index()
             self.assertLessEqual(set(held.values()), kept(), step)
+            if may_move():
+                # Search has exactly what a reading of this very file gives.
+                texts = search.iter_session_search_text(path, "claudecode")
+                self.assertEqual(_texts(conn, "a"), [text for _role, text in texts])
 
+        may_go = may_move()
+        if may_go:
+            path.unlink()
+            index()
         for number in range(revision + 1):
             for text in (
                 f"needle revision{number}",
@@ -2021,7 +2125,7 @@ class TextRetentionPropertyTests(unittest.TestCase):
         _assert_fts_consistent(conn)
         event(
             f"file {'here' if path.exists() else 'gone'}, public {public()}, "
-            f"{len(held)} revisions held"
+            f"{len(held)} revisions held, {'might' if may_go else 'must not'} move"
         )
 
 

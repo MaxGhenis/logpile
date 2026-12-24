@@ -5,6 +5,8 @@ import json
 import math
 import os
 import socket
+import sqlite3
+import sys
 from datetime import UTC
 from pathlib import Path
 
@@ -539,6 +541,50 @@ def _print_turn(turn: dict, *, index: int) -> None:
         content = turn.get("content") or turn.get("text") or ""
         click.echo(str(content).strip())
     click.echo("")
+
+
+@cli.command(name="may-move")
+@click.argument("session_ids", nargs=-1, required=True)
+@click.option("--db", default=str(DEFAULT_DB), show_default=True)
+def may_move_command(session_ids, db):
+    """Say whether search keeps these sessions' text once their files are gone.
+
+    Prints one line per SESSION_ID: the id, "yes" or "no", and for no the reason,
+    separated by tabs. "-" reads the ids from standard input, one per line. It
+    reads each session's transcript file to compare its bytes, prints no text,
+    title or path, and changes nothing.
+
+    Act only on a line that says yes, and ask again right before a file goes: it
+    may have grown. A yes speaks for search only, and for the transcript file
+    itself, not for the folder beside it. Keep a copy of the bytes elsewhere.
+    """
+    from contextlib import closing
+
+    from .search import may_move_files
+
+    ids = [
+        line
+        for item in session_ids
+        for line in (sys.stdin.read().split("\n") if item == "-" else [item])
+        if line
+    ]
+    all_may = True
+    try:
+        # Read-only, so that asking never upgrades or changes an index.
+        uri = f"{Path(db).resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            for session_id, reason in may_move_files(conn, ids):
+                all_may = all_may and reason is None
+                click.echo(
+                    f"{session_id}\tyes"
+                    if reason is None
+                    else f"{session_id}\tno\t{reason}"
+                )
+    except (sqlite3.Error, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+    if not all_may:
+        raise SystemExit(1)
 
 
 @cli.command(name="show")
