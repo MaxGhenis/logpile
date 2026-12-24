@@ -11,6 +11,7 @@ from unittest import mock
 
 from click.testing import CliRunner
 
+from logpile import sync
 from logpile.cli import cli
 from logpile.db import ensure_user, init_db, update_user
 from logpile.parsers import render_claudecode_transcript
@@ -793,6 +794,7 @@ class VisibilityArtifactTests(unittest.TestCase):
             usage = namedtuple("usage", "total used free")(100, 100, 0)
             stderr = io.StringIO()
             with (
+                mock.patch("logpile.sync.apfs.clone_available", return_value=False),
                 mock.patch("logpile.sync.shutil.disk_usage", return_value=usage),
                 contextlib.redirect_stderr(stderr),
                 self.assertRaises(StorageSafetyError),
@@ -803,6 +805,78 @@ class VisibilityArtifactTests(unittest.TestCase):
             with _connect(db_path) as conn:
                 count = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
             self.assertEqual(count, 0)
+
+    def _plan(self, home: Path, shared: Path, *, clones: bool, free: int) -> str:
+        usage = namedtuple("usage", "total used free")(free, 0, free)
+        stderr = io.StringIO()
+        with (
+            mock.patch("logpile.sync.apfs.clone_available", return_value=clones),
+            mock.patch("logpile.sync.shutil.disk_usage", return_value=usage),
+            contextlib.redirect_stderr(stderr),
+        ):
+            sync._preflight_shared_copy_volume(
+                home=home, shared_dir=shared, existing={}, patterns=[]
+            )
+        return stderr.getvalue()
+
+    def test_the_plan_needs_no_room_for_clones(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, _db_path, source = self._paths(Path(td))
+            _write_session(source, "planned clone")
+            shared.mkdir(parents=True, exist_ok=True)
+            said = self._plan(home, shared, clones=True, free=0)
+            self.assertIn("across 1 transcript(s)", said)
+            self.assertIn(
+                f"{sync._format_copy_volume(source.stat().st_size)} of it as clones",
+                said,
+            )
+            with self.assertRaises(StorageSafetyError):
+                self._plan(home, shared, clones=False, free=source.stat().st_size - 1)
+            self._plan(home, shared, clones=False, free=source.stat().st_size)
+            # A file that can't be cloned still needs its room.
+            with (
+                mock.patch("logpile.sync._clone_allowed_by_flags", return_value=False),
+                self.assertRaises(StorageSafetyError),
+            ):
+                self._plan(home, shared, clones=True, free=0)
+
+    def test_a_full_copy_never_goes_below_the_floor(self) -> None:
+        """The clone was counted on and failed, so the copy itself has to ask."""
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, db_path, source = self._paths(Path(td))
+            _write_session(source, "a transcript that does not clone")
+            size, floor = source.stat().st_size, 10_000
+            limits = sync.SyncLimits(
+                disk=sync.DiskGuardPolicy(min_free_bytes=floor),
+                budget_seconds=None,
+            )
+
+            def run(free: int) -> tuple[list[Path], int]:
+                usage = namedtuple("usage", "total used free")(free, 0, free)
+                with (
+                    mock.patch(
+                        "logpile.sync._clone_to_temporary_sibling", return_value=None
+                    ),
+                    mock.patch("logpile.sync.apfs.clone_available", return_value=True),
+                    mock.patch("logpile.sync.shutil.disk_usage", return_value=usage),
+                    mock.patch("logpile.sync.list_local_snapshots", return_value=()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    sync_sessions(
+                        shared, db_path, "alice", "machine-1", home, limits=limits
+                    )
+                with _connect(db_path) as conn:
+                    (retries,) = conn.execute(
+                        "SELECT COUNT(*) FROM sync_copy_retries"
+                    ).fetchone()
+                return [p for p in shared.rglob("*") if p.is_file()], retries
+
+            # The file waits for a later sync, and nothing of it was written.
+            self.assertEqual(run(floor + size - 1), ([], 1))
+            (copy,), retries = run(floor + size)
+            self.assertEqual((copy.read_bytes(), retries), (source.read_bytes(), 0))
+            # Outside a sync only the room itself counts.
+            self.assertEqual(sync._FULL_COPY_FLOOR.get()(), 0)
 
 
 if __name__ == "__main__":
