@@ -2833,10 +2833,14 @@ def test_rebuild_and_restore_commands_on_a_new_machine(
     before = snapshot(world.home)
     shutil.rmtree(world.home / ".claude")
     monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
+    for command in (["push"], ["verify"], ["restore", "--all"]):
+        refused = owner(*command)  # After a failed rebuild, the only way on.
+        assert refused.exit_code == 1 and "rebuild --key FILE" in refused.output
     rebuilt = owner("rebuild")
     assert rebuilt.exit_code == 0 and "1 sessions in 1 versions" in rebuilt.output
     restored = owner("restore", session_id)
     assert restored.exit_code == 0, restored.output
+    assert archive_cli.TIDY in restored.output
     assert snapshot(world.home) == before
     # Here, the first push chooses new trial sessions: none that was only lost.
     assert "already archived: 1" in owner("push").output
@@ -2870,6 +2874,7 @@ def test_everything_comes_back_on_a_new_machine(world, owner, tmp_path, monkeypa
     result = owner("restore", "--all")
     assert result.exit_code == 1 and "restored: 1" in result.output.splitlines()
     assert "already there: 1" in result.output.splitlines()
+    assert archive_cli.TIDY in result.output
     assert snapshot(world.home) == before
 
     # Into another folder, all in their newest versions, and with a file in the way.
@@ -2885,6 +2890,7 @@ def test_everything_comes_back_on_a_new_machine(world, owner, tmp_path, monkeypa
     result = owner("restore", "--all", "--to", str(out))
     assert result.exit_code == 0, result.output
     assert "already there: 2" in result.output and "restored: 1" in result.output
+    assert archive_cli.TIDY not in result.output  # Nothing tidies that folder.
     assert '"changed"' in (out / paths[0].name).read_text()
 
 
