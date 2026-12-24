@@ -18,8 +18,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -271,6 +272,10 @@ class _SyncControl:
             snapshots_known=True,
         )
         return None if decision.ok else decision.reason
+
+    def look_at_disk_next(self) -> None:
+        """Check the free space before the next session, not at the next interval."""
+        self._next_disk_check = self._clock()
 
     def stop_requested(self) -> bool:
         """A reason to stop now, whatever this run has finished: a
@@ -919,6 +924,13 @@ def _clone_to_temporary_sibling(
     return tmp
 
 
+# Called after each full copy. The plan at the start of a sync counts on clones,
+# which take next to no space, so a sync looks at the disk after each of these.
+_AFTER_FULL_COPY: ContextVar[Callable[[], None]] = ContextVar(
+    "after_full_copy", default=lambda: None
+)
+
+
 def _secure_copy_file(
     src: Path,
     dst: Path,
@@ -973,6 +985,7 @@ def _secure_copy_file(
             os.fsync(target_file.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, dst)
+        _AFTER_FULL_COPY.get()()
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -1644,10 +1657,20 @@ def _preflight_shared_copy_volume(
     shared_dir: Path,
     existing: dict[str, object],
     patterns: list[str],
+    disk_guarded: bool,
 ) -> tuple[int, int, dict[str, tuple[int, float, str]]]:
-    """Plan conservative archival-copy volume before mutating storage."""
+    """Plan the archival-copy volume before mutating storage.
+
+    A clone shares its blocks with the source, so the files that can be cloned
+    are reported but need no room. If they don't clone after all, the free-space
+    guard ends the sync at its floor. Without that guard every file must fit.
+    """
     planned_bytes = 0
     planned_files = 0
+    cloned_bytes = 0
+    clone_device = (
+        os.stat(shared_dir).st_dev if disk_guarded and apfs.clone_available() else None
+    )
     public_source_hashes: dict[str, tuple[int, float, str]] = {}
     seen_session_ids: set[tuple[str, str]] = set()
     for discovered in discover_transcripts(home):
@@ -1683,22 +1706,26 @@ def _preflight_shared_copy_volume(
         ):
             continue
         try:
-            size = jsonl_path.stat().st_size
+            source_stat = jsonl_path.stat()
         except OSError:
             continue
-        planned_bytes += max(0, size)
+        size = max(0, source_stat.st_size)
+        planned_bytes += size
         planned_files += 1
+        if source_stat.st_dev == clone_device and _clone_allowed_by_flags(source_stat):
+            cloned_bytes += size
 
     if not planned_files:
         return 0, 0, public_source_hashes
     free_bytes = shutil.disk_usage(shared_dir).free
     message = (
         "Archival shared-copy preflight plans "
-        f"{_format_copy_volume(planned_bytes)} across {planned_files} transcript(s); "
+        f"{_format_copy_volume(planned_bytes)} across {planned_files} transcript(s), "
+        f"{_format_copy_volume(cloned_bytes)} of it as clones that share their blocks; "
         f"{_format_copy_volume(free_bytes)} free at {shared_dir}."
     )
     print(f"Warning: {message}", file=sys.stderr)
-    if planned_bytes > free_bytes:
+    if planned_bytes - cloned_bytes > free_bytes:
         raise StorageSafetyError(
             f"{message} Not enough free space; no transcript copies were started."
         )
@@ -2873,10 +2900,14 @@ def sync_sessions(
         if deferral is not None:
             print(f"Deferred: {deferral}; sync did not start.", file=sys.stderr)
             return SyncDiskDeferred(deferral)
-        with _graceful_termination(control):
-            return _sync_sessions(
-                shared_dir, db_path, username, machine, home, verbose, control
-            )
+        token = _AFTER_FULL_COPY.set(control.look_at_disk_next)
+        try:
+            with _graceful_termination(control):
+                return _sync_sessions(
+                    shared_dir, db_path, username, machine, home, verbose, control
+                )
+        finally:
+            _AFTER_FULL_COPY.reset(token)
 
 
 def sync_lock_path(db_path: Path) -> Path:
@@ -3013,6 +3044,8 @@ def _sync_sessions(
                 shared_dir=shared_dir,
                 existing=existing,
                 patterns=patterns,
+                # A floor of nothing would let failing clones fill the disk.
+                disk_guarded=limits.disk.enabled and limits.disk.min_free_bytes > 0,
             )
         )
         processed_count = 0
