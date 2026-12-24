@@ -563,7 +563,9 @@ def may_move_command(session_ids, db):
     from contextlib import closing
 
     from .discovery import every_transcript_file
+    from .local_rules import Gate, LocalRulesError, load_local_rules
     from .search import may_move_files
+    from .sync import repository_roots
 
     ids: list[str] = []
     for item in session_ids:
@@ -581,11 +583,13 @@ def may_move_command(session_ids, db):
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             here = every_transcript_file(Path.home())
-            for session_id, reason in may_move_files(conn, ids, here):
+            rules = load_local_rules(Path.home(), conn, remember=False)
+            gate = Gate(rules, conn, repository_roots(), remember=False)
+            for session_id, reason in may_move_files(conn, ids, here, gate):
                 all_may = all_may and reason is None
                 answer = "yes" if reason is None else f"no\t{reason}"
                 click.echo(f"{session_id}\t{answer}")
-    except (sqlite3.Error, ValueError) as exc:
+    except (sqlite3.Error, ValueError, LocalRulesError) as exc:
         raise click.ClickException(str(exc)) from None
     except OSError as exc:
         # Its message would hold a path.
@@ -843,6 +847,7 @@ def sync(
         from dataclasses import replace
 
         from .diskguard import DiskGuardPolicy
+        from .local_rules import LocalRulesError
         from .sync import SyncLimits, SyncLockError, SyncStatus, sync_sessions
 
         username = _resolve_sync_username(db, username)
@@ -865,7 +870,7 @@ def sync(
                 verbose=verbose,
                 limits=limits,
             )
-        except SyncLockError as exc:
+        except (SyncLockError, LocalRulesError) as exc:
             raise click.ClickException(str(exc)) from exc
         if local_result.status in {
             SyncStatus.LOCK_CONTENDED,

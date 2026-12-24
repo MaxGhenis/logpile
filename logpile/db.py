@@ -239,6 +239,19 @@ CREATE TABLE IF NOT EXISTS sync_copy_retries (
     attempted_at TEXT NOT NULL
 );
 
+-- Transcripts that were opened once and turned out to belong to a folder that
+-- the local rules keep closed, or to none (''). Nothing else of them is kept.
+-- One without a folder is looked at again when its size has changed, and a
+-- privacy marker in it still holds for the session's other files.
+CREATE TABLE IF NOT EXISTS closed_transcripts (
+    source_path TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    marked INTEGER NOT NULL,
+    PRIMARY KEY (source_path, folder)
+);
+
 -- Usage bucketed by UTC day of the underlying events. Sessions can span
 -- weeks, so date-bucketed rollups must come from here, not from attributing
 -- whole-session totals to first_timestamp.
