@@ -1422,19 +1422,122 @@ class SearchBackfillTests(unittest.TestCase):
         backfill_search_index(self.conn)
         self.assertIsNone(_state(self.conn, "shut")["last_error"])
 
-    def test_a_backfill_tells_how_much_text_is_still_to_be_compared(self):
-        names = "abcde"
+    def test_a_backfill_counts_the_files_that_search_has_not_confirmed(self):
+        names = "abcdef"
         paths = [self._session(name, f"{name} needle") for name in names]
         backfill_search_index(self.conn)
         for path in paths[:2]:
             path.unlink()
         self._as_an_older_logpile_left_it(*names)
+        paths[2].write_bytes(_line(_user("another revision")))
         with mock.patch.object(search, "_BACKFILL_CHUNK", 2):
             turns = [backfill_search_index(self.conn) for _ in range(4)]
-        self.assertEqual([turn.uncompared for turn in turns], [3, 1, 0, 0])
+        # The file of c isn't its recorded revision, however often it is read.
+        self.assertEqual([turn.unconfirmed for turn in turns], [4, 3, 1, 1])
         self.assertEqual([turn.deferred for turn in turns], [0, 0, 0, 0])
         # Those whose file is gone cost nothing more.
         self.assertEqual((turns[3].indexed, turns[3].missing), (0, 0))
+        stopped = backfill_search_index(self.conn, should_stop=lambda: True)
+        self.assertIsNone(stopped.unconfirmed)
+
+    def test_a_failed_try_or_an_absent_disk_hides_no_unconfirmed_file(self):
+        """The owner moves files once none is left to confirm, so none may hide."""
+        names = "abcdef"
+        for name in names:
+            self._session(name, f"{name} needle")
+        backfill_search_index(self.conn)
+        self._as_an_older_logpile_left_it(*names)
+        self.conn.execute(
+            "UPDATE session_search_documents SET transcript_text = 'wrong' "
+            "WHERE session_id = 'a' AND transcript_text IS NOT NULL"
+        )
+        self.conn.commit()
+        with mock.patch.object(search, "_BACKFILL_CHUNK", 2):
+            with mock.patch.object(
+                search, "scan_transcript", side_effect=PermissionError("shut")
+            ):
+                first = backfill_search_index(self.conn)
+            self.assertEqual((first.errors, first.unconfirmed), (2, 6))
+            # The weekly check runs while the disk with the files is away.
+            self._age_verification()
+            away = self.root.with_name("away")
+            self.root.rename(away)
+            self.assertEqual(backfill_search_index(self.conn).unconfirmed, 0)
+            away.rename(self.root)
+            left = [backfill_search_index(self.conn).unconfirmed for _ in range(3)]
+        self.assertEqual(left, [4, 2, 0])
+        self.assertTrue(search_sessions(self.conn, "a needle"))
+        self.assertEqual(search_sessions(self.conn, "wrong"), [])
+
+    def test_shelved_text_is_never_settled_as_missing(self):
+        path = self._session("b", "b needle")
+        backfill_search_index(self.conn)
+        path.unlink()
+        self._reset()
+        # An older Logpile's backfill comes first and finds no file.
+        self.conn.execute(
+            "INSERT INTO session_search_state (session_id, search_version, "
+            "file_hash, metadata_hash, transcript_status, indexed_at) "
+            "SELECT session_id, ?, file_hash, ?, 'missing', '' FROM sessions",
+            (
+                search.SEARCH_INDEX_VERSION,
+                search.search_metadata_hash(search._session_row(self.conn, "b")),
+            ),
+        )
+        self.conn.commit()
+        self.assertEqual(search_sessions(self.conn, "b needle"), [])
+        backfill_search_index(self.conn)
+        self.assertTrue(search_sessions(self.conn, "b needle"))
+
+    def test_an_unreadable_file_hides_no_session_without_text(self):
+        self._session("a", goal="lasting goal")
+        backfill_search_index(self.conn)
+        self._as_an_older_logpile_left_it("a")
+        self.conn.execute("UPDATE sessions SET session_goal = 'lasting aim'")
+        with mock.patch.object(
+            search, "scan_transcript", side_effect=PermissionError("shut")
+        ):
+            self.assertEqual(backfill_search_index(self.conn).errors, 1)
+            self.assertTrue(search_sessions(self.conn, "lasting aim"))
+        self.assertEqual(backfill_search_index(self.conn).indexed, 1)
+
+    def test_a_turn_that_finds_nothing_new_writes_nothing(self):
+        self._session("wrong", "one").write_bytes(_line(_user("two")))
+        self._session("shut", "three")
+        real = search.scan_transcript
+
+        def scan(path, **options):
+            if path.name == "shut.jsonl":
+                raise PermissionError("shut")
+            return real(path, **options)
+
+        with mock.patch.object(search, "scan_transcript", scan):
+            first = backfill_search_index(self.conn)
+            stamps = [_state(self.conn, n)["indexed_at"] for n in ("wrong", "shut")]
+            before = self.conn.total_changes
+            again = backfill_search_index(self.conn)
+        for turn in (first, again):
+            self.assertEqual((turn.missing, turn.errors), (1, 1))
+        # Only the turn's own cursor.
+        self.assertLessEqual(self.conn.total_changes - before, 1)
+        self.assertEqual(
+            [_state(self.conn, n)["indexed_at"] for n in ("wrong", "shut")], stamps
+        )
+
+    def test_an_error_makes_no_unproven_checkpoint_usable(self):
+        path = self._session("a", "a needle")
+        backfill_search_index(self.conn)
+        self.conn.execute("UPDATE sessions SET file_hash = 'f' || file_hash")
+        self.conn.execute(
+            "UPDATE session_search_state SET transcript_status = 'complete', "
+            "last_error = ?",
+            (search._NOT_COMPARED,),
+        )
+        row = search._session_row(self.conn, "a")
+        search._record_search_error(self.conn, row, status="error", error="busy")
+        self.assertEqual(_checkpoint(self.conn, "a")[:2], (None, None))
+        scan = scan_transcript(path)
+        self.assertIsNone(search._resumable_checkpoint(self.conn, "a", scan))
 
     def test_a_session_made_public_just_before_its_turn_stops_nothing(self):
         for name in ("a", "b"):

@@ -78,7 +78,8 @@ SEARCH_CHECKPOINT_COLUMNS = (
 _RESUMABLE_STATUSES = frozenset({"complete", "stale", "error"})
 # A row that has its revision's text is 'complete', and ``last_error`` says why
 # no file has confirmed it. An older Logpile leaves complete rows alone; from
-# any other it would delete the text when it finds no file.
+# any other it would delete the text when it finds no file. (It does the same to
+# a session whose goal changed, so it must not write to this index any more.)
 _NOT_COMPARED = "Text not yet compared with its file"
 # How often backfill re-verifies every row in Python instead of trusting the
 # SQL prefilter, so a trigger bypass or an extraction change heals.
@@ -144,8 +145,9 @@ class SearchBackfillStats:
     elapsed_seconds: float
     # Stale rows left for a later call because the deadline passed.
     deferred: int = 0
-    # Sessions whose text no file has been looked for yet (recheck_unproven_text).
-    uncompared: int = 0
+    # Sessions with a file here that search has not read whole as the recorded
+    # revision, whatever the reason. None if this call was told to stop.
+    unconfirmed: int | None = None
 
 
 @dataclass(frozen=True)
@@ -580,9 +582,10 @@ def recheck_unproven_text(conn: sqlite3.Connection) -> int:
 
     It indexed whatever file it found and recorded the session's file_hash
     beside it, right or wrong. Only a checkpoint, the hash of the bytes scanned
-    just before the text was read, can prove the text, and does if it is that
-    very hash. Every other row gets a note: its text stays searchable as it is,
-    and the backfill reads its file again. Returns how many such rows there are.
+    just before the text was read, speaks for the text, and does if it is that
+    very hash, unless the file was rewritten in that moment. Every other row
+    gets a note: its text stays searchable as it is, and the backfill reads its
+    file again. Returns how many such rows there are.
     """
     return conn.execute(
         """
@@ -1115,7 +1118,8 @@ def _record_search_error(
     error: str,
 ) -> None:
     # Documents are untouched (the failed replacement rolled back), so
-    # file_hash and the append checkpoint columns keep describing them. Only
+    # file_hash and the append checkpoint columns keep describing them, unless
+    # they were never compared: this overwrites the note that says so. Only
     # an existing session gets a state row, so this can never create an orphan.
     conn.execute(
         """
@@ -1130,6 +1134,9 @@ def _record_search_error(
             artifact_hash = NULL,
             metadata_hash = excluded.metadata_hash,
             transcript_status = excluded.transcript_status,
+            transcript_offset = IIF(last_error IS ?, NULL, transcript_offset),
+            transcript_prefix_sha256 =
+                IIF(last_error IS ?, NULL, transcript_prefix_sha256),
             last_error = excluded.last_error,
             indexed_at = excluded.indexed_at
         """,
@@ -1142,6 +1149,8 @@ def _record_search_error(
             error[:1000],
             _now_iso(),
             row["session_id"],
+            _NOT_COMPARED,
+            _NOT_COMPARED,
         ),
     )
 
@@ -1162,28 +1171,36 @@ def _transcript_paths(row: Any) -> list[Path]:
     return paths
 
 
-def _is_settled_without_file(row: Any) -> bool:
+def _state_matches(row: Any) -> bool:
+    """Whether the index was written for the session as it is now."""
+    return bool(
+        _value(row, "indexed_search_version") == SEARCH_INDEX_VERSION
+        and _value(row, "indexed_file_hash") == _value(row, "file_hash")
+        and _value(row, "indexed_metadata_hash") == search_metadata_hash(row)
+    )
+
+
+def _is_settled_without_file(conn: sqlite3.Connection, row: Any) -> bool:
     """Whether a session without a local file was already indexed as such.
 
     Its row stays a backfill candidate, so a file that comes back is indexed
-    again, but nothing is rewritten while the file stays away.
+    again, but nothing is rewritten while the file stays away. Text that waits
+    on the shelf is work to do.
     """
+    status = _value(row, "indexed_transcript_status")
     return bool(
         _value(row, "visibility") != "public"
-        and _value(row, "indexed_transcript_status") in ("complete", "missing")
+        and status in ("complete", "missing")
         and _value(row, "indexed_last_error") != _NOT_COMPARED
-        and _value(row, "indexed_search_version") == SEARCH_INDEX_VERSION
-        and _value(row, "indexed_file_hash") == _value(row, "file_hash")
-        and _value(row, "indexed_metadata_hash") == search_metadata_hash(row)
+        and _state_matches(row)
         and not _transcript_paths(row)
+        and (status == "complete" or _shelf_key_for(conn, row) is None)
     )
 
 
 def _state_is_current(row: Any) -> bool:
     current = bool(
-        _value(row, "indexed_search_version") == SEARCH_INDEX_VERSION
-        and _value(row, "indexed_file_hash") == _value(row, "file_hash")
-        and _value(row, "indexed_metadata_hash") == search_metadata_hash(row)
+        _state_matches(row)
         and _value(row, "indexed_transcript_status") == "complete"
         and _value(row, "indexed_last_error") is None
     )
@@ -1338,6 +1355,23 @@ def _waiting_ids(conn: sqlite3.Connection) -> list[str]:
     ]
     turn = bisect_right(waiting, get_meta(conn, _WAITING_CURSOR_KEY) or "")
     return waiting[turn:] + waiting[:turn]
+
+
+def _count_unconfirmed_files(conn: sqlite3.Connection) -> int:
+    """Count the sessions with a file here that search has not confirmed.
+
+    A session's last file may only be moved once its own row is current; this
+    tells how many are left. It asks the disk, as no note in a row could tell
+    a file that came back.
+    """
+    waiting = set(_stale_candidate_ids(conn))
+    return sum(
+        bool(_transcript_paths(row))
+        for row in conn.execute(
+            "SELECT session_id, shared_path, source_path FROM sessions"
+        )
+        if row["session_id"] in waiting
+    )
 
 
 def _id_range_sql(column: str, after: str | None, through: str | None) -> str:
@@ -1507,11 +1541,12 @@ class _BackfillRun:
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.attempted_since_commit = 0
 
+    def _needs_nothing(self, row: Any) -> bool:
+        return _state_is_current(row) or _is_settled_without_file(self.conn, row)
+
     def _defer_rest(self, rows: list[Any], start: int) -> None:
         self.left.update(
-            rest["session_id"]
-            for rest in rows[start:]
-            if not (_state_is_current(rest) or _is_settled_without_file(rest))
+            rest["session_id"] for rest in rows[start:] if not self._needs_nothing(rest)
         )
 
     def process(self, rows: list[Any]) -> int | None:
@@ -1525,7 +1560,7 @@ class _BackfillRun:
             if row["session_id"] in self.attempted:
                 continue
             self.scanned += 1
-            if _state_is_current(row) or _is_settled_without_file(row):
+            if self._needs_nothing(row):
                 self.skipped += 1
                 continue
             if self.must_stop_before_row():
@@ -1632,17 +1667,28 @@ class _BackfillRun:
                 if paths
                 else "No readable source_path or shared_path"
             )
-        has_text = _holds_its_text(conn, row)
-        if failure is not None and not has_text:
-            _record_search_error(conn, row, status="error", error=reason)
+        if _holds_its_text(conn, row):
+            status = "complete"
+        elif failure is None or _indexed_revision(conn, row["session_id"]) is _NO_TEXT:
+            status = "missing"
+        else:
+            status = "error"  # The older text stays, unseen, for the next try.
+        if (
+            _state_matches(row)
+            and _value(row, "indexed_transcript_status") == status
+            and _value(row, "indexed_last_error") == reason[:1000]
+        ):
+            return
+        if status == "error":
+            _record_search_error(conn, row, status=status, error=reason)
             return
         try:
             replace_session_search_index(
                 conn,
                 row["session_id"],
                 transcript_path=None,
-                transcript_status="complete" if has_text else "missing",
-                last_error=reason,
+                transcript_status=status,
+                last_error=reason[:1000],
             )
         except SearchTranscriptReadError as exc:
             # Made public, or changed otherwise, since this row was loaded.
@@ -1677,7 +1723,7 @@ def backfill_search_index(
     (a termination signal or low disk in sync) stops before any further
     transcript. Finished work is committed and verification keeps its
     cursor. Stale rows that this kept back are reported as ``deferred``, and
-    text that an upgrade still has to look at as ``uncompared``.
+    sessions whose file here isn't confirmed yet as ``unconfirmed``.
     """
     started = time.monotonic()
     now = datetime.now(UTC)
@@ -1730,10 +1776,9 @@ def backfill_search_index(
         run.process_waiting(waiting)
     if run.attempted_since_commit:
         run.commit()
-    uncompared = conn.execute(
-        "SELECT COUNT(*) FROM session_search_state WHERE last_error = ?",
-        (_NOT_COMPARED,),
-    ).fetchone()[0]
+    unconfirmed = None
+    if should_stop is None or not should_stop():
+        unconfirmed = _count_unconfirmed_files(conn)
 
     return SearchBackfillStats(
         scanned=run.scanned,
@@ -1744,7 +1789,7 @@ def backfill_search_index(
         indexed_bytes=run.indexed_bytes,
         elapsed_seconds=time.monotonic() - started,
         deferred=len(run.left - run.attempted),
-        uncompared=uncompared,
+        unconfirmed=unconfirmed,
     )
 
 
