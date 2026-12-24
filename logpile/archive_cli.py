@@ -28,22 +28,25 @@ STATE = Path.home() / ".logpile-archive"
 BEHIND = "This machine's catalog is behind. Run 'archive rebuild'."
 RECOVERY_NOTE = b"""Encrypted archive of agent sessions, made by Logpile.
 
-To recover on a new computer you need this bucket and the ten words.
+To recover on a new computer you need this bucket and the ten words. Type them
+in small letters with a dash between each two, as age showed them.
 
-With Logpile: install it with age (1.3 or later) and zstd, then run
+With Logpile (https://github.com/MaxGhenis/logpile): install it with age (1.3 or
+later) and zstd, then run
 
     logpile archive rebuild
     logpile archive restore --all
 
-Without Logpile: make a new, empty folder. Put the .age file from recovery/ and
-one object from sessions/ in it, open Terminal there, then run
+Without Logpile: make a new, empty folder for each object. Put the .age file from
+recovery/ and one object from sessions/ in it, open Terminal there, then run
 
     set -o pipefail
     age -d -i KEYFILE.age OBJECT | zstd -d --long=27 | tar -xkpf -
 
 It must ask for the ten words. If it does not, stop: that is not your key file.
 Each folder under sessions/ holds one session. "data" is the session itself.
-"record-..." is small and says which session it is, so open the records first.
+"record-..." is small and says which session it is, so open the records first,
+with the same command. Its "source_path" says where the session's files belong.
 Several .age files with the same start hold the same key; any one that opens will do.
 The last file in each session lists the SHA-256 of every other file.
 
@@ -89,6 +92,13 @@ def _own_key(folder: Path, catalog) -> Path:
     return path
 
 
+def _ask_words() -> None:
+    click.echo(
+        "age asks for the ten words. Type them in small letters with a dash between "
+        "each two, as age showed them."
+    )
+
+
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -105,6 +115,11 @@ def _owner_only() -> None:
 def _choose(policy: Path, db: Path):
     """Read the lists and the index; confirm the index stood still meanwhile."""
 
+    if not policy.exists():
+        raise PolicyError(
+            f"There is no {policy.name} in {policy.parent}, so nothing may go up. The "
+            "README says how to write it. A new computer needs it again."
+        )
     rules = load_rules(policy)
     before = index_stamp(db)
     conn = open_index(db)
@@ -175,7 +190,8 @@ def archive_init():
             key.rename(folder / f"unused-{time.time_ns()}.age")
         click.echo(
             "At 'Enter passphrase', press Return and type nothing. Ten words appear.\n"
-            "Write them on paper AND save them in your password manager."
+            "Write them on paper AND save them in your password manager, with the\n"
+            "dashes and in small letters."
         )
         recipient = make_owner_key(key)
         sealed_key = _digest(key.read_bytes())  # Of what the words will open.
@@ -243,7 +259,11 @@ def archive_push(policy, db, settle_days, new_trial):
             catalog = Catalog(folder / "catalog.db")
             recipient = catalog.setting("checked_recipient")
             if not recipient:
-                raise ArchiveError("The owner has not run 'archive init' yet.")
+                raise ArchiveError(
+                    "This machine has no key yet. If this archive already exists, run "
+                    "'archive rebuild'. Only for a new one does the owner run "
+                    "'archive init'."
+                )
             sealed_key = _own_key(folder, catalog).read_bytes()
             store = _store()
             listing = check_ready(store, catalog, recipient)
@@ -325,6 +345,8 @@ def archive_verify(sample, everything, with_key):
             was_on_trial = bool(catalog.trial())
             recipient = catalog.setting("checked_recipient")
             own = _own_key(folder, catalog)
+            if with_key:
+                _ask_words()
             counts = verify(
                 _store(),
                 catalog,
@@ -390,11 +412,15 @@ def archive_restore(session_id, everything, dest, version, key):
             )
         if catalog.mistaken():
             click.echo(Contradiction())
-        identity = load_identity(key or _own_key(folder, catalog))
+        source = key or _own_key(folder, catalog)
+        _ask_words()
+        identity = load_identity(source)
         if everything:
             counts = restore_all(_store(), catalog, identity, dest=dest, say=click.echo)
             for reason, count in sorted(counts.items()):
                 click.echo(f"{reason}: {count}")
+            place = dest.resolve() if dest else "their old places in the home folder"
+            click.echo(f"What came back is in {place}.")
             if counts[UNKNOWN]:
                 click.echo(BEHIND)
             if not all_restored(counts):
@@ -448,13 +474,16 @@ def archive_rebuild(key):
             identity, patience = None, Patience(store)
             for source in [key] if key else _key_files(store, folder, own, patience):
                 sealed = source.read_bytes()  # What the words will open.
+                which = {key: "the file you gave", own: "this machine's copy"}
+                click.echo(f"Key file: {which.get(source, 'a copy from the bucket')}.")
+                _ask_words()
                 try:
                     identity = load_identity(source)
                     check_owner_key(recipient_of(identity), identity)
                     break
                 except ArchiveError as exc:
                     identity = None
-                    click.echo(f"{exc} That was {source.name}.")
+                    click.echo(exc)
             if identity is None:
                 raise ArchiveError(
                     "No key file could be opened. If you have another copy of the "

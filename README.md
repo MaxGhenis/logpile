@@ -367,7 +367,8 @@ It needs age 1.3 or later, zstd and the `cloud` extra. It uses the same R2
 settings as `logpile backup`.
 
 ```bash
-# Owner, in a plain terminal: make the key and keep its ten words in two places.
+# Owner, in a plain terminal: make the key and keep its ten words in two places,
+# with the dashes and in small letters.
 logpile archive init
 
 # Count what may go up. Contacts nothing.
@@ -385,6 +386,8 @@ logpile archive restore SESSION_ID
 logpile archive restore --all
 ```
 
+A session's ID is the name of its `.jsonl` file.
+
 On a new computer, or after this one is lost, you need the bucket and the ten
 words, and nothing else from the old computer. Install Logpile, age and zstd, set
 the bucket's settings (`LOGPILE_R2_BUCKET`, `LOGPILE_R2_ACCOUNT_ID`,
@@ -400,11 +403,22 @@ logpile archive restore --all
 logpile archive restore --all --to ~/restored-sessions
 ```
 
-Both ask for the ten words. A restore never replaces a file. Each session comes
+Both ask for the ten words: in small letters with a dash between each two, as age
+showed them. If age says "incorrect passphrase", check the words and run the
+command again. `rebuild` first tries this machine's copy of the key, if there is
+one, then the bucket's, and says which. With `--to`, all sessions lie side by side
+in that folder, without their project folders.
+
+A restore never replaces a file. Each session comes
 back in its newest version; if that one is damaged, in the newest whole one, and
 the command says so. It ends with exit 1 if any session isn't back in its newest
 version, also if the bucket lists something that `rebuild` couldn't read. If it
 stops, run it again: it goes on with what isn't there yet.
+
+To upload from the new computer too, write `policy.json` and its lists again (see
+below) or bring them from a backup. They aren't in the bucket. Don't run `init`
+there: it makes the key of a new archive. A push leaves out every session with a
+file that is gone, changing or unreadable, counts it and tries again next time.
 
 `push` sends only what `~/.logpile-archive/policy.json` allows, and leaves out
 and counts everything else:
@@ -451,13 +465,14 @@ stored, the owner goes on to the next ones with `push --new-trial`.
 
 `verify` looks at the whole list of objects, downloads what is in doubt and a
 random sample (`--all`: every version, but not a damaged one that a good one has
-replaced), and compares the bytes. A version that is damaged or gone is sent
-again by the next `push` if its files are still here, and is reported every time
-until a good version has the same bytes. A listing is never believed about
-something it leaves out: `verify` asks for the data of every such version by name,
-and `push` for the data and records of the sessions it is about to skip. An object that gives no answer is
-in doubt until the next look, and the command that asked for it ends with exit 1.
-`verify` also checks that the bucket has the sealed key and the instructions.
+replaced), and compares the bytes. A version that is damaged or gone is sent again
+by the next `push` if its files are still here, and is reported every time until a
+good version has the same bytes. A listing is never believed about something it
+leaves out: `verify` asks for the data of every such version by name, and `push`
+for the data and records of the sessions it is about to skip. An object that gives
+no answer is in doubt until the next look, and the command that asked for it ends
+with exit 1. `verify` also checks that the bucket has the sealed key and the
+instructions.
 
 `push`, `verify` and `restore` use this machine's key file only if it is byte for
 byte the one that the ten words opened, in `init` or `rebuild`. So a damaged key

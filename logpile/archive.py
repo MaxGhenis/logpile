@@ -64,7 +64,7 @@ RECORD = "record.json"
 FORMAT = 3  # Drafts wrote 1 and 2; no archive of those formats exists.
 TRIAL = 25
 UPLOADED = "uploaded"
-UNREAD = "changed or unreadable"
+UNREAD = "gone, changing or unreadable here"
 RESTORED = "restored"
 PRESENT = "already there"
 OLDER = "restored in an older version, because the newer one is damaged or gone"
@@ -74,6 +74,7 @@ UNKNOWN = "unknown here"
 SILENT = "no answer"
 UNSAVED = "recovery files without an equal copy in the bucket"
 MISTAKEN = "known wrongly here"
+UNLEARNED = "rebuilds that didn't read everything"
 BAD = (DAMAGED, UNKNOWN, SILENT, UNSAVED, MISTAKEN)
 NOTHING = (
     "This machine knows no stored session, so there is nothing to do. "
@@ -348,7 +349,11 @@ def load_identity(path: Path, *, plain_allowed: bool = False) -> bytes:
             [_tool("age"), "-d", str(path)], stdout=subprocess.PIPE, check=False
         )
         if result.returncode:
-            raise ArchiveError("The key file could not be opened.")
+            raise ArchiveError(
+                "The key file could not be opened. If age said 'incorrect passphrase', "
+                "check the ten words and run this again. Otherwise the file is damaged, "
+                "and your words are not the problem."
+            )
         data = result.stdout
     secret = _SECRET.findall(data)
     if len(secret) != 1:
@@ -1988,6 +1993,10 @@ def restore_all(
         counts[UNKNOWN] = unknown
     elif not catalog.sessions():
         raise ArchiveError(NOTHING)
+    if mistaken := len(catalog.mistaken()):
+        counts[MISTAKEN] = mistaken
+    if catalog.setting("rebuild"):
+        counts[UNLEARNED] += 1
     patience = Patience(store)
     for session_id in catalog.sessions():
         outcome = SILENT
@@ -2064,7 +2073,10 @@ def _place(
     """Hard-link verified files into place; undo everything on a clash."""
 
     if os.path.lexists(base / transcript):
-        raise ArchiveError("That session is already there; left alone.")
+        raise ArchiveError(
+            "Something else is already there under that session's name; left alone. "
+            "Use --to for the archived one."
+        )
     # A restore that was cut off left some of the same files behind.
     todo = [name for name, r in records.items() if not _holds(base / name, r)]
     if any(os.path.lexists(base / name) for name in todo):

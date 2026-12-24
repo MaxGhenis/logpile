@@ -418,7 +418,7 @@ def test_a_file_that_changes_while_read_is_not_recorded(world, monkeypatch):
         return verdict
 
     monkeypatch.setattr(archive, "scan_members", grow)
-    assert world.push().counts == {"changed or unreadable": 1}
+    assert world.push().counts == {archive.UNREAD: 1}
     assert not world.session_objects()
 
 
@@ -1037,7 +1037,7 @@ def test_a_copy_must_match_the_indexs_hash_long_or_short(world, tmp_path, length
         conn.execute(
             "UPDATE sessions SET file_hash = substr(file_hash, 1, ?)", (length,)
         )
-    outcome = "uploaded" if length >= 16 else "changed or unreadable"
+    outcome = "uploaded" if length >= 16 else archive.UNREAD
     assert world.push().counts == {outcome: 1}
 
 
@@ -1049,7 +1049,7 @@ def test_a_stale_copy_never_stands_in_for_the_original(world, tmp_path):
     with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
         conn.execute("UPDATE sessions SET file_hash = ?", ("0" * 64,))
     for _ in range(2):
-        assert world.push().counts == {"changed or unreadable": 1}
+        assert world.push().counts == {archive.UNREAD: 1}
         os.utime(copy, ns=(OLD_NS + 5, OLD_NS + 5))
 
 
@@ -2821,7 +2821,7 @@ def test_push_reports_a_session_it_could_not_read(world, owner, monkeypatch):
 
     monkeypatch.setattr(archive, "session_members", gone)
     result = owner("push")
-    assert result.exit_code == 1 and "changed or unreadable: 1" in result.output
+    assert result.exit_code == 1 and f"{archive.UNREAD}: 1" in result.output
 
 
 def test_rebuild_and_restore_commands_on_a_new_machine(
@@ -2924,6 +2924,42 @@ def test_restoring_everything_says_what_is_not_known_here(
     assert len(list(world.home.rglob("*.jsonl"))) == 2
 
 
+@pytest.mark.parametrize("known", ["in doubt", "wrong"])
+def test_restoring_everything_never_hides_a_session_behind_another(
+    world, owner, tmp_path, monkeypatch, known
+):
+    """A wrong record names a session that has a good, newer version."""
+
+    away, _ = world.add(text="away")
+    here, _ = world.add(text="here")
+    assert owner("push").exit_code == 0
+    version, ours = (world.catalog.find(i)[0] for i in (away, here))
+    _plant(
+        world,
+        version,
+        **{key: ours.facts[key] for key in ("session_id", "files", "stem")},
+        source_path=ours.facts["source_path"],
+        archived_at="2020-01-01T00:00:00.000000+00:00",
+    )
+    shutil.rmtree(world.home / ".claude")
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
+    with pytest.MonkeyPatch.context() as patch:
+        if known == "in doubt":
+            _silent(world, patch, {version.record, archive._data_name(version.id)})
+            assert owner("rebuild").exit_code == 1
+        else:
+            right = world.store.objects.pop(version.record)
+            assert owner("rebuild").exit_code == 0
+            assert archive.MISTAKEN in owner("verify", "--open", "--all").output
+            world.store.objects[version.record] = right
+    for _ in range(2):
+        result = owner("restore", "--all")
+        assert result.exit_code == 1 and "Run 'archive rebuild'" in result.output
+    assert owner("rebuild").exit_code == 0
+    assert owner("restore", "--all").exit_code == 0
+    assert len(list(world.home.rglob("*.jsonl"))) == 2
+
+
 def test_restoring_everything_goes_on_past_a_folder_that_refuses(world, owner):
     paths = [world.add(text=str(index))[1] for index in range(2)]
     world.push()
@@ -2944,6 +2980,15 @@ def test_restoring_everything_goes_on_past_a_folder_that_refuses(world, owner):
     assert "Permission denied" in result.output
     result = owner("restore", "--all")
     assert result.exit_code == 0 and "already there: 1" in result.output
+
+
+def test_a_new_computer_is_told_what_it_lacks(world, owner, tmp_path, monkeypatch):
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
+    result = owner("push")
+    assert result.exit_code == 1 and "run 'archive rebuild'" in result.output
+    world.policy.unlink()
+    result = owner("push")
+    assert result.exit_code == 1 and "There is no policy.json" in result.output
 
 
 def test_restore_wants_one_session_or_all(world, owner):
