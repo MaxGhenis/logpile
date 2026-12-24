@@ -615,6 +615,151 @@ def test_a_new_record_is_believed_only_if_the_others_can_be_read(world):
     assert world.catalog.get(version.id).facts == version.facts
 
 
+@pytest.mark.parametrize("fate", ["damaged", "gone", "silent", "silent once"])
+def test_a_new_machine_makes_good_what_no_record_agrees_on(world, fate):
+    """Its records contradict each other, and the data can't tell who is right."""
+
+    world.add()
+    world.push()
+    (version,) = map(world.catalog.get, world.catalog.ids())
+    _plant(world, version, source="x")
+    data = archive._data_name(version.id)
+    whole = world.store.objects[data]
+    with pytest.MonkeyPatch.context() as patch:
+        if fate == "damaged":
+            world.store.objects[data] = whole[:-1]
+        elif fate == "gone":
+            del world.store.objects[data]
+        else:
+            _silent(world, patch, {data})
+        found = world.rebuild("new.db")
+        assert (found.added, found.unreadable, found.silent) == (
+            (1, 0, 1) if "silent" in fate else (1, 1, 0)
+        )
+        if fate != "silent once":
+            # It goes up again, and then nothing asks for a rebuild any more.
+            assert world.push().counts["uploaded"] == 1
+            for _ in range(2):
+                counts = world.verify(key=True)
+                assert not _bad(counts) and counts["replaced by a good version"] == 1
+                assert world.rebuild("new.db").clean
+                assert world.push().clean
+            return
+    # Now it answers, and shows whether the record that was believed is wrong.
+    if world.catalog.get(version.id).facts == version.facts:
+        assert world.rebuild("new.db").clean
+    else:
+        with pytest.raises(archive.Contradiction, match="Move catalog.db"):
+            world.rebuild("new.db")
+        assert world.rebuild("newer.db").clean
+    assert world.catalog.get(version.id).facts == version.facts
+    assert world.push().counts == {"already archived": 1}
+    assert not _bad(world.verify(key=True))
+
+
+def test_a_loss_that_no_record_explains_stays_reported(world):
+    """Known and accepted: a wrong record names other files, and the data is lost."""
+
+    world.add()
+    world.push()
+    (version,) = map(world.catalog.get, world.catalog.ids())
+    files = [{**version.facts["files"][0], "sha256": "0" * 64}]
+    _plant(world, version, files=files)
+    del world.store.objects[archive._data_name(version.id)]
+    assert not world.rebuild("new.db").clean
+    assert world.push().counts == {"uploaded": 1}
+    believed = world.catalog.get(version.id).facts == version.facts
+    assert _bad(world.verify(key=True)) == (set() if believed else {archive.DAMAGED})
+
+
+@pytest.mark.parametrize("with_key", [False, True])
+def test_a_wrong_size_in_a_record_is_a_contradiction(world, tmp_path, with_key):
+    session_id, _ = world.add()
+    world.push()
+    version = world.catalog.find(session_id)[0]
+    _plant(world, version, size=version.facts["size"] + 1)
+    real = world.store.sizes
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            world.store,
+            "sizes",
+            lambda prefix: ((n, s) for n, s in real(prefix) if n != version.record),
+        )
+        world.rebuild("new.db")
+    assert _bad(world.verify(key=with_key)) == {archive.MISTAKEN}
+    with pytest.raises(archive.Contradiction):
+        world.restore(session_id, dest=tmp_path / "out")
+
+
+def test_a_push_stops_at_a_contradiction(world):
+    world.add()
+    world.push()
+    (version,) = map(world.catalog.get, world.catalog.ids())
+    wrong = {**version.facts, "size": version.facts["size"] + 1}
+    world.catalog.conn.execute(
+        "UPDATE versions SET facts = ?", (archive._canonical(wrong).decode(),)
+    )
+    with pytest.raises(archive.Contradiction):
+        world.push()
+    assert world.catalog.mistaken() == [version.id]
+
+
+def test_a_rebuild_says_what_it_finds_out_about_known_data(world):
+    world.add()
+    world.push()
+    (version,) = map(world.catalog.get, world.catalog.ids())
+    _plant(world, version, source="x")
+    data = archive._data_name(version.id)
+    whole = world.store.objects[data]
+    world.store.objects[data] = whole[:-1] + bytes([whole[-1] ^ 1])
+    assert world.rebuild("catalog.db") == archive.Rebuilt(1, 1, 0, 1)
+    assert not world.catalog.get(version.id).read_back
+    world.store.objects[data] = whole
+    assert world.rebuild("catalog.db") == archive.Rebuilt(1, 1, 0, 0)
+    assert world.catalog.get(version.id).read_back
+
+
+def test_a_push_stops_once_the_whole_bucket_is_silent(world):
+    _, path = world.add()
+    for mode in (0o600, 0o640, 0o644):  # Three versions of the same bytes.
+        path.chmod(mode)
+        world.push()
+    path.chmod(0o600)
+    world.catalog.conn.execute("UPDATE versions SET read_back = NULL")
+    copies = [world.catalog.get(key).facts for key in world.catalog.ids()]
+    for facts in copies:  # All of them cover the file, so all are asked for.
+        facts["files"][0]["mode"] = 0o600
+        world.catalog.conn.execute(
+            "UPDATE versions SET facts = ? WHERE id = ?",
+            (archive._canonical(facts).decode(), facts["id"]),
+        )
+    world.add(text="new")
+    listing = archive.check_ready(world.store, world.catalog, world.key.recipient)
+    before = dict(world.store.objects)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            archive.random,
+            "sample",
+            lambda units, count: sorted(
+                units, key=lambda u: u.main.session_id != path.stem
+            ),
+        )
+        _silent(world, patch, set(before))
+
+        def sizes(prefix):
+            raise archive.TransferError("no reply")
+
+        patch.setattr(world.store, "sizes", sizes)
+        with pytest.raises(archive.Silence):
+            archive.push(
+                *(world.store, world.catalog, world.choose(), world.key.recipient),
+                listing,
+                settle_days=14,
+                still_allowed=lambda: True,
+            )
+    assert world.store.objects == before
+
+
 def test_a_silent_record_is_not_forgotten_by_a_rebuild(world):
     world.add()
     world.push()
@@ -1655,6 +1800,7 @@ def _live_through(root, steps, ending):
     store, machines, units = ShakyStore(), [], []
     truth: dict[str, dict] = {}  # What each version is, by who stored it.
     contradicted: set[str] = set()
+    complaints: list[str] = []  # Of the last check.
     recovery = archive.recovery_files("made-up", ARMOR, b"note")
     rules = policy.Rules(("/made-up",), digest="made up")
 
@@ -1686,12 +1832,13 @@ def _live_through(root, steps, ending):
                 new_trial=new_trial,
                 patience=patience,
             )
-        fine = {"uploaded", "already archived"}
-        return not result.stopped and not result.stuck and set(result.counts) <= fine
+        return result.clean
 
     def verify(key):
         with mac.opened() as catalog:
-            return not _bad(archive.verify(store, catalog, None, key, recovery))
+            counts = archive.verify(store, catalog, None, key, recovery)
+            complaints[:] = _bad(counts)
+            return archive.nothing_wrong(counts)
 
     def restorable(bucket):
         """The transcripts that a new machine brings back from this bucket."""
@@ -1702,7 +1849,10 @@ def _live_through(root, steps, ending):
                 archive.rebuild_catalog(bucket, catalog, b"made-up")
             for version_id in catalog.ids():
                 facts = catalog.get(version_id).facts
-                assert facts == truth.get(version_id, facts)
+                right = truth.get(version_id, facts)
+                data = bucket.objects.get(archive._data_name(version_id), b"")
+                if hashlib.sha256(data).hexdigest() == right["sha256"]:
+                    assert facts == right  # The data was there to tell.
                 with contextlib.suppress(ArchiveError):
                     archive._open_archived(bucket, facts, b"made-up")
                     whole.add(facts["files"][0]["sha256"])
@@ -1714,10 +1864,15 @@ def _live_through(root, steps, ending):
         there = {_id(name) for name in store.objects if "/record-" in name}
         if beside := sorted(truth.keys() & there):
             version_id = beside[number % len(beside)]
-            wrong = {"source": "x"} if number % 2 else {"sha256": "0" * 64}
+            right = truth[version_id]
+            wrong = (
+                {"source": "x"},
+                {"sha256": "0" * 64},
+                {"size": right["size"] + 1},
+            )[number % 3]
             contradicted.add(version_id)
             archive._send_record(
-                *(store, mock.Mock(), {**truth[version_id], **wrong}, "made-up"),
+                *(store, mock.Mock(), {**right, **wrong}, "made-up"),
                 archive.Listing({}, {}, 0),
             )
 
@@ -1789,7 +1944,11 @@ def _live_through(root, steps, ending):
                     (knew, trial), store.noticed = mac.knows(), mac.noticed
                 with mac.opened() as catalog:
                     found = archive.rebuild_catalog(store, catalog, b"made-up")
-                clean = not found.silent
+                clean = found.clean
+                if clean:
+                    now, _ = mac.knows()
+                    kept = [key for key in knew if knew[key].read_back]
+                    assert all(now[key].read_back for key in kept)
             elif step == "other machine":
                 mac = machines[number % len(machines)]
                 (knew, trial), store.noticed = mac.knows(), mac.noticed
@@ -1848,6 +2007,9 @@ def _live_through(root, steps, ending):
         must = ("push", "verify") if ending == "heal" else "push"
         if turn >= len(steps) and step.endswith(must) and units:
             assert clean, f"{step} still complains at the end"
+        if turn == len(steps) + len(after) - 1 and units:
+            # What was lost for good may be called lost, and nothing else.
+            assert set(complaints) <= {archive.DAMAGED}
         if turn == len(steps) + len(after) - 2:
             there = restorable(store.as_if_healed(but=store.originals))
             assert {unit.main["file_hash"] for unit in units} <= there
@@ -2373,6 +2535,7 @@ def owner(world, tmp_path, monkeypatch):
     state = tmp_path / "state"
     own = state / archive.key_file_name(world.key.recipient)
     own.write_text("-----BEGIN AGE ENCRYPTED FILE-----\nmade up\n")
+    world.catalog.set(sealed_key=hashlib.sha256(own.read_bytes()).hexdigest())
     monkeypatch.setattr(archive_cli, "STATE", state)
     monkeypatch.setattr(archive, "TRIAL", 2)
     world.catalog.conn.execute("DELETE FROM settings WHERE key = 'trial'")
@@ -2637,6 +2800,111 @@ def test_a_new_trial_leaves_out_what_the_last_one_lost(world, owner):
     assert world.catalog.trial() == []  # but the new trial is passed.
     assert "uploaded: 2" in owner("push").output
     assert owner("verify", "--open").exit_code == 0
+
+
+def test_only_the_key_file_that_the_words_opened_is_used(
+    world, owner, tmp_path, monkeypatch
+):
+    session_id, _ = world.add()
+    (own,) = (tmp_path / "state").glob("*.age")
+    whole = own.read_bytes()
+
+    def load(path):
+        if path.read_bytes() != whole:
+            raise ArchiveError("The key file could not be opened.")
+        return world.key.identity
+
+    monkeypatch.setattr(archive, "load_identity", load)
+    own.write_bytes(whole[:-3])
+    result = owner("push")
+    assert result.exit_code == 1 and "ten words opened" in result.output
+    assert not world.store.objects
+    # Nothing is stored yet, so the way out is to start over.
+    (tmp_path / "state" / "catalog.db").rename(tmp_path / "away.db")
+
+    def make(path):
+        path.write_bytes(whole)
+        return world.key.recipient
+
+    monkeypatch.setattr(archive, "make_owner_key", make)
+    made = CliRunner().invoke(archive_cli.archive_group, ["init"], input="y\n")
+    assert made.exit_code == 0, made.output
+    assert owner("push").exit_code == 0
+
+    # Once the bucket has it, that copy is the way out.
+    own.write_bytes(whole[:-3])
+    for command in (("push",), ("verify", "--all"), ("restore", session_id)):
+        result = owner(*command)
+        assert result.exit_code == 1 and "ten words opened" in result.output
+    rebuilt = owner("rebuild")
+    assert rebuilt.exit_code == 0, rebuilt.output
+    assert own.read_bytes() == whole
+    assert owner("push").exit_code == 0 and owner("verify", "--open").exit_code == 0
+
+
+def test_a_key_copy_that_gave_no_answer_is_not_forgotten(
+    world, owner, tmp_path, monkeypatch
+):
+    session_id, _ = world.add()
+    owner("push")
+    world.keep_recovery(sealed=b"another")
+    keys = sorted(n for n in world.store.objects if n.endswith(".age"))
+    assert len(keys) == 2
+    shutil.rmtree(world.home / ".claude")
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
+    with pytest.MonkeyPatch.context() as patch:
+        _silent(world, patch, {keys[0]})
+        result = owner("rebuild")
+        assert result.exit_code == 1 and "1 gave no answer" in result.output
+    assert "Run 'archive rebuild'" in owner("restore", session_id).output
+    assert owner("rebuild").exit_code == 0
+    last = owner("restore", session_id, "--to", str(tmp_path / "out"))
+    assert last.exit_code == 0 and "Run 'archive rebuild'" not in last.output
+
+
+def test_stale_copies_never_fill_a_trial(world, owner, tmp_path):
+    for index in range(3):
+        copy = tmp_path / f"copy-{index}.jsonl"
+        _, path = world.add(text=str(index), shared_path=str(copy))
+        if index < 2:  # The copy is of another moment than the index.
+            path.write_text(path.read_text() + "\n")
+        os.utime(path, ns=(OLD_NS, OLD_NS))
+        path.rename(copy)
+    result = owner("push")
+    assert result.exit_code == 0 and "uploaded: 1" in result.output
+    assert "trial is passed" in owner("verify", "--open").output
+
+
+def test_sessions_that_never_go_up_do_not_fill_the_next_trial(
+    world, owner, monkeypatch
+):
+    ids = [world.add(text=str(index))[0] for index in range(4)]
+    real = archive.upload_session
+    stuck: list[str] = []
+
+    def upload(store, catalog, unit, *rest):
+        if unit.main.session_id in (stuck or catalog.trial()):
+            raise OSError("too long, whatever")
+        return real(store, catalog, unit, *rest)
+
+    monkeypatch.setattr(archive, "upload_session", upload)
+    assert owner("push").exit_code == 1
+    stuck += world.catalog.trial()
+    assert len(stuck) == 2
+    result = owner("push", "--new-trial")
+    assert result.exit_code == 0 and "uploaded: 2" in result.output
+    assert set(world.catalog.trial()) == set(ids) - set(stuck)
+
+
+def test_push_says_what_is_noted_and_what_the_bucket_lists(world, owner):
+    _, path = world.add()
+    result = owner("push")
+    assert "1 sessions in 1 versions. The bucket lists 1 of these" in result.output
+    owner("verify", "--open")
+    del world.store.objects[world.session_objects()[0]]
+    os.utime(path)  # Too new to go up again, so push doesn't ask for it.
+    result = owner("push")
+    assert "1 sessions in 1 versions. The bucket lists 0 of these" in result.output
 
 
 @pytest.mark.parametrize("option", [(), ("--new-trial",)])

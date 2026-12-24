@@ -5,6 +5,8 @@ Output is counts and reasons only, never a session's name, path or text.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import sqlite3
 import sys
@@ -68,15 +70,26 @@ def _store():
         _fail(exc)
 
 
-def _own_key(folder: Path, recipient: str | None) -> Path:
-    """This machine's sealed key file, which is named after the key it holds."""
+def _own_key(folder: Path, catalog) -> Path:
+    """This machine's sealed key file, as the owner's words opened it."""
 
     from .archive import ArchiveError, key_file_name
 
+    recipient = catalog.setting("checked_recipient")
     path = folder / key_file_name(recipient or "")
     if not recipient or not path.exists():
         raise ArchiveError("This machine has no key file. Run 'archive rebuild'.")
+    if _digest(path.read_bytes()) != catalog.setting("sealed_key"):
+        raise ArchiveError(
+            "This machine's key file isn't the one that the ten words opened. Run "
+            "'archive rebuild' to take the bucket's copy. If nothing was stored yet, "
+            "move catalog.db out of the .logpile-archive folder and run 'archive init'."
+        )
     return path
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def _owner_only() -> None:
@@ -164,6 +177,7 @@ def archive_init():
             "Write them on paper AND save them in your password manager."
         )
         recipient = make_owner_key(key)
+        sealed_key = _digest(key.read_bytes())  # Of what the words will open.
         for source in ("the paper", "your password manager"):
             for tries_left in (2, 1, 0):
                 click.echo(f"Now enter the ten words from {source}:")
@@ -177,7 +191,7 @@ def archive_init():
         if not click.confirm("Did age make those words (not you)?"):
             raise ArchiveError("Run init again; the words must be age's own.")
         key.rename(folder / key_file_name(recipient))
-        catalog.set(checked_recipient=recipient)
+        catalog.set(checked_recipient=recipient, sealed_key=sealed_key)
         catalog.close()
     except ArchiveError as exc:
         _fail(exc)
@@ -209,7 +223,6 @@ def archive_push(policy, db, settle_days, new_trial):
     if new_trial:
         _owner_only()  # Every list lets a few more sessions up.
     from .archive import (
-        SILENT,
         ArchiveError,
         Catalog,
         Patience,
@@ -229,7 +242,7 @@ def archive_push(policy, db, settle_days, new_trial):
             recipient = catalog.setting("checked_recipient")
             if not recipient:
                 raise ArchiveError("The owner has not run 'archive init' yet.")
-            sealed_key = _own_key(folder, recipient).read_bytes()
+            sealed_key = _own_key(folder, catalog).read_bytes()
             store = _store()
             listing = check_ready(store, catalog, recipient)
             files = recovery_files(recipient, sealed_key, RECOVERY_NOTE)
@@ -247,34 +260,29 @@ def archive_push(policy, db, settle_days, new_trial):
                 patience=patience,
             )
             sessions, versions = catalog.held()
-            on_trial = len(catalog.trial() or ())
-            unknown = len(listing.ids() - set(catalog.ids()))
+            known = set(catalog.ids())
+            listed, unknown = len(listing.data.keys() & known), listing.ids() - known
     except (ArchiveError, PolicyError) as exc:
         _fail(exc)
     for reason, count in sorted(result.counts.items()):
         click.echo(f"{reason}: {count}")
-    click.echo(f"The archive holds {sessions} sessions in {versions} versions.")
-    if unknown:
-        click.echo(f"It also holds {unknown} that this machine doesn't know.")
+    click.echo(
+        f"Noted here: {sessions} sessions in {versions} versions. The bucket lists "
+        f"{listed} of these versions, and {len(unknown)} that aren't noted here."
+    )
     if result.stopped:
         click.echo(f"Stopped early: {result.stopped}")
-    if on_trial and result.good and not result.stuck:
+    if result.trial and result.good and not result.stuck:
         click.echo(
-            f"{result.good} of the {on_trial} trial sessions are stored. Nothing else "
+            f"{result.good} of the {result.trial} trial sessions are stored. Nothing else "
             "goes up until the owner runs 'archive verify --open'."
         )
-    elif on_trial:
+    elif result.trial:
         click.echo(
-            f"{on_trial - result.good} of the {on_trial} trial sessions are damaged or "
-            "not stored. If that stays so, the owner runs 'archive push --new-trial'."
+            f"{result.trial - result.good} of the {result.trial} trial sessions are "
+            "damaged or not stored. If that stays so, the owner runs 'archive push --new-trial'."
         )
-    if (
-        result.counts["failed"]
-        or result.counts["changed or unreadable"]
-        or result.counts[SILENT]
-        or result.stopped
-        or (on_trial and (result.stuck or not result.good))
-    ):
+    if not result.clean:
         raise SystemExit(1)
 
 
@@ -291,7 +299,6 @@ def archive_verify(sample, everything, with_key):
     """Compare the bucket with the catalog. Needs no key unless --open."""
 
     from .archive import (
-        BAD,
         MISTAKEN,
         UNKNOWN,
         UNSAVED,
@@ -299,6 +306,7 @@ def archive_verify(sample, everything, with_key):
         Catalog,
         Contradiction,
         load_identity,
+        nothing_wrong,
         recovery_files,
         single_run,
         verify,
@@ -312,7 +320,7 @@ def archive_verify(sample, everything, with_key):
             catalog = Catalog(folder / "catalog.db")
             was_on_trial = bool(catalog.trial())
             recipient = catalog.setting("checked_recipient")
-            own = _own_key(folder, recipient)
+            own = _own_key(folder, catalog)
             counts = verify(
                 _store(),
                 catalog,
@@ -341,7 +349,7 @@ def archive_verify(sample, everything, with_key):
         click.echo("The trial is passed: the owner's key opened every trial session.")
     elif on_trial and with_key:
         click.echo("The trial is not passed: some of its sessions didn't open.")
-    if any(counts[reason] for reason in BAD) or (on_trial and with_key):
+    if not nothing_wrong(counts) or (on_trial and with_key):
         raise SystemExit(1)
 
 
@@ -376,9 +384,7 @@ def archive_restore(session_id, dest, version, key):
             _store(),
             catalog,
             session_id,
-            load_identity(
-                key or _own_key(folder, catalog.setting("checked_recipient"))
-            ),
+            load_identity(key or _own_key(folder, catalog)),
             dest=dest,
             version=version,
         )
@@ -405,6 +411,7 @@ def archive_rebuild(key):
     from .archive import (
         ArchiveError,
         Catalog,
+        Patience,
         check_owner_key,
         key_file_name,
         load_identity,
@@ -418,8 +425,9 @@ def archive_rebuild(key):
         with single_run(folder):
             catalog = Catalog(folder / "catalog.db")
             own = folder / key_file_name(catalog.setting("checked_recipient") or "")
-            identity = None
-            for source in [key] if key else _key_files(store, folder, own):
+            identity, patience = None, Patience(store)
+            for source in [key] if key else _key_files(store, folder, own, patience):
+                sealed = source.read_bytes()  # What the words will open.
                 try:
                     identity = load_identity(source)
                     check_owner_key(recipient_of(identity), identity)
@@ -430,22 +438,23 @@ def archive_rebuild(key):
             if identity is None:
                 raise ArchiveError("No key file could be opened.")
 
-            def keep_key(recipient: str) -> None:
+            def keep_key(recipient: str) -> str:
                 """Keep the file that was just tested, under its own key's name."""
 
-                sealed, place = source.read_bytes(), folder / key_file_name(recipient)
+                place = folder / key_file_name(recipient)
                 if place.exists() and place.read_bytes() != sealed:
                     place.rename(folder / f"earlier-{time.time_ns()}.age")
                 if not place.exists():
                     place.write_bytes(sealed)
                     place.chmod(0o600)
+                return _digest(sealed)
 
-            found = rebuild_catalog(store, catalog, identity, keep_key)
+            found = rebuild_catalog(store, catalog, identity, keep_key, patience)
     except ArchiveError as exc:
         _fail(exc)
     click.echo(
-        f"The archive holds {found.sessions} sessions in {found.versions} versions; "
-        f"{found.added} are new here."
+        f"Noted here: {found.sessions} sessions in {found.versions} versions; "
+        f"{found.added} are new."
     )
     if found.unreadable:
         click.echo(
@@ -454,14 +463,14 @@ def archive_rebuild(key):
         )
     if found.silent:
         click.echo(f"{found.silent} gave no answer. Run 'archive rebuild' again.")
-    if found.unreadable or found.silent:
+    if not found.clean:
         raise SystemExit(1)
 
 
-def _key_files(store, folder: Path, own: Path):
+def _key_files(store, folder: Path, own: Path, patience):
     """Key files to try: this machine's own, then each copy in the bucket."""
 
-    from .archive import ArchiveError, TransferError, recovery_keys
+    from .archive import ArchiveError, Missing, recovery_keys
 
     keys = recovery_keys(store)
     if own.exists() and (own.stem in keys or not keys):
@@ -475,11 +484,12 @@ def _key_files(store, folder: Path, own: Path):
             f"The bucket has {len(keys) or 'no'} key files. Use --key with yours."
         )
     for name in copies:
-        source = folder / "from-bucket.age"
-        try:
-            source.write_bytes(b"".join(store.get(name)))
-        except TransferError:
-            click.echo(f"{Path(name).name} gave no answer.")
+        source, data = folder / "from-bucket.age", None
+        with patience.asking(), contextlib.suppress(Missing):
+            data = b"".join(store.get(name))
+        if data is None:
+            click.echo(f"{Path(name).name} didn't come.")
             continue
+        source.write_bytes(data)
         source.chmod(0o600)
         yield source
