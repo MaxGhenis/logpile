@@ -29,7 +29,7 @@ on `PATH` (for example, `ln -s ~/logpile/logpile.sh ~/bin/logpile`).
 
 `./logpile.sh serve` builds and starts the Next.js app. Add `--dev` for HMR during development. Add `--public` to expose only public sessions and profiles (safe for hosted instances).
 
-Logpile is local-first by default. Nothing leaves your machine unless you opt into the cloud backend with `LOGPILE_BACKEND=cloud`, `--backend cloud`, or the `logpile backup` or `logpile archive` commands.
+Logpile is local-first by default. Nothing leaves your machine unless you opt into the cloud backend with `LOGPILE_BACKEND=cloud`, `--backend cloud`, or the `logpile backup` or `logpile archive` commands. An upload of readable transcripts also needs `--readable`.
 
 ---
 
@@ -82,13 +82,14 @@ Public-by-default pages showing session counts, activity stats (files written, t
 
 ### `logpile sync`
 
-Indexes your local session JSONL files into SQLite by default. Use `--backend cloud` to upload immutable raw logs to R2/S3 and index exact chunks in Supabase/Postgres, or `--backend both` to do both.
+Indexes your local session JSONL files into SQLite by default. Use `--backend cloud` to upload immutable raw logs to R2/S3 and index exact chunks in Supabase/Postgres, or `--backend both` to do both. The upload is readable text and leaves nothing out, so it needs `--readable` and doesn't run in an agent's session. `logpile archive` is the encrypted way that keeps to your lists.
 
 ```
 Options:
   --shared PATH                 Shared directory    [default: ~/logpile/shared]
   --db PATH                     SQLite database     [default: ~/logpile/logpile.db]
   --backend MODE                local | cloud | both [default: local]
+  --readable                    Owner: yes, upload readable text (cloud, both)
   --username TEXT               Override system username
   --machine TEXT                Override hostname
   --budget SECONDS              Wall-clock budget, 0 = unlimited [default: 900]
@@ -495,8 +496,9 @@ can't tell that someone removed one.
 Sizes, upload times and the number of sessions stay visible to the storage
 provider. A restore brings back bytes, times and ordinary permissions. Empty
 folders, extended attributes and creation times are not kept.
-`logpile backup` is separate: it uploads transcripts without this encryption
-and without these lists.
+`logpile backup push` and `logpile sync` with a cloud backend are separate: they
+upload transcripts without this encryption and without these lists. They only run
+with `--readable`, and never in an agent's session.
 
 ### `logpile backup`
 
@@ -515,10 +517,10 @@ LOGPILE_R2_ACCOUNT_ID="..." \
 LOGPILE_R2_BUCKET="logpile-raw" \
 LOGPILE_R2_ACCESS_KEY_ID="..." \
 LOGPILE_R2_SECRET_ACCESS_KEY="..." \
-logpile backup push
+logpile backup push --readable
 
 # Rehydrate a new database from local originals without duplicating sha256s already indexed.
-logpile backup push --missing --defer-search-index
+logpile backup push --readable --missing --defer-search-index
 
 # Search the exact raw chunks, not summaries.
 logpile backup search "specific thing x"

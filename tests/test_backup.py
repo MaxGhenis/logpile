@@ -639,6 +639,7 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(infer_jsonl_source(codex_path), "codex")
             self.assertEqual(infer_jsonl_source(claude_path), "claudecode")
 
+    @patch.dict(os.environ, {"CLAUDECODE": "", "CODEX_SANDBOX": ""})
     def test_push_backup_uploads_and_indexes_with_injected_clients(self) -> None:
         from logpile import backup
 
@@ -723,6 +724,7 @@ class BackupTests(unittest.TestCase):
                         bucket="logpile-raw",
                         endpoint_url="https://example.r2.cloudflarestorage.com",
                     ),
+                    readable=True,
                 )
         finally:
             backup.S3ObjectStore = original_store

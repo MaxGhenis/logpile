@@ -1352,11 +1352,31 @@ class SupabaseArchive:
         return [dict(row) for row in rows]
 
 
+def check_readable_upload(readable: bool) -> None:
+    """Refuse to upload transcripts as readable text unless the owner says so.
+
+    This upload is neither encrypted nor filtered: it knows nothing of the lists
+    that ``logpile archive`` keeps to.
+    """
+
+    if not readable:
+        raise ValueError(
+            "This uploads every transcript as readable text and leaves nothing out. "
+            "'logpile archive push' encrypts them and keeps to your lists. If "
+            "readable text is what you want, add --readable."
+        )
+    if os.environ.get("CLAUDECODE") or os.environ.get("CODEX_SANDBOX"):
+        raise ValueError(
+            "Only the owner uploads readable transcripts, not from an agent's session."
+        )
+
+
 def push_backup(
     *,
     home: Path,
     db_url: str,
     storage_config: R2Config,
+    readable: bool = False,
     db_path: Path | None = None,
     shared_dir: Path | None = None,
     include_codex_db: bool = True,
@@ -1381,6 +1401,7 @@ def push_backup(
             "dry_run": True,
         }
 
+    check_readable_upload(readable)
     store = S3ObjectStore(storage_config)
     archive = SupabaseArchive(db_url)
     archive.ensure_schema(create_search_index=create_search_index)
