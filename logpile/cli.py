@@ -846,14 +846,17 @@ def sync(
             secret_access_key=secret_access_key,
         )
         click.echo("Syncing raw logs to cloud…")
-        result = push_backup(
-            home=Path.home(),
-            db_url=db_url,
-            storage_config=storage_config,
-            db_path=Path(db),
-            shared_dir=Path(shared),
-            index_text=index_text,
-        )
+        try:
+            result = push_backup(
+                home=Path.home(),
+                db_url=db_url,
+                storage_config=storage_config,
+                db_path=Path(db),
+                shared_dir=Path(shared),
+                index_text=index_text,
+            )
+        except RuntimeError as exc:
+            raise click.ClickException(str(exc)) from exc
         plan = result["plan"]
         click.echo(
             f"Cloud done: {plan['file_count']} file(s), {plan['total_human']}; "
