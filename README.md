@@ -358,14 +358,15 @@ live `logpile.db` while WAL mode is active.
 
 ### `logpile archive`
 
-Keeps whole sessions, encrypted, in private R2 or S3 storage. Each session is
+Keeps whole sessions, encrypted, in private Cloudflare R2 storage. Each session is
 compressed and encrypted with [age](https://age-encryption.org) on this machine
 before it is sent, then downloaded, decrypted and compared file by file before
 it counts as archived. Object names tell nothing. Nothing local is changed or
 deleted, and nothing in the bucket is replaced or deleted.
 
 It needs age 1.3 or later, zstd and the `cloud` extra. It uses the same R2
-settings as `logpile backup`.
+settings as `logpile backup`. For another S3 service, set `LOGPILE_R2_ENDPOINT_URL`
+instead of the account ID; only R2 has been tested.
 
 ```bash
 # Owner, in a plain terminal: make the key and keep its ten words in two places,
@@ -389,11 +390,12 @@ logpile archive restore --all
 
 A session's ID is the name of its `.jsonl` file.
 
-On a new computer, or after this one is lost, you need the bucket and the ten
-words, and nothing else from the old computer. Install Logpile with the `cloud`
-extra, age and zstd, set the bucket's settings (`LOGPILE_R2_BUCKET`,
-`LOGPILE_R2_ACCOUNT_ID`, `LOGPILE_R2_ACCESS_KEY_ID` and
-`LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain terminal:
+On a new computer, or after this one is lost, you need the ten words and the
+sign-in to the storage account, and nothing else from the old computer. So keep
+that sign-in somewhere else too. With it you can make a new access key for the
+bucket. Install Logpile with the `cloud` extra, age and zstd, set the bucket's
+settings (`LOGPILE_R2_BUCKET`, `LOGPILE_R2_ACCOUNT_ID`, `LOGPILE_R2_ACCESS_KEY_ID`
+and `LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain terminal:
 
 ```bash
 # Take the sealed key from the bucket and learn what the archive holds.
@@ -410,7 +412,9 @@ one, then the bucket's, says which, and asks for the words each time. If no copy
 opens, check the words and run it again. If they are right, the copies are
 damaged: use the one you kept, with `logpile archive rebuild --key FILE`. With
 `--to`, all sessions lie side by side in that folder, without their project
-folders.
+folders. Claude Code may tidy old sessions in the home folder away again, and the
+files come back with their old dates. The archive keeps them; `--to` puts them
+where Claude Code doesn't look.
 
 A restore never replaces a file. Each session comes
 back in its newest version; if that one is damaged, in the newest whole one, and
