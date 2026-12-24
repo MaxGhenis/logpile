@@ -531,6 +531,29 @@ def test_an_object_missing_only_from_a_listing_is_not_given_up(world):
     assert world.store.objects == before
 
 
+@pytest.mark.parametrize("listing", ["empty", "as before"])
+def test_a_push_asks_for_what_a_listing_may_get_wrong(world, listing):
+    """No check came first, so only the push itself can notice the loss."""
+
+    world.add()
+    world.push()
+    shown = {name: len(data) for name, data in world.store.objects.items()}
+    before = set(world.store.objects)
+    for name in before:
+        del world.store.objects[name]
+    if listing == "empty":
+        world.store.sizes = lambda prefix: iter(())
+        assert world.push().counts == {"uploaded": 1}
+        return
+    # A listing that still shows what is gone is found out by the next check.
+    world.store.sizes = lambda prefix: iter(
+        (name, size) for name, size in shown.items() if name.startswith(prefix)
+    )
+    assert world.push().counts == {"already archived": 1}
+    assert world.verify()[archive.DAMAGED] == 1
+    assert world.push().counts == {"uploaded": 1}
+
+
 def test_a_failed_object_is_reported_until_it_is_good_or_replaced(world):
     world.add()
     world.push()
@@ -808,7 +831,7 @@ def test_learned_versions_count_only_once_their_data_was_seen(world, damage):
 @pytest.mark.parametrize(
     "damage", ["gone", "changed", "another's", "contradicted", "mislabelled"]
 )
-def test_a_record_can_be_made_again_from_its_data(world, tmp_path, damage):
+def test_a_record_can_be_made_again_from_its_data(world, tmp_path, monkeypatch, damage):
     ids = [world.add(text=text)[0] for text in ("one", "two")]
     world.push()
     name, other = world.record_objects()
@@ -823,9 +846,18 @@ def test_a_record_can_be_made_again_from_its_data(world, tmp_path, damage):
             archive.read_listing(world.store),
         )
         world.catalog.set_record(facts["id"], name)
+        (extra,) = world.store.objects.keys() - before
         if damage == "mislabelled":
-            (extra,) = world.store.objects.keys() - before
             world.store.objects[name] = world.store.objects.pop(extra)
+        # Whichever name comes first, it decides nothing: the wrong one does.
+        monkeypatch.setattr(
+            archive,
+            "sorted",
+            lambda names, **by: sorted(
+                names, **{"key": lambda n: (n != extra, n), **by}
+            ),
+            raising=False,
+        )
     elif damage == "gone":
         del world.store.objects[name]
     else:
