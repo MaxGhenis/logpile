@@ -209,8 +209,10 @@ def archive_push(policy, db, settle_days, new_trial):
     if new_trial:
         _owner_only()  # Every list lets a few more sessions up.
     from .archive import (
+        SILENT,
         ArchiveError,
         Catalog,
+        Patience,
         check_ready,
         push,
         recovery_files,
@@ -230,7 +232,8 @@ def archive_push(policy, db, settle_days, new_trial):
             sealed_key = _own_key(folder, recipient).read_bytes()
             store = _store()
             listing = check_ready(store, catalog, recipient)
-            store_recovery(store, recovery_files(recipient, sealed_key, RECOVERY_NOTE))
+            files = recovery_files(recipient, sealed_key, RECOVERY_NOTE)
+            store_recovery(store, files, patience := Patience(store))
             result = push(
                 store,
                 catalog,
@@ -241,6 +244,7 @@ def archive_push(policy, db, settle_days, new_trial):
                 still_allowed=lambda: load_rules(policy).digest == chosen.rules.digest,
                 new_trial=new_trial,
                 say=click.echo,
+                patience=patience,
             )
             sessions, versions = catalog.held()
             on_trial = len(catalog.trial() or ())
@@ -267,7 +271,7 @@ def archive_push(policy, db, settle_days, new_trial):
     if (
         result.counts["failed"]
         or result.counts["changed or unreadable"]
-        or result.counts["no answer about a record"]
+        or result.counts[SILENT]
         or result.stopped
         or (on_trial and (result.stuck or not result.good))
     ):
@@ -276,17 +280,24 @@ def archive_push(policy, db, settle_days, new_trial):
 
 @archive_group.command("verify")
 @click.option("--sample", type=click.IntRange(min=0), default=50, show_default=True)
-@click.option("--all", "everything", is_flag=True, help="Download every object.")
+@click.option(
+    "--all",
+    "everything",
+    is_flag=True,
+    help="Download every object whose loss would matter.",
+)
 @click.option("--open", "with_key", is_flag=True, help="Owner: also open each one.")
 def archive_verify(sample, everything, with_key):
     """Compare the bucket with the catalog. Needs no key unless --open."""
 
     from .archive import (
         BAD,
+        MISTAKEN,
         UNKNOWN,
         UNSAVED,
         ArchiveError,
         Catalog,
+        Contradiction,
         load_identity,
         recovery_files,
         single_run,
@@ -320,6 +331,8 @@ def archive_verify(sample, everything, with_key):
             f"Downloaded what was in doubt and a random sample of up to {sample}, "
             "not everything."
         )
+    if counts[MISTAKEN]:
+        click.echo(Contradiction())
     if counts[UNKNOWN]:
         click.echo("This machine's catalog is behind. Run 'archive rebuild'.")
     if counts[UNSAVED]:
@@ -341,7 +354,13 @@ def archive_restore(session_id, dest, version, key):
     """Bring one session back exactly as it was. Never replaces a file."""
 
     _owner_only()
-    from .archive import ArchiveError, Catalog, load_identity, restore_session
+    from .archive import (
+        ArchiveError,
+        Catalog,
+        Contradiction,
+        load_identity,
+        restore_session,
+    )
 
     folder = _state()
     try:
@@ -351,6 +370,8 @@ def archive_restore(session_id, dest, version, key):
                 "The last rebuild didn't read everything, so newer versions may be "
                 "missing here. Run 'archive rebuild' to look again."
             )
+        if catalog.mistaken():
+            click.echo(Contradiction())
         path = restore_session(
             _store(),
             catalog,
@@ -458,6 +479,7 @@ def _key_files(store, folder: Path, own: Path):
         try:
             source.write_bytes(b"".join(store.get(name)))
         except TransferError:
+            click.echo(f"{Path(name).name} gave no answer.")
             continue
         source.chmod(0o600)
         yield source

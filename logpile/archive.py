@@ -69,7 +69,8 @@ DAMAGED = "damaged or gone"
 UNKNOWN = "unknown here"
 SILENT = "no answer"
 UNSAVED = "recovery files without an equal copy in the bucket"
-BAD = (DAMAGED, UNKNOWN, SILENT, UNSAVED)
+MISTAKEN = "known wrongly here"
+BAD = (DAMAGED, UNKNOWN, SILENT, UNSAVED, MISTAKEN)
 # How the last rebuild here ended; nothing goes up after an unfinished one.
 UNFINISHED = "unfinished"
 INCOMPLETE = "something gave no answer"
@@ -105,6 +106,17 @@ class Missing(TransferError):
 
 class Unreadable(ArchiveError):
     """What came back is whole, but this archive's key can't make sense of it."""
+
+
+class Contradiction(ArchiveError):
+    """The stored bytes are the right ones, and say something else than the catalog."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "What this machine noted about a stored session isn't what the session "
+            "itself says. Move catalog.db out of the .logpile-archive folder and run "
+            "'archive rebuild'."
+        )
 
 
 class SourceChanged(ArchiveError):
@@ -270,37 +282,35 @@ def recovery_files(recipient: str, sealed_key: bytes, note: bytes) -> dict[str, 
     return {readme: note, key_file_name(recipient): sealed_key}
 
 
-def lost_recovery(store: Store, files: dict[str, bytes]) -> dict[str, str]:
-    """The files without an equal copy in the bucket, and a free name for each.
+def lost_recovery(
+    store: Store, files: dict[str, bytes], patience: Patience
+) -> list[str]:
+    """The files without an equal copy in the bucket."""
 
-    Nothing is ever replaced, so a file that is stored again gets a random
-    ending. All that share the name are looked at, and the plain name is asked
-    for even when it isn't listed.
-    """
-
-    listed = {name for name, _ in store.sizes(RECOVERY_PREFIX)}
-    lost = {}
+    listed = sorted(name for name, _ in store.sizes(RECOVERY_PREFIX))
+    lost = []
     for name, data in files.items():
-        plain = RECOVERY_PREFIX + name
-        stem, _, kind = plain.rpartition(".")
-        free, equal = f"{stem}-{secrets.token_hex(4)}.{kind}", False
-        for copy in {plain, *(other for other in listed if other.startswith(stem))}:
-            try:
-                equal = equal or b"".join(store.get(copy)) == data
-            except Missing:
-                if copy == plain and plain not in listed:
-                    free = plain
-            except TransferError:
-                continue
-        if not equal:
-            lost[name] = free
+        stem = RECOVERY_PREFIX + name.rpartition(".")[0]
+        for copy in listed:
+            if copy.startswith(stem):
+                with patience.asking(), contextlib.suppress(Missing):
+                    if b"".join(store.get(copy)) == data:
+                        break
+        else:
+            lost.append(name)
     return lost
 
 
-def store_recovery(store: Store, files: dict[str, bytes]) -> None:
-    """Keep the passphrase-sealed key and the instructions beside the archive."""
+def store_recovery(store: Store, files: dict[str, bytes], patience: Patience) -> None:
+    """Keep the passphrase-sealed key and the instructions beside the archive.
 
-    for name, free in lost_recovery(store, files).items():
+    Each copy gets a random ending, so none can replace one that the bucket
+    didn't show.
+    """
+
+    for name in lost_recovery(store, files, patience):
+        stem, _, kind = name.rpartition(".")
+        free = f"{RECOVERY_PREFIX}{stem}-{secrets.token_hex(4)}.{kind}"
         store.put(free, io.BytesIO(files[name]))
         if b"".join(store.get(free)) != files[name]:
             raise IntegrityError("The bucket did not keep a recovery file as sent.")
@@ -913,6 +923,17 @@ class Catalog:
             ).fetchone()
         )
 
+    # Rows never change. One that turns out wrong is noted, and so are its effects:
+    # nothing goes up, and only a new catalog, read from the bucket, sets it right.
+
+    def mistaken(self) -> list[str]:
+        """The versions of which this machine noted what they themselves deny."""
+
+        return json.loads(self.setting("mistaken") or "[]")
+
+    def set_mistaken(self, version_id: str) -> None:
+        self.set(mistaken=json.dumps(sorted({*self.mistaken(), version_id})))
+
     # The trial: a fixed list of sessions. Until the owner's key has opened all
     # of them, no other session goes up. One row, so it changes as a whole.
 
@@ -1034,9 +1055,15 @@ def _store_and_check(
     ) as sealed:
         store.put(name, sealed)
         sha256, size = sealed.sha256(), sealed.size
-    with _opened(store.get(name), one_time.identity) as (plain, _, finish):
-        seen = _read_members(plain)
-        found = finish()
+    with _opened(store.get(name), one_time.identity) as (plain, received, finish):
+        try:
+            seen = _read_members(plain)
+            finish()
+        except ArchiveError:
+            if received() == (sha256, size):
+                raise
+            seen = {}  # Other bytes came back, so it's no wonder.
+        found = received()
     if found != (sha256, size) or seen != expected():
         raise IntegrityError("The stored object differs from what was uploaded.")
     return sha256, size
@@ -1117,24 +1144,62 @@ def _settled(catalog: Catalog, version: Version) -> bool:
     )
 
 
+def _look(
+    store: Store,
+    catalog: Catalog,
+    version: Version,
+    identity: bytes | None = None,
+    keep: Callable | None = None,
+) -> bool:
+    """Download a known version's data, compare it, and save the answer at once.
+
+    Every such download goes through here. With the key, the data is opened too,
+    and ``keep`` may copy its files. Right bytes that this key doesn't open say
+    nothing about the version.
+    """
+
+    try:
+        if identity is None:
+            name = _data_name(version.id)
+            equal = _intact(store, name, version.facts["sha256"])
+        else:
+            _open_archived(store, version.facts, identity, keep)
+            equal = True
+    except (Missing, IntegrityError):
+        equal = False
+    except TransferError:
+        catalog.looked(version.id, False)
+        raise
+    except Contradiction:
+        catalog.set_mistaken(version.id)
+        raise
+    catalog.looked(version.id, equal)
+    return equal
+
+
+def _seems_there(version: Version, listing: Listing) -> bool:
+    """Whether a version was good at the last look and is listed as it was."""
+
+    return bool(
+        version.read_back and listing.data.get(version.id) == version.facts["size"]
+    )
+
+
 def _still_there(
-    store: Store, catalog: Catalog, versions: list[Version], listing: Listing
+    store: Store,
+    catalog: Catalog,
+    versions: list[Version],
+    listing: Listing,
+    patience: Patience,
 ) -> bool:
     """Whether one of these versions is good; look where that isn't known."""
 
-    if any(
-        version.read_back and listing.data.get(version.id) == version.facts["size"]
-        for version in versions
-    ):
+    if any(_seems_there(version, listing) for version in versions):
         return True
     for version in versions:
-        try:
-            equal = _intact(store, _data_name(version.id), version.facts["sha256"])
-        except TransferError:
-            equal = False
-        catalog.looked(version.id, equal)
-        if equal:
-            return True
+        with patience.asking():
+            if _look(store, catalog, version):
+                return True
     return False
 
 
@@ -1146,6 +1211,7 @@ def upload_session(
     recipient: str,
     settled_ns: int,
     listing: Listing,
+    patience: Patience,
 ) -> str:
     """Archive one session and return what happened to it, in a few words."""
 
@@ -1168,7 +1234,7 @@ def upload_session(
     # stored version may hold more than what is left here.
     known = catalog.find(unit.main.session_id)
     same = [version for version in known if _covers(version, files)]
-    if _still_there(store, catalog, same, listing):
+    if _still_there(store, catalog, same, listing, patience):
         return "already archived"
     verdict, scanned = scan_members(selection, members)
     if verdict != ALLOW:
@@ -1267,6 +1333,8 @@ def check_ready(store: Store, catalog: Catalog, recipient: str) -> Listing:
 
     if catalog.setting("rebuild") == UNFINISHED:
         raise ArchiveError("A rebuild has not finished here. Run 'archive rebuild'.")
+    if catalog.mistaken():
+        raise Contradiction
     if catalog.setting("checked_recipient") != recipient:
         raise ArchiveError("The owner's key has not been proven here yet.")
     _same_bucket(store, catalog)
@@ -1287,30 +1355,33 @@ def choose_trial(
     selection: Selection,
     settled_ns: int,
     listing: Listing,
+    patience: Patience,
 ) -> list[str]:
     """The first sessions that could go up now. Sends nothing.
 
-    One whose stored versions are all damaged or gone waits until the trial is
-    over, so it can't keep the next trial from being passed as well.
+    When a new trial takes the place of another one, sessions whose stored
+    versions are all damaged or gone wait until it is over, so they can't keep it
+    from being passed as well. They are chosen only if there are no others.
     """
 
+    again = catalog.trial() is not None
     chosen: list[str] = []
+    waiting: list[str] = []
     for unit in selection.allowed:
         if len(chosen) == TRIAL:
             break
-        stored = catalog.find(unit.main.session_id)
-        if stored and not _still_there(store, catalog, stored, listing):
-            continue
+        stored = again and catalog.find(unit.main.session_id)
+        waits = stored and not _still_there(store, catalog, stored, listing, patience)
         try:
             members = session_members(unit)
             if (
                 max(m.mtime_ns for m in members) <= settled_ns
                 and scan_members(selection, members)[0] == ALLOW
             ):
-                chosen.append(unit.main.session_id)
+                (waiting if waits else chosen).append(unit.main.session_id)
         except SourceChanged:
             continue
-    return chosen
+    return chosen or waiting[:TRIAL]
 
 
 def push(
@@ -1324,21 +1395,24 @@ def push(
     still_allowed: Callable[[], bool],
     new_trial: bool = False,
     say: Callable[[str], None] = lambda _: None,
+    patience: Patience | None = None,
 ) -> PushResult:
     """Upload every settled session that is not archived yet.
 
     Interrupting this at any point is safe: a session counts as archived only
     once it has been downloaded, decrypted and compared, and the next run
     starts an unfinished one again. Nothing in the bucket is replaced or
-    deleted, and nothing local is changed. ``listing`` is from ``check_ready``.
+    deleted, and nothing local is changed. ``listing`` is from ``check_ready``,
+    and ``patience`` has counted what gave no answer before.
     """
 
-    result = PushResult(Counter())
+    result, patience = PushResult(Counter()), patience or Patience(store)
     settled_ns = time.time_ns() - int(settle_days * 86_400 * 1_000_000_000)
     if new_trial or catalog.trial() is None:
-        chosen = choose_trial(store, catalog, selection, settled_ns, listing)
+        chosen = choose_trial(store, catalog, selection, settled_ns, listing, patience)
         if not chosen:
             result.stopped = "no session is ready to go up"
+            result.counts[SILENT] = patience.missed
             return result
         catalog.start_trial(chosen)
     trial = set(catalog.trial())
@@ -1354,7 +1428,8 @@ def push(
             break
         try:
             outcome = upload_session(
-                store, catalog, unit, selection, recipient, settled_ns, listing
+                *(store, catalog, unit, selection, recipient, settled_ns, listing),
+                patience,
             )
         except SourceChanged:
             outcome = "changed or unreadable"
@@ -1375,7 +1450,6 @@ def push(
                 result.stopped = TIRED
                 break
     if result.stopped != TIRED:
-        patience = _Patience(store)
         for version_id in catalog.ids():
             version = catalog.get(version_id)
             try:
@@ -1384,17 +1458,19 @@ def push(
                         _send_record(store, catalog, version.facts, recipient, listing)
             except Missing:
                 result.counts["failed"] += 1  # Said to be stored, and wasn't.
-        if patience.missed:
-            result.counts["no answer about a record"] = patience.missed
     for session_id in trial:
         versions = catalog.find(session_id)
-        good = any(version.read_back for version in versions)
+        good = any(_seems_there(version, listing) for version in versions)
+        if not good and result.stopped != TIRED:
+            good = _still_there(store, catalog, versions, listing, patience)
         result.good += good
         result.stuck += bool(versions) and not good
+    if patience.missed:
+        result.counts[SILENT] = patience.missed
     return result
 
 
-class _Patience:
+class Patience:
     """Go on after an object without an answer, as long as the bucket answers."""
 
     def __init__(self, store: Store) -> None:
@@ -1448,7 +1524,9 @@ def verify(
             "This machine knows no stored session, so nothing was checked. "
             "If there are some, run 'archive rebuild'."
         )
-    counts: Counter = Counter({UNSAVED: len(lost_recovery(store, recovery or {}))})
+    patience = Patience(store)
+    lost = lost_recovery(store, recovery or {}, patience)
+    counts: Counter = Counter({UNSAVED: len(lost)})
     listing = read_listing(store)
     trial = set(catalog.trial() or ()) if identity else set()
     must, may, bad = [], [], []
@@ -1464,17 +1542,11 @@ def verify(
             may.append(version_id)
     if sample is not None and sample < len(may):
         may = random.SystemRandom().sample(may, sample)
-    opened, patience = set(), _Patience(store)
+    opened = set()
     for version_id in [*must, *may]:
         version = catalog.get(version_id)
-        with patience.asking():
-            try:
-                equal = _data_equal(store, version, identity)
-            except TransferError:
-                catalog.looked(version_id, False)
-                raise
-            catalog.looked(version_id, equal)
-            if equal:
+        with patience.asking(), contextlib.suppress(Contradiction):
+            if _look(store, catalog, version, identity):
                 counts["opened and equal" if identity else "downloaded and equal"] += 1
                 opened.add(version.facts["session_id"])
             else:
@@ -1493,6 +1565,7 @@ def verify(
         counts["replaced by a good version" if settled else DAMAGED] += 1
     records = {version_id: catalog.get(version_id).record for version_id in known}
     counts[SILENT] = patience.missed
+    counts[MISTAKEN] = len(catalog.mistaken())
     counts["without a record"] = sum(name is None for name in records.values())
     counts["spare records"] = sum(
         len(names - {records[version_id]})
@@ -1506,18 +1579,6 @@ def verify(
     if trial & opened and all(s in opened or not catalog.find(s) for s in trial):
         catalog.pass_trial()
     return counts
-
-
-def _data_equal(store: Store, version: Version, identity: bytes | None) -> bool:
-    """Download a version's data and compare it; with the key, open it too."""
-
-    if identity is None:
-        return _intact(store, _data_name(version.id), version.facts["sha256"])
-    try:
-        _open_archived(store, version.facts, identity)
-    except (Missing, IntegrityError):
-        return False
-    return True
 
 
 def _record_equal(store: Store, version: Version, identity: bytes | None) -> bool:
@@ -1544,8 +1605,9 @@ def _open_archived(
 ) -> None:
     """Open one version's data and compare it with what is known of it.
 
-    ``IntegrityError`` means the bucket's bytes are not the ones archived. Any
-    other ``ArchiveError`` means they are, but this key does not open them.
+    ``IntegrityError`` means the bucket's bytes are not the ones archived.
+    ``Contradiction`` means they are, but the facts given are wrong. Any other
+    ``ArchiveError`` means they are, but this key does not open them.
     """
 
     tail = facts["stem"] + META_SUFFIX
@@ -1566,12 +1628,14 @@ def _open_archived(
                 raise
             seen = {}
         sha256, _ = received()
-    if sha256 != facts["sha256"] or not seen.pop(tail, None):
+    if sha256 != facts["sha256"]:
         raise IntegrityError("The stored object is not the one that was archived.")
+    if not seen.pop(tail, None):
+        raise Contradiction
     want = {r["name"]: (r["size"], r["sha256"]) for r in facts["files"]}
     known = {key: facts[key] for key in facts.keys() - {"sha256", "size"}}
     if seen != want or json.loads(kept.getvalue()) != known:
-        raise IntegrityError("The stored files differ from the catalog.")
+        raise Contradiction
 
 
 class _Kept(io.BytesIO):
@@ -1612,20 +1676,36 @@ def _facts_from_data(store: Store, version_id: str, identity: bytes) -> dict:
 
 
 def _learn(
-    store: Store, version_id: str, listing: Listing, identity: bytes
-) -> tuple[dict, str | None]:
-    """What a version is, by its record, or else by its data."""
+    store: Store,
+    version_id: str,
+    listing: Listing,
+    identity: bytes,
+    patience: Patience,
+    known: Version | None = None,
+) -> tuple[dict, str | None] | None:
+    """What a version is, by its record, or else by its data. None: no answer.
+
+    What this machine knows of it already counts as one more record. A new one's
+    records are believed only if all of them can be read and say the same.
+    """
 
     found: dict[bytes, tuple[dict, str | None]] = {}
-    for name in sorted(listing.records.get(version_id, ())):
-        with contextlib.suppress(TransferError, Unreadable):
+    if known:
+        found[_canonical(known.facts)] = known.facts, known.record
+    read, names = 0, sorted(listing.records.get(version_id, ()))
+    for name in names:
+        with patience.asking(), contextlib.suppress(Missing, Unreadable):
             facts = _read_record(store, name, identity)
-            found.setdefault(_canonical(facts), (facts, name))
-    if len(found) == 1:
+            read += 1
+            if found.get(_canonical(facts), (facts, None))[1] is None:
+                found[_canonical(facts)] = facts, name
+    if len(found) == 1 and (known or read == len(names)):
         return next(iter(found.values()))
-    # No sound record, or some that contradict each other: the data decides.
-    facts = _facts_from_data(store, version_id, identity)
-    return found.get(_canonical(facts), (facts, None))
+    # Something is missing, or doesn't agree: the data decides.
+    with patience.asking():
+        facts = _facts_from_data(store, version_id, identity)
+        return found.get(_canonical(facts), (facts, None))
+    return None
 
 
 @dataclass(frozen=True)
@@ -1634,7 +1714,7 @@ class Rebuilt:
     versions: int
     added: int
     unreadable: int  # Damaged, or not written with this key and format.
-    silent: int = 0  # Without an answer; the next rebuild asks again.
+    silent: int = 0  # Something of them gave no answer; the next one asks again.
 
 
 def rebuild_catalog(
@@ -1647,15 +1727,18 @@ def rebuild_catalog(
 
     Each one is saved as soon as it is read, so a rebuild that stops only knows
     fewer of them, and the next one goes on from there. Nothing goes up from
-    here before one has reached the end. Nothing known before is read again or
-    changed, and what is new counts as archived only once its data was
-    downloaded here. ``keep_key`` puts the key file in its place.
+    here before one has reached the end. Nothing known before is changed, and what
+    is new counts as archived only once its data was downloaded here. A record
+    that this machine hasn't seen is read, and if it shows that a known version
+    was noted wrongly, that is saved. ``keep_key`` puts the key file in its place.
     """
 
     recipient = recipient_of(identity)
     _same_bucket(store, catalog)
     named = _key_known(store, recipient)
     known = set(catalog.ids())
+    if catalog.mistaken():
+        raise Contradiction
     if known and catalog.setting("checked_recipient") != recipient:
         raise ArchiveError(
             "This machine's sessions were stored with another key. To learn this "
@@ -1664,23 +1747,37 @@ def rebuild_catalog(
     keep_key(recipient)
     catalog.set(rebuild=UNFINISHED, checked_recipient=recipient, place=store.place)
     listing = read_listing(store)
-    added = unreadable = 0
-    patience = _Patience(store)
-    for version_id in sorted(listing.ids() - known):
+    added = unreadable = silent = 0
+    patience = Patience(store)
+    for version_id in sorted(listing.ids()):
+        row = catalog.get(version_id) if version_id in known else None
+        if row and listing.records.get(version_id, set()) <= {row.record}:
+            continue
+        before, learned = patience.missed, None
         try:
-            with patience.asking():
-                facts, record = _learn(store, version_id, listing, identity)
-                catalog.add(facts, record=record)
-                added += 1
+            learned = _learn(store, version_id, listing, identity, patience, row)
         except (Missing, Unreadable):
-            unreadable += 1
+            # One with a silent record isn't lost yet. Of a known one, verify tells.
+            unreadable += row is None and patience.missed == before
+        silent += patience.missed > before
+        if row and learned is None:
+            catalog.looked(version_id, False)
+        if learned and row is None:
+            catalog.add(learned[0], record=learned[1])
+            added += 1
+        elif learned and learned[0] != row.facts:
+            catalog.set_mistaken(version_id)
+        elif learned:
+            catalog.set_record(version_id, learned[1])
     if unreadable and not (added or named or known):
         raise ArchiveError(
             "Nothing in the archive could be opened with this key. Use --key with "
             "the right one."
         )
-    catalog.set(rebuild=INCOMPLETE if patience.missed else "")
-    return Rebuilt(*catalog.held(), added, unreadable, patience.missed)
+    catalog.set(rebuild=INCOMPLETE if silent else "")
+    if catalog.mistaken():
+        raise Contradiction
+    return Rebuilt(*catalog.held(), added, unreadable, silent)
 
 
 def restore_session(
@@ -1698,6 +1795,7 @@ def restore_session(
     gone from this machine when the newest was stored.
     """
 
+    _same_bucket(store, catalog)
     versions = catalog.find(session_id)
     if not versions:
         raise ArchiveError("That session is not in the archive's catalog.")
@@ -1729,13 +1827,11 @@ def restore_session(
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             return os.fdopen(os.open(path, flags, 0o600), "wb")
 
-        try:
-            _open_archived(store, facts, identity, keep)
-        except (Missing, IntegrityError):
+        if not _look(store, catalog, versions[version - 1], identity, keep):
             more = f" Try --version {version + 1}." if version < len(versions) else ""
             raise IntegrityError(
                 f"The stored version {version} is damaged or gone.{more}"
-            ) from None
+            )
         for name, record in records.items():
             path = scratch / name
             os.chmod(path, record["mode"] & 0o777)

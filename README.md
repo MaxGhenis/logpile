@@ -429,18 +429,22 @@ has opened all that were stored, with `verify --open`. If one of them is lost
 both here and in the bucket, the owner chooses new ones with `push --new-trial`.
 
 `verify` looks at the whole list of objects, downloads what is in doubt and a
-random sample (`--all`: everything), and compares the bytes. A version that is
+random sample (`--all`: every version, but not a damaged one that a good one has
+replaced), and compares the bytes. A version that is
 damaged or gone is sent again by the next `push` if its files are still here,
 and is reported every time until a good version has the same bytes. A listing is
 never believed about something it leaves out: `verify` and `push` ask for that
-object by name. An object that gives no answer is in doubt until the next look.
+object by name. An object that gives no answer is in doubt until the next look, and the command
+that asked for it ends with exit 1.
 `verify` also checks that the bucket has the sealed key and the instructions.
 
 `rebuild` adds the sessions that this machine doesn't know yet. It can be stopped
 and run again, and it changes nothing that is known already; until one has
 finished, nothing goes up from this machine. If a record is lost
 or damaged, it reads the session itself. Nothing learned that way counts as
-archived before it was downloaded. Note how many sessions `push` says the
+archived before it was downloaded. If what this machine noted about a session
+turns out wrong, every command says so and nothing goes up: move `catalog.db`
+away and run `rebuild`, which then asks the session itself. Note how many sessions `push` says the
 archive holds: a new machine can't tell that someone removed one.
 
 Sizes, upload times and the number of sessions stay visible to the storage
