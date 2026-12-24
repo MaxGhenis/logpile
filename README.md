@@ -445,16 +445,16 @@ never affects more than one version. What the archive holds is what the bucket
 shows, and `~/.logpile-archive/catalog.db` only remembers it.
 
 The first `push` chooses up to 25 sessions and sends no others until the owner
-has opened all that were stored, with `verify --open`. If one of them is lost
-both here and in the bucket, the owner chooses new ones with `push --new-trial`.
+has opened all that were stored, with `verify --open`. If some of them can't be
+stored, the owner goes on to the next ones with `push --new-trial`.
 
 `verify` looks at the whole list of objects, downloads what is in doubt and a
 random sample (`--all`: every version, but not a damaged one that a good one has
 replaced), and compares the bytes. A version that is damaged or gone is sent
 again by the next `push` if its files are still here, and is reported every time
 until a good version has the same bytes. A listing is never believed about
-something it leaves out: `verify` asks for every such object by name, and `push`
-for those of the sessions it is about to skip. An object that gives no answer is
+something it leaves out: `verify` asks for the data of every such version by name,
+and `push` for the data and records of the sessions it is about to skip. An object that gives no answer is
 in doubt until the next look, and the command that asked for it ends with exit 1.
 `verify` also checks that the bucket has the sealed key and the instructions.
 
@@ -463,12 +463,12 @@ byte the one that the ten words opened, in `init` or `rebuild`. So a damaged key
 file is never taken for the archive's key.
 
 `rebuild` adds the sessions that this machine doesn't know yet. It can be stopped
-and run again, and it changes nothing that is known already; until one has
-finished, nothing goes up from this machine. If a record is lost or damaged, or
-two contradict each other, it reads the session itself. Nothing learned that way
-counts as archived before it was downloaded. If what this machine noted about a
-session turns out wrong, every command says so and nothing goes up: move
-`catalog.db` away and run `rebuild` again. `push` says how many sessions are noted
+and run again; until one has finished, nothing goes up from this machine. If a
+record is lost or damaged, or two contradict each other, it reads the session
+itself. Nothing learned that way counts as archived before it was downloaded. If
+what this machine noted about a session turns out wrong, `push` and `verify` say so
+and nothing goes up until `rebuild` has asked the session itself and noted what it
+says. That is the only thing that changes what is known already. `push` says how many sessions are noted
 here and how many of them the bucket lists. Write that number down: a new machine
 can't tell that someone removed one.
 

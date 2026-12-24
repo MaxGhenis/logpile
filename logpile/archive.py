@@ -122,8 +122,7 @@ class Contradiction(ArchiveError):
     def __init__(self) -> None:
         super().__init__(
             "What this machine noted about a stored session isn't what the session "
-            "itself says. Move catalog.db out of the .logpile-archive folder and run "
-            "'archive rebuild'."
+            "itself says. Run 'archive rebuild', which asks the session."
         )
 
 
@@ -734,7 +733,6 @@ def _safe_name(name: str) -> str:
     if (
         not name
         or "\0" in name
-        or "\\" in name
         or path.is_absolute()
         or path.as_posix() != name
         or any(part in ("..", ".") for part in path.parts)
@@ -812,7 +810,7 @@ _CATALOG_SQL = """
 CREATE TABLE versions (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
-    facts TEXT NOT NULL,  -- What the version's record says. Never changes.
+    facts TEXT NOT NULL,  -- What the version is, as its record says.
     record TEXT,          -- The record sent for it. NULL: send one.
     read_back TEXT        -- When its data last came back equal. NULL: look first.
 );
@@ -939,16 +937,31 @@ class Catalog:
             ).fetchone()
         )
 
-    # Rows never change. One that turns out wrong is noted, and so are its effects:
-    # nothing goes up, and only a new catalog, read from the bucket, sets it right.
+    # A row changes only to what the version's own data says. Until a rebuild has
+    # asked it, one that turned out wrong is listed here, and nothing goes up.
 
     def mistaken(self) -> list[str]:
         """The versions of which this machine noted what they themselves deny."""
 
         return json.loads(self.setting("mistaken") or "[]")
 
-    def set_mistaken(self, version_id: str) -> None:
-        self.set(mistaken=json.dumps(sorted({*self.mistaken(), version_id})))
+    def set_mistaken(self, version_id: str, wrong: bool = True) -> None:
+        others = set(self.mistaken()) - {version_id}
+        self.set(
+            mistaken=json.dumps(sorted(others | ({version_id} if wrong else set())))
+        )
+
+    def correct(self, facts: dict, record: str | None) -> None:
+        """Note what a version's data, just read, says that it is."""
+
+        self.conn.execute(
+            "UPDATE versions SET session_id = ?, facts = ?, record = ?, read_back = ? "
+            "WHERE id = ?",
+            (
+                *(facts["session_id"], _canonical(facts).decode()),
+                *(record, _now(), facts["id"]),
+            ),
+        )
 
     # The trial: a fixed list of sessions. Until the owner's key has opened all
     # of them, no other session goes up. One row, so it changes as a whole.
@@ -1398,18 +1411,24 @@ def choose_trial(
     listing: Listing,
     patience: Patience,
 ) -> list[str]:
-    """The first sessions that could go up now. Sends nothing.
+    """The next sessions that could go up now. Sends nothing.
 
-    One whose stored versions are all damaged or gone waits until the trial is
-    over, so it can't keep the next trial from being passed as well. So does one
-    of the last trial that has no good version, whatever the reason. Such
-    sessions are chosen only if there are no others.
+    The first trial begins at the start of the plan, and each new one goes on
+    after the last one's sessions, so every session has its turn. One of the last
+    trial without a good version waits, whatever the reason, so it can't hold up
+    this one as well. Such sessions are chosen only if there are no others.
     """
 
     before = set(catalog.trial() or ())
+    places = [
+        place
+        for place, unit in enumerate(selection.allowed, 1)
+        if unit.main.session_id in before
+    ]
+    start = max(places, default=0)
     chosen: list[str] = []
     waiting: list[str] = []
-    for unit in selection.allowed:
+    for unit in [*selection.allowed[start:], *selection.allowed[:start]]:
         if len(chosen) == TRIAL:
             break
         session_id = unit.main.session_id
@@ -1421,13 +1440,13 @@ def choose_trial(
             if verdict != ALLOW:
                 continue
             _check_copies(unit, members, hashes)
-        except SourceChanged:
+        except (SourceChanged, OSError):
             continue
-        stored = catalog.find(session_id)
-        good = _still_there(store, catalog, stored, listing, patience)
-        waits = not good and (stored or session_id in before)
+        waits = session_id in before and not _still_there(
+            store, catalog, catalog.find(session_id), listing, patience
+        )
         (waiting if waits else chosen).append(session_id)
-    return chosen or waiting[:TRIAL]
+    return chosen or waiting
 
 
 def push(
@@ -1741,11 +1760,13 @@ class Learned:
 
 def _learn(
     store: Store,
+    catalog: Catalog,
     version_id: str,
     listing: Listing,
     identity: bytes,
     patience: Patience,
     known: Version | None = None,
+    wrong: bool = False,
 ) -> Learned:
     """What a version is, by its record, or else by its data.
 
@@ -1753,6 +1774,7 @@ def _learn(
     records are believed only if all of them can be read and say the same. If
     they don't, the data decides. If the data can't, the first record stands
     until it can, so that the loss of the version is known and can be made good.
+    ``wrong``: its data is known to deny what this machine knows.
     """
 
     found: dict[bytes, tuple[dict, str | None]] = {}
@@ -1765,7 +1787,12 @@ def _learn(
             read += 1
             if found.get(_canonical(facts), (facts, None))[1] is None:
                 found[_canonical(facts)] = facts, name
-    if len(found) == 1 and (known or read == len(names)):
+    claims = [Version(facts, None, None) for facts, _ in found.values()]
+    if not wrong and (
+        (len(found) == 1 and (known or read == len(names)))
+        # Whichever is right, nothing is lost, and the data couldn't tell before.
+        or (known and not known.read_back and all(_settled(catalog, c) for c in claims))
+    ):
         return Learned(*next(iter(found.values())))
     lost = False
     with patience.asking():
@@ -1802,19 +1829,17 @@ def rebuild_catalog(
 
     Each one is saved as soon as it is read, so a rebuild that stops only knows
     fewer of them, and the next one goes on from there. Nothing goes up from
-    here before one has reached the end. Nothing known before is changed, and what
-    is new counts as archived only once its data was downloaded here. A record
-    that this machine hasn't seen is read, and if it shows that a known version
-    was noted wrongly, that is saved. ``keep_key`` puts the key file in its place
-    and returns its hash. ``patience`` has counted what gave no answer before.
+    here before one has reached the end. What is new counts as archived only once
+    its data was downloaded here. A known version is looked at if there is a
+    record that this machine hasn't seen, or if it was noted wrongly, and is
+    changed only to what its own data says. ``keep_key`` puts the key file in its
+    place and returns its hash. ``patience`` has counted what gave no answer before.
     """
 
     recipient = recipient_of(identity)
     _same_bucket(store, catalog)
     named = _key_known(store, recipient)
     known = set(catalog.ids())
-    if catalog.mistaken():
-        raise Contradiction
     if known and catalog.setting("checked_recipient") != recipient:
         raise ArchiveError(
             "This machine's sessions were stored with another key. To learn this "
@@ -1830,35 +1855,39 @@ def rebuild_catalog(
     patience = patience or Patience(store)
     added = unreadable = 0
     silent = patience.missed
-    for version_id in sorted(listing.ids()):
+    mistaken = set(catalog.mistaken())
+    for version_id in sorted(listing.ids() | mistaken):
         row = catalog.get(version_id) if version_id in known else None
-        if row and (
-            listing.records.get(version_id, set()) <= {row.record}
-            or (not row.read_back and _settled(catalog, row))
-        ):
-            continue  # Nothing new, or not worth another look.
+        wrong = version_id in mistaken
+        unseen = listing.records.get(version_id, set()) - {row and row.record}
+        if row and not (wrong or unseen):
+            continue
         before = patience.missed
-        learned = _learn(store, version_id, listing, identity, patience, row)
+        learned = _learn(
+            *(store, catalog, version_id, listing, identity, patience),
+            row,
+            wrong,
+        )
         # One with a silent record isn't lost yet.
         unreadable += learned.lost and patience.missed == before
         silent += patience.missed > before
         if row is None and learned.facts:
             catalog.add(learned.facts, record=learned.record)
             added += 1
-        elif row and learned.facts != row.facts:
-            catalog.set_mistaken(version_id)
+        elif row and learned.sound:
+            catalog.correct(learned.facts, learned.record)
         elif row:
             catalog.set_record(version_id, learned.record)
             if learned.asked:
-                catalog.looked(version_id, learned.sound)
+                catalog.looked(version_id, False)
+        if wrong:
+            catalog.set_mistaken(version_id, False)  # Right now, or in doubt.
     if unreadable and not (added or named or known):
         raise ArchiveError(
             "Nothing in the archive could be opened with this key. Use --key with "
             "the right one."
         )
     catalog.set(rebuild=INCOMPLETE if silent else "")
-    if catalog.mistaken():
-        raise Contradiction
     return Rebuilt(*catalog.held(), added, unreadable, silent)
 
 

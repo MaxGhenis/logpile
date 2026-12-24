@@ -565,24 +565,23 @@ def test_what_was_noted_wrongly_is_found_out_and_said(world, tmp_path, told_by, 
         assert world.rebuild("new.db") == archive.Rebuilt(1, 1, 1, 0)
     noted = world.catalog.find(session_id)[0].facts
     assert noted != version.facts
-    if told_by == "rebuild":
-        with pytest.raises(archive.Contradiction):
-            world.rebuild("new.db")
-    elif "sha256" in wrong:
-        return  # Taken for damage; a push or the next rebuild sorts that out.
-    elif told_by == "restore":
-        with pytest.raises(archive.Contradiction):
+    if told_by == "restore":  # A wrong hash is taken for damage.
+        with pytest.raises(
+            IntegrityError if "sha256" in wrong else archive.Contradiction
+        ):
             world.restore(session_id, dest=tmp_path / "out")
-    else:
-        assert _bad(world.verify(key=True)) == {archive.MISTAKEN}
-    # It is kept, everything says so from now on, and what was noted stays.
-    for look in (world.push, lambda: world.rebuild("new.db")):
-        with pytest.raises(archive.Contradiction, match="Move catalog.db"):
-            look()
-    assert archive.MISTAKEN in _bad(world.verify())
-    assert world.catalog.find(session_id)[0].facts == noted
-    # A new catalog sees both records and asks the session itself.
-    assert world.rebuild("newer.db") == archive.Rebuilt(1, 1, 1, 0)
+    elif told_by == "verify":
+        reason = archive.DAMAGED if "sha256" in wrong else archive.MISTAKEN
+        assert _bad(world.verify(key=True)) == {reason}
+    if told_by != "rebuild" and "sha256" not in wrong:
+        # It is kept, everything says so from now on, and what was noted stays.
+        with pytest.raises(archive.Contradiction, match="Run 'archive rebuild'"):
+            world.push()
+        assert archive.MISTAKEN in _bad(world.verify())
+        assert world.catalog.find(session_id)[0].facts == noted
+    # A rebuild asks the session itself, and that counts.
+    assert world.rebuild("new.db") == archive.Rebuilt(1, 1, 0, 0)
+    assert not world.catalog.mistaken()
     assert world.catalog.find(session_id)[0].facts == version.facts
     world.restore(session_id, dest=tmp_path / "out")
     assert not _bad(world.verify(key=True))
@@ -646,16 +645,75 @@ def test_a_new_machine_makes_good_what_no_record_agrees_on(world, fate):
                 assert world.rebuild("new.db").clean
                 assert world.push().clean
             return
-    # Now it answers, and shows whether the record that was believed is wrong.
-    if world.catalog.get(version.id).facts == version.facts:
-        assert world.rebuild("new.db").clean
-    else:
-        with pytest.raises(archive.Contradiction, match="Move catalog.db"):
-            world.rebuild("new.db")
-        assert world.rebuild("newer.db").clean
+    # Now it answers, and tells what it is.
+    assert world.rebuild("new.db").clean
     assert world.catalog.get(version.id).facts == version.facts
     assert world.push().counts == {"already archived": 1}
     assert not _bad(world.verify(key=True))
+
+
+@pytest.mark.parametrize("again", ["answers", "is damaged", "is whole again"])
+def test_a_session_is_never_hidden_by_a_wrong_record(world, tmp_path, again):
+    """It names the files of another session, which are stored here as well."""
+
+    here, _ = world.add(text="here")
+    away, path = world.add(text="away")
+    world.push()
+    ours, version = (world.catalog.find(i)[0] for i in (here, away))
+    names = ("session_id", "files", "stem", "source_path")
+    while True:  # Until the wrong one comes first.
+        _plant(world, version, **{key: ours.facts[key] for key in names})
+        records = sorted(n for n in world.record_objects() if version.id in n)
+        if records[0] != version.record:
+            break
+        wrong = next(n for n in records if n != version.record)
+        del world.store.objects[wrong]
+    path.unlink()
+    for name in list(world.store.objects):  # The one that is here must go up again.
+        if ours.id in name:
+            del world.store.objects[name]
+    data = archive._data_name(version.id)
+    whole = world.store.objects[data]
+    with pytest.MonkeyPatch.context() as patch:
+        if again == "answers":
+            _silent(world, patch, {data})
+        else:
+            world.store.objects[data] = whole[:-1]
+        assert not world.rebuild("new.db").clean
+        world.push()
+    if again == "is damaged":
+        # What was lost can't be told, so each rebuild says that something was.
+        for _ in range(2):
+            assert world.rebuild("new.db").unreadable == 1
+        return
+    world.store.objects[data] = whole
+    assert world.rebuild("new.db").clean
+    world.restore(away, dest=tmp_path / "out")
+    assert not _bad(world.verify(key=True))
+
+
+@pytest.mark.parametrize("wrong", ["source", "size"])
+def test_a_wrong_record_that_is_left_alone_leads_nobody_in_a_circle(world, wrong):
+    world.add()
+    world.push()
+    (version,) = map(world.catalog.get, world.catalog.ids())
+    _plant(
+        world,
+        version,
+        **{wrong: "x" if wrong == "source" else version.facts[wrong] + 1},
+    )
+    del world.store.objects[version.record]
+    assert world.rebuild("new.db").clean
+    assert _bad(world.verify(key=True)) == {archive.MISTAKEN}
+    with pytest.raises(archive.Contradiction, match="Run 'archive rebuild'"):
+        world.push()
+    assert world.rebuild("new.db").clean
+    assert world.catalog.get(version.id).facts == version.facts
+    world.add(text="new")
+    assert world.push().counts == {"already archived": 1, "uploaded": 1}
+    assert not _bad(world.verify(key=True))
+    # A right record is there now, so a new machine learns it at once.
+    assert world.rebuild("newer.db").clean and not _bad(world.verify(key=True))
 
 
 def test_a_loss_that_no_record_explains_stays_reported(world):
@@ -1086,6 +1144,14 @@ def test_restore_never_follows_a_link(world, tmp_path, link):
         world.restore(session_id, **over)
     assert snapshot(tmp_path) == before
     assert not list(tmp_path.glob("outside/*"))
+
+
+def test_a_backslash_in_a_name_comes_back(world, tmp_path):
+    session_id, path = world.add(side=[("tool-results/a\\b.txt", b"x")])
+    assert world.push().counts == {"uploaded": 1}
+    before = snapshot(path.with_suffix(""))
+    world.restore(session_id, dest=tmp_path / "out")
+    assert snapshot(tmp_path / "out" / session_id) == before
 
 
 @pytest.mark.parametrize("name", ["../x", "/tmp/x", "a/../../x", "a//b", "./x", ""])
@@ -1933,18 +1999,12 @@ def _live_through(root, steps, ending):
             elif step == "contradict":
                 contradict(number)
             elif step in ("rebuild", "new machine"):
-                if turn >= len(steps):
-                    with mac.opened() as catalog, contextlib.suppress(ArchiveError):
-                        archive.rebuild_catalog(store, catalog, b"made-up")
-                        assert not catalog.mistaken()
-                    with mac.opened() as catalog:
-                        if catalog.mistaken():
-                            step = "new machine"  # As the message says.
                 if step == "new machine":
                     mac = machine()
                     (knew, trial), store.noticed = mac.knows(), mac.noticed
                 with mac.opened() as catalog:
                     found = archive.rebuild_catalog(store, catalog, b"made-up")
+                    assert not catalog.mistaken()
                 clean = found.clean
                 if clean:
                     now, _ = mac.knows()
@@ -1981,11 +2041,15 @@ def _live_through(root, steps, ending):
         if not step.startswith("lie: "):
             store.lie = None
 
-        # What a machine knew of a version never goes away and never changes.
+        # What a machine knew of a version never goes away, and changes only when a
+        # rebuild asked the version itself.
         knows, trial_now = mac.knows()
         if step.endswith("push") or step == "new trial":
             truth.update((key, knows[key].facts) for key in knows.keys() - knew.keys())
-        assert all(knows[key].facts == knew[key].facts for key in knew)
+        for key in knew:
+            if knows[key].facts != knew[key].facts:
+                assert step == "rebuild"
+                assert knows[key].facts == truth.get(key, knows[key].facts)
         # Until the trial is passed, only its own sessions are sent.
         new = {knows[key].facts["session_id"] for key in knows.keys() - knew.keys()}
         if trial_now and step not in ("rebuild", "new machine"):
@@ -2620,8 +2684,8 @@ def test_a_trial_that_cannot_be_passed_has_one_way_out(world, owner, monkeypatch
     assert world.catalog.trial() == first
     monkeypatch.setattr(archive_cli, "_owner_only", lambda: None)
     owner("push", "--new-trial")
-    assert len(world.catalog.trial()) == 2 and world.catalog.trial() != first
-    assert set(world.catalog.trial()) & set(first)  # In the plan's order.
+    assert len(world.catalog.trial()) == 2  # The plan goes on after the first ones.
+    assert not set(world.catalog.trial()) & set(first)
     checked = owner("verify", "--open")
     assert "trial is passed" in checked.output and checked.exit_code == 1
     assert archive.DAMAGED in checked.output  # Still lost, and still said.
@@ -2853,7 +2917,7 @@ def test_a_new_trial_leaves_out_what_the_last_one_lost(world, owner):
     assert lost in first and lost not in second and len(second) == 2
     assert owner("verify", "--open").exit_code == 1  # The lost one is reported,
     assert world.catalog.trial() == []  # but the new trial is passed.
-    assert "uploaded: 2" in owner("push").output
+    assert "uploaded: 1" in owner("push").output
     assert owner("verify", "--open").exit_code == 0
 
 
@@ -2927,6 +2991,50 @@ def test_stale_copies_never_fill_a_trial(world, owner, tmp_path):
         path.rename(copy)
     result = owner("push")
     assert result.exit_code == 0 and "uploaded: 1" in result.output
+    assert "trial is passed" in owner("verify", "--open").output
+
+
+def test_a_file_that_cannot_be_read_keeps_no_other_session_here(
+    world, owner, monkeypatch
+):
+    ids = [world.add(text=str(index))[0] for index in range(3)]
+    real = archive.scan
+
+    def scan(rules, excluded, name, reader):
+        if name == f"{ids[0]}.jsonl":
+            raise OSError("input/output error")
+        return real(rules, excluded, name, reader)
+
+    monkeypatch.setattr(archive, "scan", scan)
+    result = owner("push")
+    assert result.exit_code == 0 and "uploaded: 2" in result.output, result.output
+    assert set(world.catalog.trial()) == set(ids[1:])
+
+
+def test_every_session_has_its_turn_in_a_trial(world, owner, monkeypatch):
+    """Two trials' worth never goes up, one was damaged, and one is good."""
+
+    ids = [world.add(text=str(index))[0] for index in range(6)]
+    order = [unit.main.session_id for unit in world.choose().allowed]
+    world.catalog.start_trial([order[4]])
+    owner("push")
+    name = world.session_objects()[0]
+    world.store.objects[name] = b"damaged"
+    world.catalog.conn.execute("DELETE FROM settings WHERE key = 'trial'")
+    real = archive.upload_session
+
+    def upload(store, catalog, unit, *rest):
+        if unit.main.session_id in order[:4]:
+            raise OSError("never works")
+        return real(store, catalog, unit, *rest)
+
+    monkeypatch.setattr(archive, "upload_session", upload)
+    assert sorted(ids) == sorted(order)
+    assert owner("push").exit_code == 1
+    for turn in (order[2:4], order[4:6]):
+        result = owner("push", "--new-trial")
+        assert world.catalog.trial() == turn
+    assert result.exit_code == 0 and "uploaded: 2" in result.output
     assert "trial is passed" in owner("verify", "--open").output
 
 
@@ -3039,11 +3147,14 @@ def test_a_wrong_note_is_said_by_every_command(world, owner, tmp_path):
     ids = [world.add(text=str(index))[0] for index in range(2)]
     owner("push")
     world.catalog.set_mistaken(world.catalog.find(ids[0])[0].id)
-    for command in (("push",), ("verify",), ("rebuild",)):
-        result = owner(*command)
-        assert result.exit_code == 1 and "Move catalog.db" in result.output
+    for command in ("push", "verify"):
+        result = owner(command)
+        assert result.exit_code == 1 and "Run 'archive rebuild'" in result.output
     result = owner("restore", ids[1], "--to", str(tmp_path / "out"))
-    assert result.exit_code == 0 and "Move catalog.db" in result.output
+    assert result.exit_code == 0 and "Run 'archive rebuild'" in result.output
+    for command in ("rebuild", "push", "verify"):
+        result = owner(command)
+        assert result.exit_code == 0 and "itself says" not in result.output
 
 
 def test_nothing_is_written_to_the_wrong_bucket(world, owner):
