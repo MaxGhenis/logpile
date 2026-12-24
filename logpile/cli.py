@@ -788,6 +788,11 @@ _BUDGET = _BudgetSeconds()
     show_default=True,
     help="Index exact JSONL chunks in cloud mode.",
 )
+@click.option(
+    "--readable",
+    is_flag=True,
+    help="Owner: yes, upload transcripts as readable text (cloud or both).",
+)
 @click.option("--username", default=None, help="Override system username")
 @click.option("--machine", default=None, help="Override machine/hostname")
 @click.option(
@@ -836,6 +841,7 @@ def sync(
     access_key_id,
     secret_access_key,
     index_text,
+    readable,
     username,
     machine,
     budget_seconds,
@@ -845,6 +851,16 @@ def sync(
     verbose,
 ):
     """Index local sessions, upload raw logs to cloud storage, or both."""
+    if backend in {"cloud", "both"}:
+        from .backup import check_readable_upload
+
+        try:
+            check_readable_upload(
+                readable, Path.home(), Path(db)
+            )  # Before anything starts.
+        except (RuntimeError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
     if backend in {"local", "both"}:
         from dataclasses import replace
 
@@ -913,6 +929,7 @@ def sync(
             db_path=Path(db),
             shared_dir=Path(shared),
             index_text=index_text,
+            readable=readable,
         )
         plan = result["plan"]
         click.echo(
@@ -1664,7 +1681,7 @@ def backup_schema():
 
 
 @backup_group.command("plan")
-@click.option("--home", default=str(Path.home()), show_default=True)
+@click.option("--home", default=lambda: str(Path.home()), show_default="yours")
 @click.option("--db", default=str(DEFAULT_DB), show_default=True)
 @click.option("--shared", default=str(DEFAULT_SHARED), show_default=True)
 @click.option("--include-codex-db/--no-codex-db", default=True, show_default=True)
@@ -1676,13 +1693,17 @@ def backup_plan(home, db, shared, include_codex_db, limit, json_output):
     """Show the raw local log files that would be backed up."""
     from .backup import format_bytes, plan_backup, plan_to_dict
 
-    plan = plan_backup(
-        home=Path(home),
-        db_path=Path(db),
-        shared_dir=Path(shared),
-        include_codex_db=include_codex_db,
-        limit=limit,
-    )
+    try:
+        plan = plan_backup(
+            home=Path(home),
+            db_path=Path(db),
+            shared_dir=Path(shared),
+            include_codex_db=include_codex_db,
+            limit=limit,
+        )
+    except (RuntimeError, ValueError) as exc:
+        click.echo(str(exc), err=True)
+        raise SystemExit(1)
     if json_output:
         click.echo(json.dumps(plan_to_dict(plan)))
         return
@@ -1695,7 +1716,7 @@ def backup_plan(home, db, shared, include_codex_db, limit, json_output):
 
 
 @backup_group.command("push")
-@click.option("--home", default=str(Path.home()), show_default=True)
+@click.option("--home", default=lambda: str(Path.home()), show_default="yours")
 @click.option("--db", default=str(DEFAULT_DB), show_default=True)
 @click.option("--shared", default=str(DEFAULT_SHARED), show_default=True)
 @click.option(
@@ -1738,6 +1759,11 @@ def backup_plan(home, db, shared, include_codex_db, limit, json_output):
     is_flag=True,
     help="Skip creating the FTS index until a later backup search-index run.",
 )
+@click.option(
+    "--readable",
+    is_flag=True,
+    help="Owner: yes, upload transcripts as readable text.",
+)
 @click.option("--limit", default=None, type=int, help="Only process the first N files.")
 @click.option(
     "--dry-run", is_flag=True, help="Plan only; do not connect to cloud services."
@@ -1760,12 +1786,14 @@ def backup_push(
     index_text,
     missing_only,
     defer_search_index,
+    readable,
     limit,
     dry_run,
     json_output,
 ):
-    """Upload immutable raw logs and index exact text chunks."""
+    """Upload immutable raw logs as readable text and index exact text chunks."""
     from .backup import (
+        check_readable_upload,
         format_bytes,
         plan_backup,
         plan_to_dict,
@@ -1773,14 +1801,22 @@ def backup_push(
         r2_config_from_env,
     )
 
+    try:
+        if not dry_run:
+            check_readable_upload(readable, Path(home), Path(db))
+        else:
+            plan = plan_backup(
+                home=Path(home),
+                db_path=Path(db),
+                shared_dir=Path(shared),
+                include_codex_db=include_codex_db,
+                limit=limit,
+            )
+    except (RuntimeError, ValueError) as exc:
+        click.echo(str(exc), err=True)
+        raise SystemExit(1)
+
     if dry_run:
-        plan = plan_backup(
-            home=Path(home),
-            db_path=Path(db),
-            shared_dir=Path(shared),
-            include_codex_db=include_codex_db,
-            limit=limit,
-        )
         payload = {
             "plan": plan_to_dict(plan),
             "uploaded": 0,
@@ -1819,6 +1855,7 @@ def backup_push(
             index_text=index_text,
             missing_only=missing_only,
             create_search_index=not defer_search_index,
+            readable=readable,
         )
     except (RuntimeError, ValueError) as exc:
         click.echo(str(exc), err=True)

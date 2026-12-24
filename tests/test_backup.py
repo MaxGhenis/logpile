@@ -723,6 +723,7 @@ class BackupTests(unittest.TestCase):
                         bucket="logpile-raw",
                         endpoint_url="https://example.r2.cloudflarestorage.com",
                     ),
+                    readable=True,
                 )
         finally:
             backup.S3ObjectStore = original_store
