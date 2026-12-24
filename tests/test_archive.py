@@ -3260,7 +3260,7 @@ def test_a_session_that_blocked_a_trial_does_not_block_the_next(
         world.add(text=str(index))
     owner("push")
     first = world.catalog.trial()
-    name = world.session_objects()[0]
+    name = archive._data_name(world.catalog.find(first[0])[0].id)
     world.store.objects[name] = b"damaged"
     lost = world.catalog.get(name.split("/")[-2]).facts["session_id"]
     real = archive.upload_session
