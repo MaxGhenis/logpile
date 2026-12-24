@@ -858,14 +858,14 @@ class VisibilityArtifactTests(unittest.TestCase):
             sources = [source.with_name(f"session-{n}.jsonl") for n in range(1, 7)]
             for path in sources:
                 _write_session(path, "a transcript that does not clone")
-            size, floor = sources[0].stat().st_size, 10_000
+            size = sources[0].stat().st_size
 
-            def usage(_path):
-                copied = sum(p.stat().st_size for p in shared.rglob("*.jsonl"))
-                free = floor + 3 * size - 1 - copied
-                return namedtuple("usage", "total used free")(free, 0, free)
+            def run(floor: int, room: int) -> tuple[sync.SyncResult, int]:
+                def usage(_path):
+                    copied = sum(p.stat().st_size for p in shared.rglob("*.jsonl"))
+                    free = floor + room - copied
+                    return namedtuple("usage", "total used free")(free, 0, free)
 
-            def run() -> tuple[sync.SyncResult, int]:
                 real = diskguard.check_disk_space
                 with (
                     mock.patch(
@@ -893,11 +893,14 @@ class VisibilityArtifactTests(unittest.TestCase):
                     )
                 return result, len(list(shared.rglob("*.jsonl")))
 
-            result, copies = run()
+            result, copies = run(floor=10_000, room=3 * size - 1)
             self.assertEqual(result.status, sync.SyncStatus.PARTIAL)
             self.assertIn("below", result.reason)
             # The third copy passes the floor by one byte, and is the last.
             self.assertEqual(copies, 3)
+            # With a floor of 0 nothing would end a sync, so its plan has to fit.
+            with self.assertRaises(StorageSafetyError):
+                run(floor=0, room=5 * size)
             # Outside a sync, a copy tells nobody.
             self.assertIsNone(sync._AFTER_FULL_COPY.get()())
 

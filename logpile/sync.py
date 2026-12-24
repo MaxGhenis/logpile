@@ -3044,7 +3044,8 @@ def _sync_sessions(
                 shared_dir=shared_dir,
                 existing=existing,
                 patterns=patterns,
-                disk_guarded=limits.disk.enabled,
+                # A floor of nothing would let failing clones fill the disk.
+                disk_guarded=limits.disk.enabled and limits.disk.min_free_bytes > 0,
             )
         )
         processed_count = 0
