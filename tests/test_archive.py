@@ -3287,6 +3287,8 @@ def test_a_wrong_note_is_said_by_every_command(world, owner, tmp_path):
         result = owner(command)
         assert result.exit_code == exit_code
         assert "Run 'archive rebuild'" in result.output
+        if command == "push":  # It counts for nothing, so its session goes up again.
+            assert "uploaded: 1" in result.output.splitlines()
     result = owner("restore", ids[1], "--to", str(tmp_path / "out"))
     assert result.exit_code == 0 and "Run 'archive rebuild'" in result.output
     for command in ("rebuild", "push", "verify"):
