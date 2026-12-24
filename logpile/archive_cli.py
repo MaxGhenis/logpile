@@ -48,13 +48,17 @@ recovery/ and one object from sessions/ in it, open Terminal there, then run
     age -d -i KEYFILE.age OBJECT | zstd -d --long=27 | tar -xkpf -
 
 It must ask for the ten words. If it does not, stop: that is not your key file.
-Each folder under sessions/ holds one session. "data" is the session itself.
-"record-..." is small and says which session it is, so open the records first,
-with the same command. That gives record.json. Put the session's .jsonl file back
-where "source_path" in record.json says. If your home folder has another path now,
-change the start of it: "home" in record.json is the old home folder, so
+Each folder under sessions/ holds one stored version of a session. "data" is the
+session itself. "record-..." is small and says which session it is, so open the
+records first, with the same command. Each gives a record.json. If several have the
+same "session_id", take the one with the latest "archived_at".
+
+Then open its "data" the same way, and put the session's .jsonl file back where
+"source_path" in record.json says. If your home folder has another path now, change
+the start of it: "home" in record.json is the old home folder, so
 /Users/old/.claude/... becomes /Users/new/.claude/... The folder of the same name
 goes beside that file.
+
 Several .age files with the same start hold the same key; any one that opens will do.
 The file SESSION.logpile-archive.json lists the SHA-256 of every other file.
 
