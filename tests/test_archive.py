@@ -764,8 +764,9 @@ def test_a_wrong_note_stays_marked_until_the_session_has_answered(world, owner, 
     _plant(world, version, **{key: ours.facts[key] for key in names})
     del world.store.objects[version.record]
     path.unlink()
-    world.rebuild("catalog.db")  # Knows it rightly, so forget all of it.
-    world.catalog.conn.execute("DELETE FROM versions")
+    with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+        conn.execute("DELETE FROM sessions WHERE session_id = ?", (away,))
+    world.catalog.conn.execute("DELETE FROM versions")  # As on a new machine.
     assert owner("rebuild").exit_code == 0
     assert archive.MISTAKEN in owner("verify", "--open", "--all").output
     data = archive._data_name(version.id)
@@ -781,7 +782,8 @@ def test_a_wrong_note_stays_marked_until_the_session_has_answered(world, owner, 
             assert owner("rebuild").exit_code == 1
             # What is here goes up all the same, and the note is not forgotten.
             result = owner("push")
-            assert result.exit_code == 0 and "Run 'archive rebuild'" in result.output
+            assert result.exit_code == 0, result.output
+            assert "Run 'archive rebuild'" in result.output
             result = owner("verify", "--all")
             assert result.exit_code == 1 and archive.MISTAKEN in result.output
     world.store.objects[data] = whole
@@ -1690,7 +1692,7 @@ def test_a_check_is_not_red_for_good_when_nothing_is_lost(world, tmp_path):
 
 
 def test_a_check_with_nothing_to_check_says_so(world):
-    with pytest.raises(ArchiveError, match="nothing was checked"):
+    with pytest.raises(ArchiveError, match="knows no stored session"):
         world.verify()
 
 
