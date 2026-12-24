@@ -15,7 +15,9 @@ its orphan heal, and the deadline.
 
 import contextlib
 import hashlib
+import io
 import json
+import os
 import sqlite3
 import tempfile
 import time
@@ -24,10 +26,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from click.testing import CliRunner
 from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
 
 from logpile import search
+from logpile.cli import cli
 from logpile.db import (
     SEARCH_INDEX_VERSION,
     get_db,
@@ -46,6 +50,7 @@ from logpile.search import (
     search_sessions,
     update_session_search_index,
 )
+from logpile.sync import sync_sessions
 from logpile.transcript_io import scan_transcript
 
 VOCABULARY = ["alpha", "bravo", "charlie", "delta", "echo", "needle"]
@@ -1576,6 +1581,207 @@ class SearchBackfillTests(unittest.TestCase):
         self.assertEqual(search_sessions(self.conn, "wrong"), [])
         self.assertTrue(search_sessions(self.conn, "redacted needle"))
 
+    def test_a_file_may_move_only_once_its_very_bytes_were_indexed(self):
+        def answers(*names):
+            self.conn.commit()
+            here = list(self.root.rglob("*.jsonl"))
+            return dict(search.may_move_files(self.conn, names, here))
+
+        names = (
+            *("fine", "grown", "gone", "public", "short", "alone", "shut"),
+            *("copied", "older copy", "linked", "hard link", "torn", "side"),
+        )
+        paths = {name: self._session(name, f"{name} needle") for name in names}
+        # A side chain in a file of its own has an id from inside the file.
+        paths["side"] = paths["side"].rename(self.root / "another name.jsonl")
+        self.conn.execute(
+            "UPDATE sessions SET source_path = ? WHERE session_id = 'side'",
+            (str(paths["side"]),),
+        )
+        # Two sessions with one file, of which one was never recorded as it is.
+        shared = self.root / "shared"
+        for name in ("alone", "twin", "other"):
+            (shared / name).mkdir(parents=True)
+            copy = shared / name / f"{name}.jsonl"
+            copy.write_bytes(paths["alone"].read_bytes())
+            if name != "alone":
+                _insert_session(self.conn, name, path=copy)
+        self.conn.execute(
+            "UPDATE sessions SET shared_path = ? WHERE session_id IN ('alone', 'other')",
+            (str(paths["alone"]),),
+        )
+        _set_revision(self.conn, "twin", scan_transcript(copy))
+        # A last line without its end is indexed all the same.
+        paths["torn"].write_bytes(paths["torn"].read_bytes() + b'{"type": "x"}')
+        _set_revision(self.conn, "torn", scan_transcript(paths["torn"]))
+        set_meta(self.conn, "search_text_rechecked", None)
+        with self.assertRaisesRegex(ValueError, "not been upgraded"):
+            answers("fine")
+        migrate_db(self.conn)
+        self.assertEqual(answers("fine"), {"fine": search._UNCONFIRMED})
+        backfill_search_index(self.conn)
+        good = ("fine", "copied", "torn", "older copy", "linked")
+        self.assertEqual(answers(*good), dict.fromkeys(good))
+
+        with paths["grown"].open("ab") as handle:
+            handle.write(_line(_user("not recorded yet")))
+        paths["gone"].unlink()
+        self.conn.execute(
+            "UPDATE sessions SET visibility = 'public' WHERE session_id = 'public'"
+        )
+        self.conn.execute(
+            "UPDATE sessions SET file_hash = substr(file_hash, 1, 16) "
+            "WHERE session_id = 'short'"
+        )
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "copied.jsonl").write_bytes(paths["copied"].read_bytes())
+        (elsewhere / "older copy.jsonl").write_bytes(_line(_user("older")))
+        (elsewhere / "a name.jsonl").symlink_to(paths["linked"])
+        (elsewhere / "b name").hardlink_to(paths["hard link"])
+        self.conn.commit()
+        paths["shut"].chmod(0)
+        found = answers(*names, "twin", "nobody")
+        paths["shut"].chmod(0o600)
+        self.assertEqual(list(found), [*names, "twin", "nobody"])
+        for name, reason in {
+            "grown": "its file has other bytes",
+            "gone": "no file here",
+            "public": "public",
+            "short": "no full hash",
+            "alone": "shares its file",
+            "shut": "can't be read",
+            "older copy": "another file with its id",
+            "linked": "a link leads",
+            "hard link": "a link leads",
+            "nobody": "not in the index",
+            "side": "its id isn't its file's name",
+        }.items():
+            self.assertIn(reason, found.pop(name) or "yes", name)
+        self.assertEqual(found, dict.fromkeys(("fine", "copied", "torn", "twin")))
+
+        # What an older Logpile indexed counts for nothing until it was compared.
+        self._as_an_older_logpile_left_it("fine", "gone")
+        self.assertEqual(
+            answers("fine", "gone"),
+            {
+                "fine": search._UNCONFIRMED,
+                "gone": f"no file here; {search._UNCONFIRMED}",
+            },
+        )
+
+    def test_text_that_an_older_logpile_wrote_afterwards_is_not_trusted(self):
+        """It may index an older copy of a file under the newer one's hash."""
+        path = self._session("a", "first")
+        older = scan_transcript(path)
+        with path.open("ab") as handle:
+            handle.write(_line(_user("second")))
+        _set_revision(self.conn, "a", scan_transcript(path))
+        backfill_search_index(self.conn)
+        self.assertEqual(
+            dict(search.may_move_files(self.conn, ["a"], [path])), {"a": None}
+        )
+        self.conn.execute(
+            "UPDATE session_search_state SET transcript_offset = ?, "
+            "transcript_prefix_sha256 = ?",
+            (older.line_end, older.line_end_sha256),
+        )
+        self.conn.commit()
+        self.assertEqual(
+            dict(search.may_move_files(self.conn, ["a"], [path])),
+            {"a": search._UNCONFIRMED},
+        )
+
+    def test_after_a_yes_a_whole_sync_keeps_the_text(self):
+        """A sync that finds a file gone takes another one with the same id."""
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, db = (Path(td) / name for name in ("home", "shared", "x.db"))
+            projects = home / ".claude" / "projects"
+            older, newer = (projects / name / "s1.jsonl" for name in "AB")
+            for path, texts in ((older, ["apple"]), (newer, ["apple", "newerword"])):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"".join(_line(_user(text)) for text in texts))
+            os.utime(older, (1_700_000_000, 1_700_000_000))
+
+            def sync():
+                with contextlib.redirect_stderr(io.StringIO()):
+                    sync_sessions(shared, db, "alice", "machine-1", home)
+
+            def ask():
+                with mock.patch.object(Path, "home", return_value=home):
+                    return CliRunner().invoke(cli, ["may-move", "s1", "--db", str(db)])
+
+            sync()
+            self.assertIn("another file with its id", ask().output)
+            older.write_bytes(newer.read_bytes())
+            os.utime(older, (1_700_000_000, 1_700_000_000))
+            self.assertEqual((ask().output, ask().exit_code), ("s1\tyes\n", 0))
+            # In a folder that can't be listed there may be another copy.
+            (projects / "C").mkdir(mode=0)
+            self.assertEqual(ask().exit_code, 1)
+            self.assertNotIn("yes", ask().output)
+            self.assertNotIn(str(home), ask().output)
+            (projects / "C").rmdir()
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                (copy,) = conn.execute("SELECT shared_path FROM sessions").fetchone()
+            for leaves in ([newer, Path(copy)], [older]):
+                for path in leaves:
+                    path.unlink()
+                for _ in range(2):
+                    sync()
+                with contextlib.closing(sqlite3.connect(db)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    self.assertTrue(search_sessions(conn, "newerword"))
+
+    def test_the_command_says_yes_or_no_and_changes_nothing(self):
+        self._session("one", "one needle")
+        self._session("two", "two needle")
+        backfill_search_index(self.conn)
+        (self.root / "two.jsonl").write_bytes(_line(_user("another")))
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "a #1.db"
+            with contextlib.closing(sqlite3.connect(db)) as copy:
+                self.conn.commit()
+                self.conn.backup(copy)
+            before = db.read_bytes()
+
+            def ask(*args, **options):
+                with mock.patch.object(Path, "home", return_value=Path(td)):
+                    return CliRunner().invoke(
+                        cli, ["may-move", *args, "--db", str(db)], **options
+                    )
+
+            yes = ask("one")
+            self.assertEqual((yes.exit_code, yes.output), (0, "one\tyes\n"))
+            both = ask("-", input="one\ntwo\n")
+            self.assertEqual(both.exit_code, 1)
+            self.assertEqual(both.output.splitlines()[0], "one\tyes")
+            self.assertTrue(both.output.splitlines()[1].startswith("two\tno\tits file"))
+            self.assertEqual(db.read_bytes(), before)
+            self.assertNotIn("needle", both.output)
+            # An empty variable in a script must never look like a yes.
+            for args, given in (
+                ([""], None),
+                (["-"], ""),
+                (["-"], "one\n\ntwo\n"),
+                (["one\tyes"], None),
+                ([" "], None),
+            ):
+                odd = ask(*args, input=given)
+                self.assertEqual(odd.exit_code, 2, args)
+                self.assertNotIn("yes\n", odd.output)
+            self.assertEqual(ask("one", "").exit_code, 2)
+            with contextlib.closing(sqlite3.connect(db)) as copy:
+                copy.execute(
+                    "DELETE FROM logpile_meta WHERE key = 'search_text_rechecked'"
+                )
+                copy.commit()
+            refused = ask("one")
+            self.assertEqual(refused.exit_code, 1)
+            self.assertNotIn("yes", refused.output)
+            self.assertEqual(ask("one", "--db", f"{db}.none").exit_code, 1)
+            self.assertFalse(Path(f"{db}.none").exists())
+
     def test_a_session_made_public_just_before_its_turn_stops_nothing(self):
         for name in ("a", "b"):
             self._session(name, f"{name} needle").unlink()
@@ -1955,6 +2161,10 @@ class TextRetentionPropertyTests(unittest.TestCase):
             conn.commit()
             migrate_db(conn)
 
+        def may_move():
+            conn.commit()
+            return dict(search.may_move_files(conn, ["a"], [path]))["a"] is None
+
         def kept():
             return {
                 row[0]
@@ -2009,7 +2219,15 @@ class TextRetentionPropertyTests(unittest.TestCase):
             elif step == "index":
                 index()
             self.assertLessEqual(set(held.values()), kept(), step)
+            if may_move():
+                # Search has exactly what a reading of this very file gives.
+                texts = search.iter_session_search_text(path, "claudecode")
+                self.assertEqual(_texts(conn, "a"), [text for _role, text in texts])
 
+        may_go = may_move()
+        if may_go:
+            path.unlink()
+            index()
         for number in range(revision + 1):
             for text in (
                 f"needle revision{number}",
@@ -2021,7 +2239,7 @@ class TextRetentionPropertyTests(unittest.TestCase):
         _assert_fts_consistent(conn)
         event(
             f"file {'here' if path.exists() else 'gone'}, public {public()}, "
-            f"{len(held)} revisions held"
+            f"{len(held)} revisions held, {'might' if may_go else 'must not'} move"
         )
 
 

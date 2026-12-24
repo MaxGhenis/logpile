@@ -185,6 +185,21 @@ def _db_shared_transcripts(
         ) from exc
 
 
+def every_transcript_file(home: Path) -> Iterator[Path]:
+    """Every native transcript's path. Raises if a folder can't be listed."""
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for root in transcript_roots(home):
+        if not root.path.exists():
+            continue
+        for folder, _folders, names in os.walk(root.path, onerror=fail):
+            for name in names:
+                if name.endswith(".jsonl"):
+                    yield Path(folder) / name
+
+
 def discover_transcripts(
     home: Path,
     *,
