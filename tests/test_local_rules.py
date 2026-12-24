@@ -334,16 +334,19 @@ def test_only_a_records_own_folder_counts(world):
     assert world.sync() == set()
 
 
+def _tells(path, text):
+    said = {"type": "input_text", "text": text}
+    message = {"type": "message", "role": "user", "content": [said]}
+    _add(path, {"type": "response_item", "payload": message})
+
+
 def test_a_folder_that_codex_tells_only_in_a_message(world):
-    def write(name, text, *folders):
+    def write(
+        name, text, *folders, form="<environment_context>{}</environment_context>"
+    ):
         path = world.codex(name, text, ran_in=None)
         for folder in folders:
-            said = {
-                "type": "input_text",
-                "text": f"<env>\n  <cwd>{folder}</cwd>\n</env>",
-            }
-            message = {"type": "message", "role": "user", "content": [said]}
-            _add(path, {"type": "response_item", "payload": message})
+            _tells(path, form.format(f"\n  <cwd>{folder}</cwd>\n"))
         return path
 
     before = write("before", "damsonjam", "/open/a")
@@ -351,10 +354,138 @@ def test_a_folder_that_codex_tells_only_in_a_message(world):
     world.use()
     write("one", "applesauce", "/open/a")
     write("two", "bananabread", "/open/a", "/closed/a")
+    write("three", "cherrypie", "/open/a", form="{}")
+    write("four", "damsonjam", "/closed/a", form="{}")
     _add(before, {"type": "event_msg", "payload": {"type": "x"}})
-    assert world.sync() == {"before", "one", "two"}
-    assert world.rows() == {"before", "one"} and not world.holds("bananabread")
+    assert world.sync() == {"before", "one", "two", "three", "four"}
+    assert world.rows() == {"before", "one", "three"}
+    assert not world.holds("bananabread")
     assert world.sync() == set()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "why does it use `<cwd>(.*?)</cwd>`?",
+        "set <cwd>/closed/x</cwd> in the test",
+        "<environment_context><cwd>...</cwd></environment_context>",
+    ],
+)
+def test_a_message_about_a_folder_shuts_nothing(world, text):
+    world.use()
+    _tells(world.codex("one", "applesauce"), text)
+    world.sync()
+    assert world.rows() == {"one"}
+
+
+def test_codex_may_tell_of_a_move_only_in_a_message(world):
+    world.use()
+    told = "<environment_context>\\n<cwd>/closed/a</cwd>\\n</environment_context>"
+    _tells(world.codex("one", "applesauce"), told)
+    assert world.sync() == {"one"} and world.rows() == set()
+
+
+@pytest.mark.parametrize("write", ["claude", "codex"])
+def test_a_marker_in_a_copy_without_a_folder_still_holds(world, write):
+    world.use()
+    make = getattr(world, write)
+    make("one", "applesauce", folder="b")
+    marked = make("one", "logpile:private", ran_in=None, folder="a")
+    os.utime(marked, (time.time() + 9, time.time() + 9))
+    for _ in range(3):
+        world.sync()
+        assert world.rows() == set() and not world.holds("applesauce")
+
+
+def test_public_sessions_get_their_look_too(world):
+    path, _ = _moves(world)
+    world.sync()
+    artifact = world.shared.parent / "reviewed.jsonl"
+    artifact.write_bytes(path.read_bytes())
+    rules = LocalRules(lambda paths: [p for p in paths if "/closed" in p])
+    with contextlib.closing(sqlite3.connect(world.db)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "UPDATE sessions SET visibility = 'public', reviewed_artifact_path = ? "
+            "WHERE session_id = 'one'",
+            (str(artifact),),
+        )
+        conn.execute("DELETE FROM session_search_state")
+        gate = Gate(rules, conn)
+        with mock.patch("logpile.search.replace_session_search_index") as indexed:
+            stats = backfill_search_index(conn, gate=gate)
+        assert stats.closed == 2 and not indexed.called
+        assert gate.closed_rows(conn.execute("SELECT * FROM sessions")) == {
+            "one",
+            "two",
+        }
+
+
+def test_the_plan_looks_at_a_public_source_once(world):
+    path, _ = _moves(world)
+    world.sync()
+    rules = LocalRules(lambda paths: [p for p in paths if "/closed" in p])
+    with contextlib.closing(sqlite3.connect(world.db)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM sessions WHERE session_id = 'one'")
+        row = dict(rows.fetchone()) | {"visibility": "public", "copy_retry_pending": 0}
+        with mock.patch("logpile.sync.file_hash") as hashed:
+            for looks in (1, 0):
+                with mock.patch.object(
+                    Gate, "looks_open", autospec=True, side_effect=Gate.looks_open
+                ) as looked:
+                    sync._preflight_shared_copy_volume(
+                        home=world.home,
+                        shared_dir=world.shared,
+                        existing={path.stem: row},
+                        patterns=[],
+                        disk_guarded=True,
+                        gate=Gate(rules, conn),
+                    )
+                assert looked.call_count == looks and not hashed.called
+
+
+def test_odd_records_stop_nothing(world):
+    world.use()
+    one = world.codex("one", "applesauce")
+    _tells(one, "<environment_context><cwd>~nobody-here/x</cwd></environment_context>")
+    two = world.claude("two", "bananabread")
+    _add(two, {"type": ["a"], "cwd": "/open/b"}, ["a"], {"cwd": 7}, {"payload": 7})
+    three = world.claude("three", "cherrypie")
+    with three.open("ab") as handle:
+        handle.write(b'{"type": "user", "cwd": "/closed/a", "x": "\xff"}\n')
+    world.sync()
+    assert world.rows() == {"one", "two"}
+    assert "three" not in world.sync()
+
+
+def test_a_no_is_found_again_by_the_sessions_id(world):
+    """Its id may come from inside the file, not from the file's name."""
+    path = world.claude("name", "applesauce")
+    _add(path, {"type": "user", "cwd": "/closed/a", "message": {"content": "x"}})
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    path.write_text(
+        "".join(json.dumps({**line, "isSidechain": True}) + "\n" for line in lines)
+    )
+    world.sync()
+    assert world.rows() == {"agent-name"}
+    path.unlink()
+    world.use()
+    with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+        conn.execute("UPDATE session_search_state SET last_error = 'x'")
+    assert len(world.sync()) == 1 and world.sync() == set()
+
+
+def test_git_runs_once_for_each_folder(tmp_path):
+    asked = []
+    with mock.patch(
+        "logpile.sync._git_output",
+        side_effect=lambda *a: asked.append(a) or f"{tmp_path}/tree\n{tmp_path}/r/.git",
+    ):
+        roots = sync.repository_roots()
+        for _ in range(3):
+            assert roots(str(tmp_path)) == [f"{tmp_path}/tree", f"{tmp_path}/r"]
+    assert len(asked) == 1
 
 
 @pytest.mark.parametrize("known", [False, True])
@@ -434,7 +565,8 @@ def test_a_private_marker_changes_nothing_about_the_one_look(world, write):
 
 def test_a_look_is_remembered_however_the_sync_ends(world):
     world.claude("one", "applesauce", ran_in="/closed/a")
-    world.claude("two", "bananabread", ran_in="/odd/a")
+    two = world.claude("two", "bananabread", ran_in="/odd/a")
+    _add(two, {"type": "x", "cwd": "/fine/a"})  # Which of them failed isn't said.
     world.use(
         "def closed(paths):\n    assert not any('/odd' in p for p in paths)\n"
         "    return {p for p in paths if '/closed' in p}\n"

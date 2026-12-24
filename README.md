@@ -525,6 +525,7 @@ stops if the setting is gone. Write `none` into it to sync without rules again.
   before anything of it is used, for every folder that its records give, and for
   the repository around each. If one is closed, the file isn't opened again. If
   it names none and the index knows none, it is looked at again once it has grown.
+- If one of a session's several files names no folder, another one may count for it.
 - What is in the index already stays there, and stays searchable.
 - `logpile may-move` asks the rules too. `logpile show`, `logpile search --raw`,
   `logpile publish`, `logpile reclone-shared`, `logpile backup` and the web page

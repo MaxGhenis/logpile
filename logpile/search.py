@@ -1789,7 +1789,8 @@ class _BackfillRun:
         if not conn.in_transaction:
             conn.execute("BEGIN")
 
-        if row["session_id"] in self.closed:
+        if row["session_id"] in self.closed or not self._copy_looks_open(row):
+            self.closed.add(row["session_id"])
             self._keep_without_reading(row, _CLOSED)
             return
         if row["visibility"] == "public":
@@ -1851,6 +1852,16 @@ class _BackfillRun:
             # Made public, or changed otherwise, since this row was loaded.
             self.missing -= 1
             self.errors += 1
+
+    def _copy_looks_open(self, row: Any) -> bool:
+        """Look at a public session's reviewed copy, which is what gets indexed."""
+        copy = _value(row, "reviewed_artifact_path")
+        if self.gate is None or row["visibility"] != "public" or not copy:
+            return True
+        try:
+            return self.gate.looks_open(Path(copy), Path(copy).stat().st_size, row=row)
+        except OSError:
+            return True  # Then there is nothing to index either.
 
     def _keep_without_reading(
         self, row: Any, reason: str, *, failed: bool = False

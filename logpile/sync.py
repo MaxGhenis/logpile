@@ -1708,6 +1708,8 @@ def _preflight_shared_copy_volume(
                 continue
             try:
                 source_stat = jsonl_path.stat()
+                if not gate.looks_open(jsonl_path, source_stat.st_size, row=row):
+                    continue
                 preflight_source = (
                     source_stat.st_size,
                     source_stat.st_mtime,
@@ -1906,14 +1908,24 @@ def _normalize_workspace_root(workspace_root: str | None) -> str | None:
     return str(path)
 
 
-def repository_roots(
-    cache: dict[str, dict[str, str | int | None]],
-) -> Callable[[str], list[str | None]]:
-    """A function that names the repository and the worktree around a folder."""
+def repository_roots() -> Callable[[str], list[str]]:
+    """A function that names the worktree and the repository around a folder."""
+    known: dict[str, list[str]] = {}
 
-    def roots(folder: str) -> list[str | None]:
-        found = _resolve_repo_metadata(_normalize_workspace_root(folder), cache)
-        return [found["repo_root"], found["worktree_root"]]
+    def roots(folder: str) -> list[str]:
+        workspace = _normalize_workspace_root(folder) or folder
+        if workspace not in known:
+            found = _git_output(
+                Path(workspace),
+                *("rev-parse", "--path-format=absolute"),
+                *("--show-toplevel", "--git-common-dir"),
+            )
+            known[workspace] = [
+                # A repository's own folder is the one that .git lies in.
+                str(Path(line).parent) if Path(line).name == ".git" else line
+                for line in (found or "").splitlines()
+            ]
+        return known[workspace]
 
     return roots
 
@@ -3085,10 +3097,7 @@ def _sync_sessions(
                 """
             )
         }
-        repo_metadata_cache: dict[str, dict[str, str | int | None]] = {}
-        gate = Gate(
-            load_local_rules(home, conn), conn, repository_roots(repo_metadata_cache)
-        )
+        gate = Gate(load_local_rules(home, conn), conn, repository_roots())
         _planned_bytes, _planned_files, preflight_source_hashes = (
             _preflight_shared_copy_volume(
                 home=home,
@@ -3101,6 +3110,7 @@ def _sync_sessions(
             )
         )
         processed_count = 0
+        repo_metadata_cache: dict[str, dict[str, str | int | None]] = {}
         # Sessions whose native_* aggregates must be recomputed before this
         # sync finishes: everything (re)parsed plus previous owners of stolen
         # claims. Each is also queued durably (native_refresh_queue) in the
@@ -3608,7 +3618,7 @@ def _sync_sessions(
                         skipped_count += 1
                         continue
                     if not gate.allows(jsonl_path, existing_row):
-                        if gate.names_nothing(jsonl_path):
+                        if gate.steps_aside(jsonl_path):
                             seen_codex_stems.discard(session_id)
                         skipped_count += 1
                         continue
@@ -3634,7 +3644,7 @@ def _sync_sessions(
                         continue
 
                     if not looks_open:
-                        if gate.names_nothing(jsonl_path):
+                        if gate.steps_aside(jsonl_path):
                             seen_codex_stems.discard(session_id)
                         skipped_count += 1
                         continue

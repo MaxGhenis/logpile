@@ -28,7 +28,12 @@ from pathlib import Path
 from typing import Any
 
 from .db import get_meta, set_meta
-from .parsers import _extract_text, _normalize_codex_record
+from .parsers import (
+    _extract_text,
+    _malformed_record_field,
+    _normalize_codex_record,
+    find_private_marker,
+)
 
 SETTING = ".logpile-rules"
 _IN_USE = "local_rules_in_use"
@@ -36,6 +41,7 @@ _MODULE = "_logpile_local_rules"
 # Where a line may give a working folder. _own_folders tells whether it does.
 _HINT = re.compile(rb'"cwd"\s*:\s*"(?:[^"\\]|\\.)*"|<cwd>(?:[^"\\<]|\\.)*</cwd>')
 _TOLD = re.compile(r"<cwd>(.*?)</cwd>", re.DOTALL)
+_ENVIRONMENT = re.compile(r"<environment_context>.*?</environment_context>", re.DOTALL)
 _FOLDER_COLUMNS = ("workspace_root", "worktree_root", "repo_root")
 
 
@@ -118,25 +124,35 @@ def load_local_rules(
         ) from None
 
 
-def _own_folders(line: bytes) -> set[str]:
-    """The working folders that one record itself gives, not one it talks about."""
+def _own_folders(line: bytes) -> tuple[set[str], set[str]]:
+    """The working folders that one record gives, and those it only mentions.
+
+    Codex tells the folder in a message too, and once told it only there. A
+    message can also be about such a line, and then it says nothing. A folder
+    that a tool was called with counts as neither.
+    """
 
     try:
-        record = json.loads(line)
+        record = json.loads(line.decode("utf-8", "replace"))
     except (ValueError, RecursionError):
-        return set()  # Nothing reads such a line.
+        return set(), set()  # Nothing reads such a line.
     if not isinstance(record, dict):
-        return set()
-    kind, payload, _ = _normalize_codex_record(record)
-    found = {
-        part["cwd"]
-        for part in (record, record.get("payload"), payload)
+        return set(), set()
+    payload = record.get("payload")
+    given = {
+        part["cwd"].strip()
+        for part in (record, payload)
         if isinstance(part, dict) and isinstance(part.get("cwd"), str)
     }
-    if kind == "message" and payload.get("role") == "user":
-        # Codex tells the folder here too, and once told it only here.
-        found.update(_TOLD.findall(_extract_text(payload.get("content", []))))
-    return {folder.strip() for folder in found if folder.strip()}
+    mentioned: set[str] = set()
+    if not _malformed_record_field(record):
+        kind, message, _ = _normalize_codex_record(record)
+        if kind == "message" and message.get("role") == "user":
+            text = _extract_text(message.get("content", []))
+            for told in _ENVIRONMENT.findall(text):
+                given.update(map(str.strip, _TOLD.findall(told)))
+            mentioned.update(map(str.strip, _TOLD.findall(text)))
+    return given - {""}, mentioned - {""}
 
 
 def folders_named(path: Path, size: int, sha256: str | None = None) -> set[str]:
@@ -148,6 +164,7 @@ def folders_named(path: Path, size: int, sha256: str | None = None) -> set[str]:
     """
 
     folders: set[str] = set()
+    mentioned: set[str] = set()
     seen: set[bytes] = set()
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -156,12 +173,13 @@ def folders_named(path: Path, size: int, sha256: str | None = None) -> set[str]:
             digest.update(line)
             # Most lines repeat a folder that was read before.
             if hints := set(_HINT.findall(line)) - seen:
-                own = _own_folders(line)
+                own, others = _own_folders(line)
                 folders |= own
+                mentioned |= others
                 seen |= {hint for hint in hints if _plain(hint) in own}
     if sha256 is not None and digest.hexdigest() != sha256:
         raise OSError(errno.ESTALE, "The transcript changed while it was read")
-    return folders
+    return folders or mentioned
 
 
 def _plain(hint: bytes) -> str | None:
@@ -172,6 +190,16 @@ def _plain(hint: bytes) -> str | None:
     except ValueError:
         return None
     return value.strip() if isinstance(value, str) else None
+
+
+def _whole(folder: str) -> str | None:
+    """A folder as an absolute path, if it is one."""
+
+    try:
+        path = Path(folder).expanduser()
+    except RuntimeError:
+        return None  # Nobody has such a home.
+    return str(path) if path.is_absolute() else None
 
 
 def _resolved(folder: str) -> str:
@@ -205,36 +233,41 @@ class Gate:
         self._roots_of = roots_of
         self._copies: set[str] = set()
         self._folders: dict[str, set[str]] = {}
-        self._unnamed: dict[str, int] = {}
+        # The size at the last look, and whether the file has a privacy marker.
+        self._unnamed: dict[str, tuple[int, bool]] = {}
         if rules.in_use:
-            for path, folder, size in conn.execute(
-                "SELECT source_path, folder, size FROM closed_transcripts"
+            for known in conn.execute(
+                "SELECT source_path, session_id, folder, size, marked "
+                "FROM closed_transcripts"
             ):
-                self._note(path, folder, size)
+                self._note(*known)
 
-    def _note(self, path: str, folder: str, size: int) -> None:
+    def _note(
+        self, path: str, session_id: str, folder: str, size: int, marked: int
+    ) -> None:
         if folder:
-            self._folders.setdefault(Path(path).stem, set()).add(folder)
+            self._folders.setdefault(session_id, set()).add(folder)
         else:
-            self._unnamed[path] = size
+            self._unnamed[path] = (size, bool(marked))
 
-    def _names(self, session_id: str, path: Path | None, row: Any) -> list[str]:
+    def _names(self, path: Path | None, row: Any) -> list[str]:
         """All that is known of a session: its files and its folders."""
 
-        names = [str(path)] if path is not None else []
+        names, ids = [], []
+        if path is not None:
+            names, ids = [str(path)], [path.stem]
         if row is not None:
             columns = ("source_path", "shared_path", *_FOLDER_COLUMNS)
             names += [row[column] for column in columns if row[column]]
-        return [*names, *sorted(self._folders.get(session_id, ()))]
+            ids.append(row["session_id"])
+        return [*names, *(f for i in ids for f in sorted(self._folders.get(i, ())))]
 
     def learn(self, files: Iterable[tuple[Path, Any]]) -> None:
         """Ask about these files, with their rows, at once."""
 
         if self.rules.in_use:
             self.rules.learn(
-                name
-                for path, row in files
-                for name in self._names(path.stem, path, row)
+                name for path, row in files for name in self._names(path, row)
             )
 
     def learn_copies(self, paths: Iterable[Path], rows: Mapping[str, Any]) -> None:
@@ -252,13 +285,22 @@ class Gate:
         self._copies |= {
             path.stem
             for path in copies
-            if not self.rules.allow(self._names(path.stem, path, rows.get(path.stem)))
+            if not self.rules.allow(self._names(path, rows.get(path.stem)))
         }
 
     def may_count(self, path: Path) -> bool:
         """Whether this may be the file that counts of a session's several."""
 
-        return path.stem not in self._copies and not self.names_nothing(path)
+        return path.stem not in self._copies and not self.steps_aside(path)
+
+    def steps_aside(self, path: Path) -> bool:
+        """Whether another file of the session may count instead of this one.
+
+        It says nothing of where it belongs. But a privacy marker in it still
+        holds for the whole session.
+        """
+
+        return self.names_nothing(path) and not self._unnamed[str(path)][1]
 
     def names_nothing(self, path: Path) -> bool:
         """Whether the last look found no folder and the file is as it was."""
@@ -266,7 +308,7 @@ class Gate:
         if str(path) not in self._unnamed:
             return False
         try:
-            return path.stat().st_size == self._unnamed[str(path)]
+            return path.stat().st_size == self._unnamed[str(path)][0]
         except OSError:
             return True
 
@@ -277,7 +319,7 @@ class Gate:
             return True
         allowed = (
             path.stem not in self._copies
-            and self.rules.allow(self._names(path.stem, path, row))
+            and self.rules.allow(self._names(path, row))
             and not self.names_nothing(path)
         )
         if not allowed:
@@ -295,27 +337,27 @@ class Gate:
 
         if not self.rules.in_use:
             return True
-        named = sorted(folders_named(path, size, sha256))
-        if not named and row is not None and any(row[c] for c in _FOLDER_COLUMNS):
-            return True
-        whole = [str(Path(folder).expanduser()) for folder in named]
-        if not whole or not all(Path(folder).is_absolute() for folder in whole):
-            self._shut_out(path, "", size)
+        named = map(_whole, folders_named(path, size, sha256))
+        folders = sorted({folder for folder in named if folder})
+        if not folders:
+            if row is not None and any(row[column] for column in _FOLDER_COLUMNS):
+                return True
+            self._shut_out(path, row, [""], size)
             return False
         try:
             shut = (
-                self._closed_among(whole)
-                or self._closed_among(map(_resolved, whole))
+                self._closed_among(folders)
+                or self._closed_among(map(_resolved, folders))
                 or self._closed_among(
-                    root for folder in whole for root in self._roots_of(folder)
+                    root for folder in folders for root in self._roots_of(folder)
                 )
             )
         except LocalRulesError:
-            # The next work stops at this folder's name, before it opens the file.
-            self._shut_out(path, whole[0], size)
+            # The next work stops at these names, before it opens the file.
+            self._shut_out(path, row, folders, size)
             raise
         if shut:
-            self._shut_out(path, shut, size)
+            self._shut_out(path, row, [shut], size)
         return shut is None
 
     def _closed_among(self, folders: Iterable[str | None]) -> str | None:
@@ -323,14 +365,19 @@ class Gate:
         self.rules.learn(folders)
         return next((f for f in folders if not self.rules.allow([f])), None)
 
-    def _shut_out(self, path: Path, folder: str, size: int) -> None:
+    def _shut_out(self, path: Path, row: Any, folders: list[str], size: int) -> None:
         self.closed_files.add(str(path))
-        self._note(str(path), folder, size)
+        session_id = path.stem if row is None else row["session_id"]
+        for folder in folders:
+            marked = not folder and find_private_marker(path) is not None
+            known = (str(path), session_id, folder, size, int(marked))
+            self._note(*known)
+            if self._conn is not None:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO closed_transcripts VALUES (?, ?, ?, ?, ?)",
+                    known,
+                )
         if self._conn is not None:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO closed_transcripts VALUES (?, ?, ?)",
-                (str(path), folder, size),
-            )
             self._conn.commit()
 
     def closed_rows(self, rows: Iterable[Any]) -> set[str]:
@@ -339,9 +386,7 @@ class Gate:
         if not self.rules.in_use:
             return set()
         rows = list(rows)
-        names = {
-            row["session_id"]: self._names(row["session_id"], None, row) for row in rows
-        }
+        names = {row["session_id"]: self._names(None, row) for row in rows}
         self.rules.learn(name for several in names.values() for name in several)
         return {
             row["session_id"]

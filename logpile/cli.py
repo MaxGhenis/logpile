@@ -584,7 +584,7 @@ def may_move_command(session_ids, db):
             conn.row_factory = sqlite3.Row
             here = every_transcript_file(Path.home())
             rules = load_local_rules(Path.home(), conn, remember=False)
-            gate = Gate(rules, conn, repository_roots({}), remember=False)
+            gate = Gate(rules, conn, repository_roots(), remember=False)
             for session_id, reason in may_move_files(conn, ids, here, gate):
                 all_may = all_may and reason is None
                 answer = "yes" if reason is None else f"no\t{reason}"
