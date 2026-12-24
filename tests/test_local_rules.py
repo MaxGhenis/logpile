@@ -657,7 +657,7 @@ def test_a_folder_that_no_disk_can_have_stops_nothing(world, write, odd):
     write(world, "shut", "applesauce", ran_in=f"/closed/a{odd}b")
     write(world, "one", "bananabread")
     # Only its first record counts for the index, and all of them for the rules.
-    _add(write(world, "two", "cherrypie"), {"cwd": f"/open/b{odd}"})
+    _add(write(world, "two", "cherrypie"), {"cwd": f"/open/b{odd}"}, {"cwd": f"~{odd}"})
     world.sync()
     assert world.rows() == {"one", "two"}
     assert world.sync() == set()  # A no is remembered under any name.
@@ -711,10 +711,32 @@ def test_no_file_of_a_public_session_is_hashed_without_a_look(world):
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
-def test_a_folder_that_cannot_be_looked_into_is_not_a_missing_one(world):
+def test_a_public_session_goes_on_in_its_next_file_if_one_cannot_be_read(world):
+    live = world.codex("one", "applesauce")
+    world.sync()
+    options = ["--db", str(world.db), "--shared", str(world.shared)]
+    approve = ["publish", "approve", "one", *options, "--visibility", "public"]
+    assert CliRunner().invoke(cli, approve).exit_code == 0
+    world.use()
+    world.sync()
+    kept = world.home / ".codex" / "archived_sessions" / "one.jsonl"
+    kept.parent.mkdir()
+    kept.write_text(live.read_text())
+    _tells(kept, "bananabread")
+    live.chmod(0)
+    world.sync()
+    assert world.finds("bananabread")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+@pytest.mark.parametrize("closed", [".codex", ".openclaw", ".openclaw/agents/a"])
+def test_a_folder_that_cannot_be_looked_into_is_not_a_missing_one(world, closed):
     path = world.codex("one", "applesauce")
-    assert list(every_transcript_file(world.home)) == [path]
-    around = world.home / ".codex"
+    other = world.home / ".openclaw/agents/a/agent/codex-home/sessions/two.jsonl"
+    other.parent.mkdir(parents=True)
+    other.write_text(path.read_text())
+    assert set(every_transcript_file(world.home)) == {path, other}
+    around = world.home / closed
     around.chmod(0)
     try:
         with pytest.raises(PermissionError):

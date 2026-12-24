@@ -3622,6 +3622,9 @@ def _sync_sessions(
                     if _public_source_closed(
                         gate, jsonl_path, existing_row, preflight_source_hashes
                     ):
+                        if str(jsonl_path) not in gate.closed_files:
+                            # It couldn't be read, so the next file has its turn.
+                            seen_codex_stems.discard(session_id)
                         skipped_count += 1
                         continue
                     if (

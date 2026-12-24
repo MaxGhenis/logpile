@@ -198,7 +198,7 @@ def _whole(folder: str) -> str | None:
 
     try:
         path = Path(folder).expanduser()
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         return None  # Nobody has such a home.
     return str(path) if path.is_absolute() else None
 
