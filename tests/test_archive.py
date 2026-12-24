@@ -120,7 +120,8 @@ class World:
 
         session_id = over.pop("session_id", str(uuid.uuid4()))
         repo = repo or self.repo
-        folder = self.home / ".claude" / "projects" / policy.encoded_folder(str(repo))
+        (dashed,) = policy.dashed_names(str(repo))
+        folder = self.home / ".claude" / "projects" / dashed
         path = over.pop("path", folder / f"{session_id}.jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
         records = records or [
@@ -1546,6 +1547,14 @@ def test_a_later_folder_or_an_excluded_id_in_the_text_is_noticed(world):
         ("cat ~/code/open-repo/..", policy.UNSURE),
         ("cat {home}/code/open-repo/../", policy.UNSURE),
         ("see ~/code/open-repo/... or ~/code/open-repo.", policy.ALLOW),
+        ("cp ~/code/open-repo/ahidden-nameb/. to out", policy.EXCLUDED),
+        ("cp {home}/code/open-repo/ahidden-nameb/.. to out", policy.EXCLUDED),
+        ("cp ~/code/open-repo/ahidden-nameb/... to out", policy.EXCLUDED),
+        ("cp /srv/\\ud83d\\ude00proj/a and \\ud83d", policy.EXCLUDED),
+        ("cp /srv/\U0001f600proj/a", policy.EXCLUDED),
+        # The folder's name in Claude Code's form, whichever way é is stored.
+        ("in /tmp/-Users-x-caf--client/a", policy.EXCLUDED),
+        ("in /tmp/-Users-x-cafe--client/a", policy.EXCLUDED),
         ('{{"cwd":"~\\u0000"}}', policy.UNSURE),
         ('{{"cwd":"~\\ud800/x"}}', policy.UNSURE),
         ('"cwd":"/ho\n"cwd":"/srv/xquiet-placex"', policy.EXCLUDED),
@@ -1557,6 +1566,8 @@ def test_what_the_text_check_notices(world, text, verdict):
             "path-contains hush",
             "component-contains quiet-place",
             "name-contains café-client",
+            "name-contains hidden-name",
+            "component-contains \U0001f600proj",
         ],
         words=["mailtool"],
     )
@@ -1641,6 +1652,12 @@ def test_a_transcript_broken_off_at_any_point_is_unsure(world):
         ("a/subagents/b.jsonl", '{{"n":1}}', policy.UNSURE),
         ("a/workflows/journal.jsonl", '{{"n":1}}', policy.ALLOW),
         ("a/notes.txt", "nothing about a folder", policy.ALLOW),
+        # Codex once gave the folder in a message; a call's folder isn't it.
+        (
+            "a.jsonl",
+            '{{"t":"<cwd>/a</cwd>","arguments":"{{\\"workdir\\":\\"/usr\\"}}"}}',
+            policy.UNSURE,
+        ),
         # A folder that is no whole string.
         ("a.jsonl", '{{"cwd":{repo}}}\n{{"cwd":""}}', policy.UNSURE),
         ("a.jsonl", '{{"cwd":{repo}}}\n{{"cwd":7}}', policy.UNSURE),

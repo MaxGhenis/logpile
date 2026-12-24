@@ -104,8 +104,9 @@ _CWD = re.compile(rb'"(?:cwd|workdir)"\s*:\s*(?:null\b|"((?:[^"\\\n]|\\.)+)")')
 _ARGUMENTS_KEY = re.compile(rb'"arguments"\s*:\s*"')
 _ARGUMENTS = re.compile(rb'"arguments"\s*:\s*("(?:[^"\\\n]|\\.)*")')
 _FOLDER_IN_CODE = re.compile(rb'"input"\s*:\s*"(?:[^"\\\n]|\\.)*?\bworkdir\b')
-# A slash, or a character outside ASCII, that JSON writes as an escape.
-_ESCAPED = re.compile(r"\\u(002[fF]|(?!00[0-7])[0-9a-fA-F]{4})")
+# A slash, or characters outside ASCII, that JSON writes as escapes. Some
+# characters take two, so a run is read as one.
+_ESCAPED = re.compile(r"(?:\\u(?:002[fF]|(?!00[0-7])[0-9a-fA-F]{4}))+")
 _PATH_REST = rb"/[^\s\"'`<>|\\*?,;:)(\]\[{}$]+"
 _TILDE_PATH = re.compile(rb"(?<![\w~/.-])~" + _PATH_REST)
 # What the text check cannot judge: pictures and documents inside a transcript,
@@ -147,10 +148,16 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFC", text).casefold()
 
 
-def encoded_folder(path: str) -> str:
-    """Claude Code's folder name for a working directory."""
+@functools.lru_cache(maxsize=4096)
+def dashed_names(path: str) -> frozenset[str]:
+    """Claude Code's folder name for a working directory.
 
-    return re.sub(r"[^a-z0-9]", "-", _fold(path))
+    Each character outside a-z and 0-9 becomes a dash, so an accent that is
+    stored apart from its letter gives another name than one that isn't.
+    """
+
+    forms = (_fold(path), unicodedata.normalize("NFD", _fold(path)))
+    return frozenset(re.sub(r"[^a-z0-9]", "-", form) for form in forms)
 
 
 def _deepest(value: str, roots: frozenset[str]) -> int:
@@ -209,15 +216,17 @@ class Rules:
         return (
             any(value.startswith(prefix) for prefix in self.prefixes)
             or any(
-                part.startswith(encoded_folder(prefix.rstrip("/")))
-                for prefix in self.prefixes
+                part.startswith(name)
                 for part in encoded
+                for prefix in self.prefixes
+                for name in dashed_names(prefix.rstrip("/"))
             )
             or any(item in value for item in self.contains)
             or any(
-                encoded_folder(item) in part
-                for item in self.contains
+                name in part
                 for part in encoded
+                for item in self.contains
+                for name in dashed_names(item)
             )
             or any(item in part for item in self.components for part in parts)
             or bool(parts and any(item in parts[-1] for item in self.names))
@@ -484,11 +493,11 @@ def _text_patterns(
     exact = {
         *rules.ids,
         *rules.prefixes,
-        *(encoded_folder(prefix.rstrip("/")) for prefix in rules.prefixes),
+        *(n for prefix in rules.prefixes for n in dashed_names(prefix.rstrip("/"))),
         *(prefix.replace(home, "~") for prefix in rules.prefixes),
     }
     words = {*rules.contains, *rules.components, *rules.names, *rules.endings}
-    words |= {encoded_folder(word) for word in words}
+    words |= {name for word in words for name in dashed_names(word)}
     exact |= {json.dumps(item, ensure_ascii=False)[1:-1] for item in exact}
     return (
         [item.encode() for item in exact],
@@ -568,7 +577,7 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
         return UNSURE
     exact, words, doubts, home_paths = _text_patterns(rules)
     plain = _ESCAPED.sub(
-        lambda escape: chr(int(escape[1], 16)), text.decode("utf-8", "replace")
+        lambda run: json.loads(f'"{run[0]}"'), text.decode("utf-8", "replace")
     )
     folded = _fold(plain).replace("\\/", "/").encode("utf-8", "replace")
     if any(item in folded for item in exact) or (words and words.search(folded)):
@@ -580,16 +589,16 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     transcript = name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
     certain = (
         certain
-        and (bool(folders) or not transcript)
+        and (any(_CWD.findall(text)) or not transcript)
         and _all_records(name, text)
         and not _IMAGE.search(text)
         and not _CONNECTED.search(text)
         and not (doubts and doubts.search(folded))
     )
     for raw in {*home_paths.findall(folded), *_TILDE_PATH.findall(folded)}:
-        # A full stop ends the sentence; "/.." belongs to the path.
-        path = re.sub(rb"(?<![/.])\.+$|/+$", b"", raw)
-        folders.add(path.decode("utf-8", "replace"))
+        # A full stop may end the sentence, and "/.." may belong to the path.
+        for path in (raw.rstrip(b"./"), re.sub(rb"(?<![/.])\.+$|/+$", b"", raw)):
+            folders.add(path.decode("utf-8", "replace"))
     for folder in folders:
         try:
             if rules.excludes_text(folder):
