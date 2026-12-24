@@ -1679,7 +1679,7 @@ def backup_schema():
 
 
 @backup_group.command("plan")
-@click.option("--home", default=str(Path.home()), show_default=True)
+@click.option("--home", default=lambda: str(Path.home()), show_default="yours")
 @click.option("--db", default=str(DEFAULT_DB), show_default=True)
 @click.option("--shared", default=str(DEFAULT_SHARED), show_default=True)
 @click.option("--include-codex-db/--no-codex-db", default=True, show_default=True)
@@ -1710,7 +1710,7 @@ def backup_plan(home, db, shared, include_codex_db, limit, json_output):
 
 
 @backup_group.command("push")
-@click.option("--home", default=str(Path.home()), show_default=True)
+@click.option("--home", default=lambda: str(Path.home()), show_default="yours")
 @click.option("--db", default=str(DEFAULT_DB), show_default=True)
 @click.option("--shared", default=str(DEFAULT_SHARED), show_default=True)
 @click.option(

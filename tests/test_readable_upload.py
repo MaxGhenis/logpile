@@ -1,13 +1,15 @@
 """Nothing uploads readable transcripts unless the owner says so in that command."""
 
+import os
+import pwd
 from pathlib import Path
 from unittest import mock
 
 import pytest
 from click.testing import CliRunner
 
-from logpile import backup, sync
-from logpile.cli import cli
+from logpile import archive_cli, backup, sync
+from logpile.cli import DEFAULT_DB, DEFAULT_ROOT, DEFAULT_SHARED, cli
 
 COMMANDS = {
     "local": ["sync"],
@@ -72,6 +74,16 @@ def test_the_owner_can_still_upload_readable_text(machine, name):
 def test_counting_needs_no_word(machine):
     assert machine.run("push", "--dry-run").exit_code == 0
     assert machine.untouched()
+
+
+def test_no_test_can_see_the_real_home():
+    """Some commands read every transcript in it, and defaults may be set early."""
+
+    real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert Path.home() != real
+    for place in (DEFAULT_ROOT, DEFAULT_SHARED, DEFAULT_DB, archive_cli.STATE):
+        assert not Path(place).is_relative_to(real / "logpile")
+        assert Path(place).is_relative_to(os.environ["HOME"])
 
 
 def test_a_local_sync_needs_no_word(machine):
