@@ -2997,7 +2997,9 @@ def test_stale_copies_never_fill_a_trial(world, owner, tmp_path):
 def test_a_file_that_cannot_be_read_keeps_no_other_session_here(
     world, owner, monkeypatch
 ):
-    ids = [world.add(text=str(index))[0] for index in range(3)]
+    for index in range(3):
+        world.add(text=str(index))
+    ids = [unit.main.session_id for unit in world.choose().allowed]
     real = archive.scan
 
     def scan(rules, excluded, name, reader):
