@@ -3885,10 +3885,17 @@ def _sync_sessions(
                 f"{search_backfill.missing} missing, {search_backfill.errors} error(s).",
                 file=sys.stderr,
             )
+        if search_backfill.unconfirmed:
+            print(
+                f"Search index: {search_backfill.unconfirmed} session(s) have a file "
+                "here that search has not confirmed yet; later syncs go on.",
+                file=sys.stderr,
+            )
         if (
             search_backfill.missing
             or search_backfill.errors
             or search_backfill.deferred
+            or search_backfill.unconfirmed != 0
         ):
             set_meta(conn, "search_refresh_pending", "1")
         else:

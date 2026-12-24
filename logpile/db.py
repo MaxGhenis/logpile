@@ -558,6 +558,28 @@ CREATE TABLE IF NOT EXISTS session_search_state (
     indexed_at        TEXT NOT NULL
 );
 
+-- Transcript text that is not searchable now but may be the only copy left:
+-- what the index held before a reset, until each session is indexed again,
+-- and text of an older revision whose file is gone. No query reads it.
+CREATE TABLE IF NOT EXISTS session_search_shelf (
+    id              INTEGER PRIMARY KEY,
+    shelf_key       TEXT NOT NULL,
+    field_label     TEXT NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    structured_text TEXT,
+    transcript_text TEXT,
+    UNIQUE (shelf_key, field_label, chunk_index)
+);
+
+-- One row per revision on the shelf; a session can have several.
+CREATE TABLE IF NOT EXISTS session_search_shelf_state (
+    shelf_key         TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL,
+    file_hash         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_session_search_shelf_state_session
+    ON session_search_shelf_state(session_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS session_search_fts USING fts5(
     structured_text,
     transcript_text,
@@ -596,6 +618,12 @@ CREATE TRIGGER IF NOT EXISTS sessions_search_cleanup
 AFTER DELETE ON sessions BEGIN
     DELETE FROM session_search_documents WHERE session_id = old.session_id;
     DELETE FROM session_search_state WHERE session_id = old.session_id;
+    DELETE FROM session_search_shelf
+    WHERE shelf_key = old.session_id OR shelf_key IN (
+        SELECT shelf_key FROM session_search_shelf_state
+        WHERE session_id = old.session_id
+    );
+    DELETE FROM session_search_shelf_state WHERE session_id = old.session_id;
 END;
 
 -- Any direct mutation of indexed inputs invalidates the prior revision before
@@ -662,6 +690,7 @@ END;
 # when that text differs: a DROP + CREATE writes schema pages to the WAL and
 # bumps PRAGMA schema_version even when the definition is identical.
 _MANAGED_TRIGGERS = (
+    "sessions_search_cleanup",
     "sessions_search_stale",
     "sessions_message_claims_cleanup",
     "sessions_transcript_checkpoints_cleanup",
@@ -2691,6 +2720,16 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     _replace_drifted_schema_objects(conn, "view")
     # Create search triggers only after the optional legacy identity rebuild,
     # which can replace the sessions table and drop table-bound triggers.
+    from .search import (  # search imports db
+        ensure_search_checkpoint_columns,
+        forget_revisions_of_failed_rows,
+        recheck_unproven_text,
+        shelve_all_search_text,
+    )
+
+    if get_meta(conn, "search_text_revisions_tracked") is None:
+        forget_revisions_of_failed_rows(conn)
+        set_meta(conn, "search_text_revisions_tracked", "1")
     search_generation = get_meta(conn, "search_fts_generation")
     reset_search_storage = not search_index_existed or search_generation != str(
         SEARCH_INDEX_VERSION
@@ -2699,9 +2738,10 @@ def migrate_db(conn: sqlite3.Connection) -> None:
         # Make the reset intent durable before touching the external-content
         # table. If creation is interrupted, the next migration sees this
         # marker and resets again instead of trusting complete session states
-        # beside an empty FTS term index. Canonical search data is derived, so
-        # discard it and let the bounded sync backfill rebuild session by
-        # session rather than running one uninterruptible whole-index rebuild.
+        # beside an empty FTS term index. The bounded sync backfill rebuilds
+        # the index session by session rather than in one uninterruptible
+        # whole-index rebuild. The old text waits on the shelf until then: a
+        # session whose transcript has left this machine gets it back.
         set_meta(conn, "search_fts_generation", f"rebuilding:{SEARCH_INDEX_VERSION}")
         set_meta(conn, "search_refresh_pending", "1")
         conn.commit()
@@ -2713,6 +2753,11 @@ def migrate_db(conn: sqlite3.Connection) -> None:
             DROP TRIGGER IF EXISTS sessions_search_cleanup;
             DROP TRIGGER IF EXISTS sessions_search_stale;
             DROP TABLE IF EXISTS session_search_fts;
+            """
+        )
+        shelve_all_search_text(conn)
+        conn.executescript(
+            """
             DROP TABLE IF EXISTS session_search_documents;
             DROP TABLE IF EXISTS session_search_state;
             """
@@ -2721,9 +2766,11 @@ def migrate_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SESSION_TRIGGERS)
     _replace_drifted_schema_objects(conn, "trigger")
     _ensure_column(conn, "session_search_state", "artifact_hash", "TEXT")
-    from .search import ensure_search_checkpoint_columns  # search imports db
-
     ensure_search_checkpoint_columns(conn)
+    if get_meta(conn, "search_text_rechecked") is None:
+        if recheck_unproven_text(conn):
+            set_meta(conn, "search_refresh_pending", "1")
+        set_meta(conn, "search_text_rechecked", "1")
     set_meta(conn, "search_fts_generation", str(SEARCH_INDEX_VERSION))
     search_version = get_meta(conn, "search_index_version")
     if reset_search_storage or search_version != str(SEARCH_INDEX_VERSION):
