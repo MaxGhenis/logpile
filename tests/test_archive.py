@@ -373,7 +373,8 @@ def test_a_damaged_object_is_never_recorded(world, damage):
         return next(iter(world.store.objects.values()))[::-1]
 
     world.store.on_get = spoil
-    assert world.push().counts == {"failed": 1}
+    with pytest.raises(IntegrityError, match="differs"):
+        world.push()
     assert not world.catalog.ids()
 
 
