@@ -19,6 +19,7 @@ from .discovery import (
     discover_transcripts,
     transcript_roots,
 )
+from .local_rules import SETTING, load_local_rules
 from .parsers import _extract_text, _normalize_codex_record
 
 MAX_TEXT_CHARS = 12_000
@@ -472,6 +473,7 @@ def plan_backup(
     include_codex_db: bool = True,
     limit: int | None = None,
 ) -> BackupPlan:
+    check_backup_may_read(db_path)
     candidates: list[RawFileCandidate] = []
     seen_sha256s: set[str] = set()
     for discovered in _discover_raw_files(
@@ -1352,7 +1354,46 @@ class SupabaseArchive:
         return [dict(row) for row in rows]
 
 
-def check_readable_upload(readable: bool) -> None:
+def check_backup_may_read(db_path: Path | None = None) -> None:
+    """Refuse where reading every transcript would pass by this machine's rules.
+
+    A plan, a dry run and an upload all read every file, and none of them asks
+    the rules (local_rules.py). So none runs where there are any, nor in an
+    agent's session.
+    """
+
+    if os.environ.get("CLAUDECODE") or os.environ.get("CODEX_SANDBOX"):
+        raise ValueError(
+            "This reads every transcript, so only the owner runs it, not an agent."
+        )
+    indexed = db_path is not None and Path(db_path).is_file()
+    conn = sqlite3.connect(
+        _sqlite_readonly_uri(Path(db_path)) if indexed else ":memory:", uri=indexed
+    )
+    try:
+        if (
+            not indexed
+            or not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'logpile_meta'"
+            ).fetchone()
+        ):
+            # No index, or one from before there were rules: only the setting counts.
+            conn.close()
+            conn = sqlite3.connect(":memory:")
+            conn.execute("CREATE TABLE logpile_meta (key TEXT, value TEXT)")
+        in_use = load_local_rules(Path.home(), conn, remember=False).in_use
+    except sqlite3.Error as exc:
+        raise ValueError(f"The index can't be read ({type(exc).__name__}).") from None
+    finally:
+        conn.close()
+    if in_use:
+        raise ValueError(
+            f"This machine has rules about which transcripts may be opened (~/{SETTING})."
+            " This command would read all of them, so it doesn't run here."
+        )
+
+
+def check_readable_upload(readable: bool, db_path: Path | None = None) -> None:
     """Refuse to upload transcripts as readable text unless the owner says so.
 
     This upload is neither encrypted nor filtered: it knows nothing of the lists
@@ -1365,10 +1406,7 @@ def check_readable_upload(readable: bool) -> None:
             "'logpile archive push' encrypts them and keeps to your lists. If "
             "readable text is what you want, add --readable."
         )
-    if os.environ.get("CLAUDECODE") or os.environ.get("CODEX_SANDBOX"):
-        raise ValueError(
-            "Only the owner uploads readable transcripts, not from an agent's session."
-        )
+    check_backup_may_read(db_path)
 
 
 def push_backup(
@@ -1401,7 +1439,7 @@ def push_backup(
             "dry_run": True,
         }
 
-    check_readable_upload(readable)
+    check_readable_upload(readable, db_path)
     store = S3ObjectStore(storage_config)
     archive = SupabaseArchive(db_url)
     archive.ensure_schema(create_search_index=create_search_index)

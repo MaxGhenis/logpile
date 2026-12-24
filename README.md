@@ -498,7 +498,8 @@ provider. A restore brings back bytes, times and ordinary permissions. Empty
 folders, extended attributes and creation times are not kept.
 `logpile backup push` and `logpile sync` with a cloud backend are separate: they
 upload transcripts without this encryption and without these lists. They only run
-with `--readable`, and never in an agent's session.
+with `--readable`, and never where there are local rules (`~/.logpile-rules`) or in
+an agent's session.
 
 ### `logpile backup`
 
@@ -675,8 +676,9 @@ stops if the setting is gone. Write `none` into it to sync without rules again.
 - If one of a session's several files names no folder, another one may count for it.
 - What is in the index already stays there, and stays searchable.
 - `logpile may-move` asks the rules too. `logpile show`, `logpile search --raw`,
-  `logpile publish`, `logpile reclone-shared`, `logpile backup` and the web page
-  don't.
+  `logpile publish`, `logpile reclone-shared` and the web page don't. A cloud sync
+  and `logpile backup plan` and `push`, a dry run too, would read every file, so
+  they don't run where there are rules, nor in an agent's session.
 
 `~/.logpile-ignore` (and legacy `~/.agentus-ignore`) skip files at sync time, gitignore-style:
 

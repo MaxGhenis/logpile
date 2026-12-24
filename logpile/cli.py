@@ -855,8 +855,8 @@ def sync(
         from .backup import check_readable_upload
 
         try:
-            check_readable_upload(readable)  # Before anything starts.
-        except ValueError as exc:
+            check_readable_upload(readable, Path(db))  # Before anything starts.
+        except (RuntimeError, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
 
     if backend in {"local", "both"}:
@@ -1691,13 +1691,17 @@ def backup_plan(home, db, shared, include_codex_db, limit, json_output):
     """Show the raw local log files that would be backed up."""
     from .backup import format_bytes, plan_backup, plan_to_dict
 
-    plan = plan_backup(
-        home=Path(home),
-        db_path=Path(db),
-        shared_dir=Path(shared),
-        include_codex_db=include_codex_db,
-        limit=limit,
-    )
+    try:
+        plan = plan_backup(
+            home=Path(home),
+            db_path=Path(db),
+            shared_dir=Path(shared),
+            include_codex_db=include_codex_db,
+            limit=limit,
+        )
+    except (RuntimeError, ValueError) as exc:
+        click.echo(str(exc), err=True)
+        raise SystemExit(1)
     if json_output:
         click.echo(json.dumps(plan_to_dict(plan)))
         return
@@ -1795,14 +1799,22 @@ def backup_push(
         r2_config_from_env,
     )
 
+    try:
+        if not dry_run:
+            check_readable_upload(readable, Path(db))
+        else:
+            plan = plan_backup(
+                home=Path(home),
+                db_path=Path(db),
+                shared_dir=Path(shared),
+                include_codex_db=include_codex_db,
+                limit=limit,
+            )
+    except (RuntimeError, ValueError) as exc:
+        click.echo(str(exc), err=True)
+        raise SystemExit(1)
+
     if dry_run:
-        plan = plan_backup(
-            home=Path(home),
-            db_path=Path(db),
-            shared_dir=Path(shared),
-            include_codex_db=include_codex_db,
-            limit=limit,
-        )
         payload = {
             "plan": plan_to_dict(plan),
             "uploaded": 0,
@@ -1817,11 +1829,6 @@ def backup_push(
         )
         return
 
-    try:
-        check_readable_upload(readable)
-    except ValueError as exc:
-        click.echo(str(exc), err=True)
-        raise SystemExit(1)
     if not db_url:
         click.echo("Set LOGPILE_SUPABASE_DB_URL or pass --db-url.", err=True)
         raise SystemExit(1)

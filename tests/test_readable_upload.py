@@ -1,7 +1,11 @@
-"""Nothing uploads readable transcripts unless the owner says so in that command."""
+"""Nothing uploads readable transcripts, or reads them all, by mistake."""
 
+import contextlib
 import os
 import pwd
+import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -10,6 +14,7 @@ from click.testing import CliRunner
 
 from logpile import archive_cli, backup, sync
 from logpile.cli import DEFAULT_DB, DEFAULT_ROOT, DEFAULT_SHARED, cli
+from logpile.db import init_db, set_meta
 
 COMMANDS = {
     "local": ["sync"],
@@ -34,11 +39,12 @@ class Machine:
         self.local = mock.Mock(side_effect=sync.SyncLockError("the local sync began"))
         monkeypatch.setattr(backup, "S3ObjectStore", self.store)
         monkeypatch.setattr(sync, "sync_sessions", self.local)
-        self.places = ["--db", str(tmp_path / "x.db")]
+        self.db = tmp_path / "x.db"
+        self.places = ["--db", str(self.db)]
         self.places += ["--shared", str(tmp_path / "shared")]
 
-    def run(self, name, *more):
-        return CliRunner().invoke(cli, [*COMMANDS[name], *self.places, *more])
+    def run(self, command, *more):
+        return CliRunner().invoke(cli, [*command, *self.places, *more])
 
     def untouched(self):
         return not self.store.called and not self.local.called
@@ -51,7 +57,7 @@ def machine(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", ["push", "cloud", "both"])
 def test_an_upload_of_readable_text_must_be_asked_for(machine, name):
-    result = machine.run(name)
+    result = machine.run(COMMANDS[name])
     assert result.exit_code == 1 and machine.untouched()  # Not even half of it.
     assert "readable text" in result.output and "archive push" in result.output
 
@@ -60,20 +66,80 @@ def test_an_upload_of_readable_text_must_be_asked_for(machine, name):
 @pytest.mark.parametrize("name", ["push", "cloud", "both"])
 def test_no_agent_uploads_readable_text(machine, monkeypatch, name, agent):
     monkeypatch.setenv(agent, "1")
-    result = machine.run(name, "--readable")
+    result = machine.run(COMMANDS[name], "--readable")
     assert result.exit_code == 1 and machine.untouched()
     assert "Only the owner" in result.output
 
 
 @pytest.mark.parametrize("name", ["push", "cloud"])
 def test_the_owner_can_still_upload_readable_text(machine, name):
-    assert machine.run(name, "--readable").exit_code == 1  # The made-up store fails.
+    assert (
+        machine.run(COMMANDS[name], "--readable").exit_code == 1
+    )  # The made-up store fails.
     assert machine.store.called
 
 
-def test_counting_needs_no_word(machine):
-    assert machine.run("push", "--dry-run").exit_code == 0
+PLANS = {"plan": ["backup", "plan"], "dry run": ["backup", "push", "--dry-run"]}
+CLOSED = """
+def closed(paths):
+    return paths
+"""
+
+
+@pytest.fixture
+def transcript(machine, tmp_path):
+    path = tmp_path / ".claude" / "projects" / "made-up" / "session.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"type": "user", "text": "made up"}\n')
+    return path
+
+
+def read_nothing(monkeypatch):
+    opened = mock.Mock(side_effect=AssertionError("a transcript was read"))
+    monkeypatch.setattr(backup, "sha256_file", opened)
+    monkeypatch.setattr(backup, "discover_transcripts", opened)
+
+
+@pytest.mark.parametrize("command", PLANS.values(), ids=PLANS)
+def test_counting_needs_no_word(machine, transcript, command):
+    result = machine.run(command)
+    assert result.exit_code == 0 and "1 file(s)" in result.output
     assert machine.untouched()
+
+
+@pytest.mark.parametrize("command", PLANS.values(), ids=PLANS)
+def test_no_agent_reads_every_transcript(machine, transcript, monkeypatch, command):
+    read_nothing(monkeypatch)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    result = machine.run(command)
+    assert result.exit_code == 1 and "only the owner runs it" in result.output
+
+
+@pytest.mark.parametrize("command", [*PLANS.values(), *COMMANDS.values()])
+@pytest.mark.parametrize("state", ["in use", "broken", "lost"])
+def test_nothing_is_read_where_there_are_rules(
+    machine, transcript, tmp_path, monkeypatch, command, state
+):
+    if command == COMMANDS["local"]:
+        return  # A local sync asks the rules about each file.
+    read_nothing(monkeypatch)
+    rules = tmp_path / "rules.py"
+    rules.write_text(CLOSED if state == "in use" else "nonsense(")
+    if state == "lost":  # They were in use, and then the setting went missing.
+        init_db(machine.db)
+        with contextlib.closing(sqlite3.connect(machine.db)) as conn, conn:
+            set_meta(conn, "local_rules_in_use", "1")
+    else:
+        (tmp_path / ".logpile-rules").write_text(str(rules))
+    more = ["--readable"] if command in COMMANDS.values() else []
+    result = machine.run(command, *more)
+    assert result.exit_code == 1 and "rules" in result.output
+    assert not isinstance(result.exception, AssertionError) and machine.untouched()
+
+
+def test_the_word_none_means_that_there_are_no_rules(machine, transcript, tmp_path):
+    (tmp_path / ".logpile-rules").write_text("none")
+    assert machine.run(PLANS["plan"]).exit_code == 0
 
 
 def test_no_test_can_see_the_real_home():
@@ -86,8 +152,34 @@ def test_no_test_can_see_the_real_home():
         assert Path(place).is_relative_to(os.environ["HOME"])
 
 
+def test_the_suite_stops_if_it_sees_the_real_home():
+    """Here logpile is imported first, so it knows the real home folder."""
+
+    real = pwd.getpwuid(os.getuid()).pw_dir
+    root = Path(__file__).parents[1]
+    code = (
+        "import sys, logpile.cli, pytest; "
+        "sys.exit(pytest.main(['-q', 'tests/test_readable_upload.py', '-k', 'nothing']))"
+    )
+    env = {
+        **os.environ,
+        "HOME": real,
+        "PYTHONPATH": os.pathsep.join([str(root), *sys.path]),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "can see the real home folder" in done.stdout + done.stderr
+
+
 def test_a_local_sync_needs_no_word(machine):
-    machine.run("local")
+    machine.run(COMMANDS["local"])
     assert machine.local.called and not machine.store.called
 
 
