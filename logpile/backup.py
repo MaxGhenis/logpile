@@ -10,7 +10,7 @@ import re
 import sqlite3
 import tempfile
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -1355,6 +1355,21 @@ class SupabaseArchive:
         return [dict(row) for row in rows]
 
 
+def _rules_in_use(db_path: Path | None) -> bool:
+    """Whether this machine has local rules, by its setting or by its index."""
+
+    if db_path is not None and Path(db_path).is_file():
+        conn = sqlite3.connect(_sqlite_readonly_uri(Path(db_path)), uri=True)
+        with closing(conn):
+            known = "SELECT 1 FROM sqlite_master WHERE name = 'logpile_meta'"
+            if conn.execute(known).fetchone():
+                return load_local_rules(Path.home(), conn, remember=False).in_use
+    # No index, or one from before there were rules: only the setting counts.
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE logpile_meta (key TEXT, value TEXT)")
+        return load_local_rules(Path.home(), conn, remember=False).in_use
+
+
 def check_backup_may_read(db_path: Path | None = None) -> None:
     """Refuse where reading every transcript would pass by this machine's rules.
 
@@ -1367,26 +1382,12 @@ def check_backup_may_read(db_path: Path | None = None) -> None:
         raise ValueError(
             "This reads every transcript, so only the owner runs it, not an agent."
         )
-    indexed = db_path is not None and Path(db_path).is_file()
-    conn = sqlite3.connect(
-        _sqlite_readonly_uri(Path(db_path)) if indexed else ":memory:", uri=indexed
-    )
     try:
-        if (
-            not indexed
-            or not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE name = 'logpile_meta'"
-            ).fetchone()
-        ):
-            # No index, or one from before there were rules: only the setting counts.
-            conn.close()
-            conn = sqlite3.connect(":memory:")
-            conn.execute("CREATE TABLE logpile_meta (key TEXT, value TEXT)")
-        in_use = load_local_rules(Path.home(), conn, remember=False).in_use
-    except sqlite3.Error as exc:
-        raise ValueError(f"The index can't be read ({type(exc).__name__}).") from None
-    finally:
-        conn.close()
+        in_use = _rules_in_use(db_path)
+    except (OSError, sqlite3.Error) as exc:
+        raise RuntimeError(
+            f"Could not read configured Logpile database at {db_path}: {exc}"
+        ) from exc
     if in_use:
         raise ValueError(
             f"This machine has rules about which transcripts may be opened (~/{SETTING})."
@@ -1405,8 +1406,8 @@ def check_readable_upload(readable: bool, db_path: Path | None = None) -> None:
     if not readable:
         raise ValueError(
             "This uploads every transcript and Codex's log database as readable text "
-            "and leaves nothing out. 'logpile archive push' encrypts them and keeps to your lists. If "
-            "readable text is what you want, add --readable."
+            "and leaves nothing out. 'logpile archive push' encrypts transcripts and "
+            "keeps to your lists. If readable text is what you want, add --readable."
         )
 
 
