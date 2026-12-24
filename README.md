@@ -512,6 +512,20 @@ Rules support modes `equals`, `contains`, `prefix`, `suffix`, `regex`, `fuzzy` (
 
 ### Ignore files and inline markers
 
+`~/.logpile-rules` names a Python file that says which transcripts no script may
+open on this machine. The file holds one function, `closed(paths)`, which returns
+the ones among them that must stay closed. A sync asks it about each new or
+changed transcript, and about the folder that the session ran in, before it opens
+the file. Any doubt keeps a file closed: with a missing or broken rule file a sync
+opens nothing, and once rules were in use, it stops if the setting is gone. Write
+`none` into the setting to sync without rules again.
+
+- A new session's folder may only be known from the file itself. Then the file is
+  opened once; if the folder is closed, nothing of it is kept.
+- What is in the index already stays there, and stays searchable.
+- `logpile may-move` asks the rules too. `logpile show`, `logpile search --raw`,
+  the web page and `logpile backup` don't.
+
 `~/.logpile-ignore` (and legacy `~/.agentus-ignore`) skip files at sync time, gitignore-style:
 
 ```

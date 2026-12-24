@@ -239,6 +239,14 @@ CREATE TABLE IF NOT EXISTS sync_copy_retries (
     attempted_at TEXT NOT NULL
 );
 
+-- Transcripts that turned out to belong to a folder that the local rules keep
+-- closed (see local_rules.py). Nothing else of them is kept, and they are not
+-- opened again to find that out.
+CREATE TABLE IF NOT EXISTS closed_transcripts (
+    source_path TEXT PRIMARY KEY,
+    folder TEXT NOT NULL
+);
+
 -- Usage bucketed by UTC day of the underlying events. Sessions can span
 -- weeks, so date-bucketed rollups must come from here, not from attributing
 -- whole-session totals to first_timestamp.
