@@ -574,11 +574,15 @@ def test_what_was_noted_wrongly_is_found_out_and_said(world, tmp_path, told_by, 
         reason = archive.DAMAGED if "sha256" in wrong else archive.MISTAKEN
         assert _bad(world.verify(key=True)) == {reason}
     if told_by != "rebuild" and "sha256" not in wrong:
-        # It is kept, everything says so from now on, and what was noted stays.
-        with pytest.raises(archive.Contradiction, match="Run 'archive rebuild'"):
-            world.push()
-        assert archive.MISTAKEN in _bad(world.verify())
+        # It is kept, every check says so from now on, and what was noted stays.
+        for _ in range(2):
+            assert _bad(world.verify()) == {archive.MISTAKEN}
         assert world.catalog.find(session_id)[0].facts == noted
+        assert not world.catalog.get(version.id).read_back
+        # As long as it isn't cleared up, it doesn't count, so the session goes up.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(archive, "upload_session", mock.Mock(return_value="sent"))
+            assert world.push().counts == {"sent": 1}
     # A rebuild asks the session itself, and that counts.
     assert world.rebuild("new.db") == archive.Rebuilt(1, 1, 0, 0)
     assert not world.catalog.mistaken()
@@ -705,8 +709,6 @@ def test_a_wrong_record_that_is_left_alone_leads_nobody_in_a_circle(world, wrong
     del world.store.objects[version.record]
     assert world.rebuild("new.db").clean
     assert _bad(world.verify(key=True)) == {archive.MISTAKEN}
-    with pytest.raises(archive.Contradiction, match="Run 'archive rebuild'"):
-        world.push()
     assert world.rebuild("new.db").clean
     assert world.catalog.get(version.id).facts == version.facts
     world.add(text="new")
@@ -750,7 +752,64 @@ def test_a_wrong_size_in_a_record_is_a_contradiction(world, tmp_path, with_key):
         world.restore(session_id, dest=tmp_path / "out")
 
 
-def test_a_push_stops_at_a_contradiction(world):
+@pytest.mark.parametrize("answer", ["none", "damaged", "gone"])
+def test_a_wrong_note_stays_marked_until_the_session_has_answered(world, owner, answer):
+    """Its session is no longer here, and a session that is here has its files."""
+
+    away, path = world.add(text="away")
+    here, _ = world.add(text="here")
+    world.push()
+    version, ours = (world.catalog.find(i)[0] for i in (away, here))
+    names = ("session_id", "files", "stem", "source_path")
+    _plant(world, version, **{key: ours.facts[key] for key in names})
+    del world.store.objects[version.record]
+    path.unlink()
+    world.rebuild("catalog.db")  # Knows it rightly, so forget all of it.
+    world.catalog.conn.execute("DELETE FROM versions")
+    assert owner("rebuild").exit_code == 0
+    assert archive.MISTAKEN in owner("verify", "--open", "--all").output
+    data = archive._data_name(version.id)
+    whole = world.store.objects[data]
+    for _ in range(2):
+        with pytest.MonkeyPatch.context() as patch:
+            if answer == "none":
+                _silent(world, patch, {data})
+            elif answer == "damaged":
+                world.store.objects[data] = whole[:-1]
+            else:
+                world.store.objects.pop(data, None)
+            assert owner("rebuild").exit_code == 1
+            # What is here goes up all the same, and the note is not forgotten.
+            result = owner("push")
+            assert result.exit_code == 0 and "Run 'archive rebuild'" in result.output
+            result = owner("verify", "--all")
+            assert result.exit_code == 1 and archive.MISTAKEN in result.output
+    world.store.objects[data] = whole
+    result = owner("verify", "--all")  # Without the key it can't be cleared up.
+    assert result.exit_code == 1 and archive.MISTAKEN in result.output
+    assert owner("rebuild").exit_code == 0
+    assert world.catalog.get(version.id).facts == version.facts
+    assert owner("push").exit_code == 0 == owner("verify", "--open", "--all").exit_code
+
+
+def test_an_unreadable_record_leaves_the_question_to_the_session(world):
+    """One record is damaged, and the other one, which is wrong, was believed."""
+
+    session_id, _ = world.add()
+    world.push()
+    version = world.catalog.find(session_id)[0]
+    _plant(world, version, source="x")
+    world.store.objects[version.record] = b"damaged"
+    data = archive._data_name(version.id)
+    with pytest.MonkeyPatch.context() as patch:
+        _silent(world, patch, {data})
+        assert not world.rebuild("new.db").clean
+    assert world.catalog.get(version.id).facts["source"] == "x"
+    assert world.rebuild("new.db").clean
+    assert world.catalog.get(version.id).facts == version.facts
+
+
+def test_a_push_goes_on_past_a_contradiction(world):
     world.add()
     world.push()
     (version,) = map(world.catalog.get, world.catalog.ids())
@@ -758,9 +817,10 @@ def test_a_push_stops_at_a_contradiction(world):
     world.catalog.conn.execute(
         "UPDATE versions SET facts = ?", (archive._canonical(wrong).decode(),)
     )
-    with pytest.raises(archive.Contradiction):
-        world.push()
+    world.catalog.looked(version.id, False)
+    assert world.push().counts == {"uploaded": 1}
     assert world.catalog.mistaken() == [version.id]
+    assert world.push().counts == {"already archived": 1}
 
 
 def test_a_rebuild_says_what_it_finds_out_about_known_data(world):
@@ -1154,11 +1214,11 @@ def test_a_backslash_in_a_name_comes_back(world, tmp_path):
     assert snapshot(tmp_path / "out" / session_id) == before
 
 
-@pytest.mark.parametrize("name", ["../x", "/tmp/x", "a/../../x", "a//b", "./x", ""])
+@pytest.mark.parametrize("name", ["../x", "/tmp/x", "a/../../x", "a//b", "./x"])
 def test_unsafe_names_are_refused(name):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
-        tar.addfile(tarfile.TarInfo(name or "a\\b"))
+        tar.addfile(tarfile.TarInfo(name))
     buffer.seek(0)
     with pytest.raises(ArchiveError):
         archive._read_members(buffer)
@@ -1932,11 +1992,16 @@ def _live_through(root, steps, ending):
         if beside := sorted(truth.keys() & there):
             version_id = beside[number % len(beside)]
             right = truth[version_id]
+            other = truth[beside[(number + 1) % len(beside)]]
+            names = ("session_id", "files", "stem", "source_path")
             wrong = (
                 {"source": "x"},
                 {"sha256": "0" * 64},
                 {"size": right["size"] + 1},
-            )[number % 3]
+                {key: other[key] for key in names},
+            )[number // 2 % 4]
+            if {**right, **wrong} == right:
+                return
             contradicted.add(version_id)
             archive._send_record(
                 *(store, mock.Mock(), {**right, **wrong}, "made-up"),
@@ -2004,7 +2069,8 @@ def _live_through(root, steps, ending):
                     (knew, trial), store.noticed = mac.knows(), mac.noticed
                 with mac.opened() as catalog:
                     found = archive.rebuild_catalog(store, catalog, b"made-up")
-                    assert not catalog.mistaken()
+                    # What was noted wrongly is right now, or complained about.
+                    assert not (found.clean and catalog.mistaken())
                 clean = found.clean
                 if clean:
                     now, _ = mac.knows()
@@ -2074,7 +2140,12 @@ def _live_through(root, steps, ending):
             assert clean, f"{step} still complains at the end"
         if turn == len(steps) + len(after) - 1 and units:
             # What was lost for good may be called lost, and nothing else.
-            assert set(complaints) <= {archive.DAMAGED}
+            assert set(complaints) <= {archive.DAMAGED, archive.MISTAKEN}
+            with mac.opened() as catalog:
+                for version_id in catalog.mistaken():
+                    data = store.objects.get(archive._data_name(version_id), b"")
+                    right = truth.get(version_id, {"sha256": None})["sha256"]
+                    assert hashlib.sha256(data).hexdigest() != right
         if turn == len(steps) + len(after) - 2:
             there = restorable(store.as_if_healed(but=store.originals))
             assert {unit.main["file_hash"] for unit in units} <= there
@@ -2814,9 +2885,70 @@ def test_everything_comes_back_on_a_new_machine(world, owner, tmp_path, monkeypa
     assert '"changed"' in (out / paths[0].name).read_text()
 
 
+@pytest.mark.parametrize("why", ["silent", "stopped", "damaged"])
+def test_restoring_everything_says_what_is_not_known_here(
+    world, owner, tmp_path, monkeypatch, why
+):
+    monkeypatch.setattr(archive, "TRIAL", 25)
+    for index in range(3):
+        world.add(text=str(index))
+    owner("push")
+    shutil.rmtree(world.home / ".claude")
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "new-mac")
+    result = owner("restore", "--all")
+    assert result.exit_code == 1  # Nothing is known here yet.
+    assert owner("rebuild").exit_code == 0
+    last = world.catalog_now().get(world.catalog_now().ids()[-1])
+    monkeypatch.setattr(archive_cli, "STATE", tmp_path / "newer-mac")
+    both = {last.record, archive._data_name(last.id)}
+    with pytest.MonkeyPatch.context() as patch:
+        if why == "silent":
+            _silent(world, patch, both)
+        elif why == "damaged":
+            world.store.objects.update(dict.fromkeys(both, b"damaged"))
+        else:
+            real, left = archive.Catalog.add, iter([None, None])
+
+            def add(*args, **options):
+                next(left)
+                return real(*args, **options)
+
+            patch.setattr(archive.Catalog, "add", add)
+        assert owner("rebuild").exit_code != 0
+    for _ in range(2):
+        result = owner("restore", "--all")
+        assert result.exit_code == 1 and f"{archive.UNKNOWN}: 1" in result.output
+        assert "Run 'archive rebuild'" in result.output
+    assert len(list(world.home.rglob("*.jsonl"))) == 2
+
+
+def test_restoring_everything_goes_on_past_a_folder_that_refuses(world, owner):
+    paths = [world.add(text=str(index))[1] for index in range(2)]
+    world.push()
+    for path in paths:
+        path.unlink()
+    real, first = tempfile.mkdtemp, iter([True])
+
+    def mkdtemp(*args, **options):
+        if options.get("prefix", "").startswith(".logpile") and next(first, False):
+            raise PermissionError(13, "Permission denied")
+        return real(*args, **options)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tempfile, "mkdtemp", mkdtemp)
+        result = owner("restore", "--all")
+    assert result.exit_code == 1
+    assert "not restored: 1" in result.output and "restored: 1" in result.output
+    assert "Permission denied" in result.output
+    result = owner("restore", "--all")
+    assert result.exit_code == 0 and "already there: 1" in result.output
+
+
 def test_restore_wants_one_session_or_all(world, owner):
     for args in ((), ("x", "--all"), ("--all", "--version", "2")):
         assert owner("restore", *args).exit_code == 2
+    result = owner("restore", "--all")
+    assert result.exit_code == 1 and "knows no stored session" in result.output
     world.add()
     owner("push")
     with pytest.raises(ArchiveError, match="not this archive's key"):
@@ -3149,9 +3281,10 @@ def test_a_wrong_note_is_said_by_every_command(world, owner, tmp_path):
     ids = [world.add(text=str(index))[0] for index in range(2)]
     owner("push")
     world.catalog.set_mistaken(world.catalog.find(ids[0])[0].id)
-    for command in ("push", "verify"):
+    for command, exit_code in (("push", 0), ("verify", 1)):
         result = owner(command)
-        assert result.exit_code == 1 and "Run 'archive rebuild'" in result.output
+        assert result.exit_code == exit_code
+        assert "Run 'archive rebuild'" in result.output
     result = owner("restore", ids[1], "--to", str(tmp_path / "out"))
     assert result.exit_code == 0 and "Run 'archive rebuild'" in result.output
     for command in ("rebuild", "push", "verify"):

@@ -402,8 +402,9 @@ logpile archive restore --all --to ~/restored-sessions
 
 Both ask for the ten words. A restore never replaces a file. Each session comes
 back in its newest version; if that one is damaged, in the newest whole one, and
-the command says so and ends with exit 1. If it stops, run it again: it goes on
-with what isn't there yet.
+the command says so. It ends with exit 1 if any session isn't back in its newest
+version, also if the bucket lists something that `rebuild` couldn't read. If it
+stops, run it again: it goes on with what isn't there yet.
 
 `push` sends only what `~/.logpile-archive/policy.json` allows, and leaves out
 and counts everything else:
@@ -466,9 +467,10 @@ file is never taken for the archive's key.
 and run again; until one has finished, nothing goes up from this machine. If a
 record is lost or damaged, or two contradict each other, it reads the session
 itself. Nothing learned that way counts as archived before it was downloaded. If
-what this machine noted about a session turns out wrong, `push` and `verify` say so
-and nothing goes up until `rebuild` has asked the session itself and noted what it
-says. That is the only thing that changes what is known already. `push` says how many sessions are noted
+what this machine noted about a session turns out wrong, that note counts for
+nothing, and `push`, `verify` and `restore` say so, until `rebuild` has asked the
+session itself and noted what it says. That is the only thing that changes what is
+known already. `push` says how many sessions are noted
 here and how many of them the bucket lists. Write that number down: a new machine
 can't tell that someone removed one.
 

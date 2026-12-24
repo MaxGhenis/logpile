@@ -25,6 +25,7 @@ from .archive_policy import (
 )
 
 STATE = Path.home() / ".logpile-archive"
+BEHIND = "This machine's catalog is behind. Run 'archive rebuild'."
 RECOVERY_NOTE = b"""Encrypted archive of agent sessions, made by Logpile.
 
 To recover on a new computer you need this bucket and the ten words.
@@ -225,6 +226,7 @@ def archive_push(policy, db, settle_days, new_trial):
     from .archive import (
         ArchiveError,
         Catalog,
+        Contradiction,
         Patience,
         check_ready,
         push,
@@ -270,6 +272,8 @@ def archive_push(policy, db, settle_days, new_trial):
         f"Noted here: {sessions} sessions in {versions} versions. The bucket lists "
         f"{listed} of these versions, and {len(unknown)} that aren't noted here."
     )
+    if catalog.mistaken():
+        click.echo(Contradiction())
     if result.stopped:
         click.echo(f"Stopped early: {result.stopped}")
     if result.trial and result.good and not result.stuck:
@@ -342,7 +346,7 @@ def archive_verify(sample, everything, with_key):
     if counts[MISTAKEN]:
         click.echo(Contradiction())
     if counts[UNKNOWN]:
-        click.echo("This machine's catalog is behind. Run 'archive rebuild'.")
+        click.echo(BEHIND)
     if counts[UNSAVED]:
         click.echo("The next 'archive push' stores the recovery files again.")
     if was_on_trial and not on_trial:
@@ -366,6 +370,7 @@ def archive_restore(session_id, everything, dest, version, key):
         raise click.UsageError("Give one session's ID, or --all without --version.")
     _owner_only()
     from .archive import (
+        UNKNOWN,
         ArchiveError,
         Catalog,
         Contradiction,
@@ -390,6 +395,8 @@ def archive_restore(session_id, everything, dest, version, key):
             counts = restore_all(_store(), catalog, identity, dest=dest, say=click.echo)
             for reason, count in sorted(counts.items()):
                 click.echo(f"{reason}: {count}")
+            if counts[UNKNOWN]:
+                click.echo(BEHIND)
             if not all_restored(counts):
                 raise SystemExit(1)
             return
@@ -401,7 +408,7 @@ def archive_restore(session_id, everything, dest, version, key):
             dest=dest,
             version=version,
         )
-    except ArchiveError as exc:
+    except (ArchiveError, OSError) as exc:
         _fail(exc)
     if (versions := len(catalog.find(session_id))) > 1:
         click.echo(f"Version {version} of {versions}; --version picks another.")
