@@ -36,7 +36,7 @@ from .parsers import (
 )
 
 SETTING = ".logpile-rules"
-_IN_USE = "local_rules_in_use"
+IN_USE = "local_rules_in_use"
 _MODULE = "_logpile_local_rules"
 # Where a line may give a working folder. _own_folders tells whether it does.
 _HINT = re.compile(rb'"cwd"\s*:\s*"(?:[^"\\]|\\.)*"|<cwd>(?:[^"\\<]|\\.)*</cwd>')
@@ -97,7 +97,7 @@ def load_local_rules(
     try:
         place = setting.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
-        if get_meta(conn, _IN_USE) == "1":
+        if get_meta(conn, IN_USE) == "1":
             raise LocalRulesError(
                 f"The setting ~/{SETTING} is gone, so nothing was opened. Put it "
                 "back, or write the word none into it to go on without rules."
@@ -106,7 +106,7 @@ def load_local_rules(
     except (OSError, ValueError):
         raise LocalRulesError(f"~/{SETTING} can't be read.") from None
     if remember:
-        set_meta(conn, _IN_USE, None if place == "none" else "1")
+        set_meta(conn, IN_USE, None if place == "none" else "1")
         conn.commit()
     if place == "none":
         return LocalRules(None)

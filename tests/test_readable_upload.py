@@ -161,6 +161,30 @@ def test_another_homes_rules_count_too(
     assert not isinstance(result.exception, AssertionError) and machine.untouched()
 
 
+@pytest.mark.parametrize("command", [*PLANS.values(), COMMANDS["push"]])
+def test_another_homes_rules_are_not_run(machine, transcript, tmp_path, command):
+    """They are a Python file, and that folder can be somebody else's."""
+
+    other, ran = tmp_path / "other-home", tmp_path / "ran"
+    other.mkdir()
+    rules = other / "rules.py"
+    rules.write_text(f"open({str(ran)!r}, 'w')\n{CLOSED}")
+    (other / ".logpile-rules").write_text(str(rules))
+    more = ["--readable"] if command == COMMANDS["push"] else []
+    result = machine.run(command, "--home", str(other), *more)
+    assert result.exit_code == 1 and str(other / ".logpile-rules") in result.output
+    assert not ran.exists()
+
+
+def test_a_setting_that_cannot_be_read_counts_as_rules(
+    machine, transcript, tmp_path, monkeypatch
+):
+    read_nothing(monkeypatch)
+    (tmp_path / ".logpile-rules").mkdir()
+    result = machine.run(PLANS["plan"])
+    assert result.exit_code == 1 and "rules" in result.output
+
+
 @pytest.mark.parametrize("where", ["the usual index", "a short path"])
 def test_lost_rules_are_noticed_with_any_index(
     machine, transcript, tmp_path, monkeypatch, where

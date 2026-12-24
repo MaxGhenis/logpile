@@ -15,12 +15,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .agents import agent_session
+from .db import get_meta
 from .discovery import (
     DiscoveredTranscript,
     discover_transcripts,
     transcript_roots,
 )
-from .local_rules import SETTING, load_local_rules
+from .local_rules import IN_USE, SETTING
 from .parsers import _extract_text, _normalize_codex_record
 
 MAX_TEXT_CHARS = 12_000
@@ -1355,22 +1356,22 @@ class SupabaseArchive:
         return [dict(row) for row in rows]
 
 
-def _rules_in_use(home: Path, index: Path) -> bool:
-    """Whether this home has local rules, by its setting or by this index."""
+def _rules_were_in_use(index: Path) -> bool:
+    """Whether this index notes that a sync used local rules."""
 
     try:
         os.stat(index)
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    else:
         with closing(sqlite3.connect(_sqlite_readonly_uri(index), uri=True)) as conn:
             known = "SELECT 1 FROM sqlite_master WHERE name = 'logpile_meta'"
-            if conn.execute(known).fetchone():
-                return load_local_rules(home, conn, remember=False).in_use
-    # No index, or one from before there were rules: only the setting counts.
-    with closing(sqlite3.connect(":memory:")) as conn:
-        conn.execute("CREATE TABLE logpile_meta (key TEXT, value TEXT)")
-        return load_local_rules(home, conn, remember=False).in_use
+            if not conn.execute(known).fetchone():
+                return False  # From before there were rules.
+            return get_meta(conn, IN_USE) == "1"
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, sqlite3.Error) as exc:
+        raise RuntimeError(
+            f"Could not read configured Logpile database at {index}: {exc}"
+        ) from exc
 
 
 def check_backup_may_read(home: Path, db_path: Path | None = None) -> None:
@@ -1388,22 +1389,24 @@ def check_backup_may_read(home: Path, db_path: Path | None = None) -> None:
             "This reads every transcript, so only the owner runs it, not an agent."
         )
     for place in dict.fromkeys((Path.home(), Path(home).expanduser())):
-        indexes = [place / "logpile" / "logpile.db"]
-        if db_path is not None:
-            indexes.append(Path(db_path).expanduser())
-        for index in indexes:
-            try:
-                in_use = _rules_in_use(place, index)
-            except (OSError, sqlite3.Error) as exc:
-                raise RuntimeError(
-                    f"Could not read configured Logpile database at {index}: {exc}"
-                ) from exc
-            if in_use:
-                raise ValueError(
-                    "There are rules about which transcripts may be opened "
-                    f"({place / SETTING}). This command would read all of them, so it "
-                    "doesn't run here."
-                )
+        setting = place / SETTING
+        try:
+            # Any rules mean no, so they aren't loaded: loading them runs their
+            # code, and another home folder can be somebody else's.
+            if setting.read_text(encoding="utf-8").strip() == "none":
+                continue
+        except FileNotFoundError:
+            indexes = [place / "logpile" / "logpile.db"]
+            if db_path is not None:
+                indexes.append(Path(db_path).expanduser())
+            if not any(map(_rules_were_in_use, indexes)):
+                continue
+        except (OSError, ValueError):
+            pass  # A setting that can't be read may name rules.
+        raise ValueError(
+            "There are rules about which transcripts may be opened, or there were "
+            f"({setting}). This command would read all of them, so it doesn't run here."
+        )
 
 
 def check_readable_upload(
