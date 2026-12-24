@@ -1746,7 +1746,9 @@ def _live_through(root, steps, ending):
                 raise
             assert catalog.get(version.id).read_back and catalog.mistaken() == wrong
             came = hashlib.sha256(path.read_bytes()).hexdigest()
-            assert came == truth[version.id]["files"][0]["sha256"]
+            # Of one whose upload was cut off, only the bucket tells.
+            right = truth.get(version.id, version.facts)
+            assert came == right["files"][0]["sha256"]
 
     mac = machine()
     # Once all harm is healed, nothing may stand in the way for good. Nor may it
