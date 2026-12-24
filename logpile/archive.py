@@ -1412,7 +1412,8 @@ def push(
         chosen = choose_trial(store, catalog, selection, settled_ns, listing, patience)
         if not chosen:
             result.stopped = "no session is ready to go up"
-            result.counts[SILENT] = patience.missed
+            if patience.missed:
+                result.counts[SILENT] = patience.missed
             return result
         catalog.start_trial(chosen)
     trial = set(catalog.trial())

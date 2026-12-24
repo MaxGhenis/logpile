@@ -2501,6 +2501,7 @@ def test_an_empty_trial_is_never_saved(world, owner):
     result = owner("push")
     assert result.exit_code == 1 and "no session is ready" in result.output
     assert world.catalog.trial() is None
+    assert archive.SILENT not in result.output
     os.utime(path, ns=(OLD_NS, OLD_NS))
     assert "uploaded: 1" in owner("push").output
 
