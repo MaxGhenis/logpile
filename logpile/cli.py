@@ -551,38 +551,45 @@ def may_move_command(session_ids, db):
 
     Prints one line per SESSION_ID: the id, "yes" or "no", and for no the reason,
     separated by tabs. "-" reads the ids from standard input, one per line. It
-    reads each session's transcript file to compare its bytes, prints no text,
-    title or path, and changes nothing.
+    looks through the session folders once, reads the asked sessions' transcripts
+    to compare their bytes, and prints no text, title or path. It writes nothing
+    to the index; SQLite may leave its two small side files beside it.
 
     Act only on a line that says yes, and ask again right before a file goes: it
-    may have grown. A yes speaks for search only, and for the transcript file
-    itself, not for the folder beside it. Keep a copy of the bytes elsewhere.
+    may have grown. Ask only about sessions that ended long ago, because a file
+    that is written again starts anew. A yes speaks for search only, and for the
+    transcripts, not for the folders beside them: keep the bytes elsewhere.
     """
     from contextlib import closing
 
+    from .discovery import discover_transcripts
     from .search import may_move_files
 
-    ids = [
-        line
-        for item in session_ids
-        for line in (sys.stdin.read().split("\n") if item == "-" else [item])
-        if line
-    ]
+    ids: list[str] = []
+    for item in session_ids:
+        if item == "-":
+            given = sys.stdin.buffer.read().decode("utf-8", "replace")
+            ids += given.removesuffix("\n").split("\n")
+        else:
+            ids.append(item)
+    if not all(item.isprintable() and item.strip() for item in ids):
+        raise click.UsageError("An id is empty or holds a control character.")
     all_may = True
     try:
-        # Read-only, so that asking never upgrades or changes an index.
+        # Read-only, so that asking never upgrades an index.
         uri = f"{Path(db).resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
-            for session_id, reason in may_move_files(conn, ids):
+            here = (found.path for found in discover_transcripts(Path.home()))
+            for session_id, reason in may_move_files(conn, ids, here):
                 all_may = all_may and reason is None
-                click.echo(
-                    f"{session_id}\tyes"
-                    if reason is None
-                    else f"{session_id}\tno\t{reason}"
-                )
+                answer = "yes" if reason is None else f"no\t{reason}"
+                click.echo(f"{session_id}\t{answer}")
     except (sqlite3.Error, ValueError) as exc:
         raise click.ClickException(str(exc)) from None
+    except OSError as exc:
+        # Its message would hold a path.
+        raise click.ClickException(f"A folder can't be read: {exc.strerror}") from None
     if not all_may:
         raise SystemExit(1)
 

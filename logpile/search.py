@@ -1234,7 +1234,8 @@ _BACKFILL_ROWS_SQL = """
         st.metadata_hash AS indexed_metadata_hash,
         st.transcript_status AS indexed_transcript_status,
         st.last_error AS indexed_last_error,
-        st.transcript_offset AS indexed_transcript_offset
+        st.transcript_offset AS indexed_transcript_offset,
+        st.transcript_prefix_sha256 AS indexed_transcript_prefix
     FROM sessions AS s
     LEFT JOIN users AS u ON u.username = s.username
     LEFT JOIN session_search_state AS st
@@ -1380,55 +1381,99 @@ def _count_unconfirmed_files(conn: sqlite3.Connection) -> int:
 
 
 def may_move_files(
-    conn: sqlite3.Connection, session_ids: Iterable[str]
+    conn: sqlite3.Connection, session_ids: Iterable[str], transcripts: Iterable[Path]
 ) -> Iterator[tuple[str, str | None]]:
-    """Whether search keeps each session's text once its own file is gone.
+    """Whether search keeps each session's text once its own files are gone.
 
-    Yields each id with None for yes, or with the reason for no. Yes means that
-    every file at the session's paths has the very bytes its indexed text was
-    read from, at this moment, for every session that has this file. So ask
-    again right before each file goes: it may have grown.
+    Yields each id with None for yes, or with the reason for no. ``transcripts``
+    are all that a sync would find here: with the session's file gone, it takes
+    another one of the same name, and that one's text replaces this one's. So
+    yes means that every file of the session, wherever it lies, has the very
+    bytes that its indexed text was read from, and that the same holds for each
+    session that shares a file with it.
 
-    This speaks for search only, and for the transcript file itself, not for the
-    folder beside it. The bytes have to be kept elsewhere first.
+    Ask again right before each file goes: it may have grown. This speaks for
+    search only, and for transcripts, not for the folders beside them.
     """
     if get_meta(conn, "search_text_rechecked") is None or get_meta(
         conn, "search_fts_generation"
     ) != str(SEARCH_INDEX_VERSION):
         # An older Logpile's rows all look complete, though it compared nothing.
         raise ValueError("This index has not been upgraded, so it proves nothing.")
-    sharing: dict[str, set[str]] = {}
-    for row in conn.execute(
-        "SELECT session_id, shared_path, source_path FROM sessions"
-    ):
-        for name in {row["shared_path"], row["source_path"]} - {None, ""}:
-            sharing.setdefault(str(Path(name)), set()).add(row["session_id"])
-    for session_id in session_ids:
-        found = _candidate_rows(conn, [session_id])
-        yield session_id, _why_not_move(conn, found[0], sharing) if found else _UNKNOWN
+    asked = list(session_ids)
+    wanted = set(asked)
+    copies: dict[str, set[Path]] = {}
+    linked: set[str] = set()
+    for path in transcripts:
+        if path.stem in wanted:
+            copies.setdefault(path.stem, set()).add(path)
+        if path.is_symlink():
+            linked.add(os.path.realpath(path))
+    # One view of the index, whatever a sync commits meanwhile.
+    conn.execute("BEGIN")
+    try:
+        sharing: dict[str, set[str]] = {}
+        for row in conn.execute(
+            "SELECT session_id, shared_path, source_path FROM sessions"
+        ):
+            for name in {row["shared_path"], row["source_path"]} - {None, ""}:
+                sharing.setdefault(str(Path(name)), set()).add(row["session_id"])
+        for session_id in asked:
+            found = _candidate_rows(conn, [session_id])
+            yield (
+                session_id,
+                _why_not_move(
+                    conn, found[0], sharing, copies.get(session_id, set()), linked
+                )
+                if found
+                else "not in the index",
+            )
+    finally:
+        conn.rollback()
 
 
-_UNKNOWN = "not in the index"
 _NO_HASH = "no full hash of its file is recorded"
+_UNCONFIRMED = "search has not confirmed its text"
 
 
 def _why_not_move(
-    conn: sqlite3.Connection, row: Any, sharing: dict[str, set[str]]
+    conn: sqlite3.Connection,
+    row: Any,
+    sharing: dict[str, set[str]],
+    copies: set[Path],
+    linked: set[str],
 ) -> str | None:
     reason = _why_unproven(row)
     if reason == _NO_HASH:
         return reason
-    paths = _transcript_paths(row)
-    if not paths:
+    own = _transcript_paths(row)
+    if not own:
         return f"no file here; {reason}" if reason else "no file here"
     try:
-        if any(file_hash(path) != row["file_hash"] for path in paths):
+        # A link would leave another name of the file behind, or take it away.
+        if any(
+            path.is_symlink()
+            or path.stat().st_nlink > 1
+            or os.path.realpath(path) in linked
+            for path in own
+        ):
+            return "a link leads to its file"
+        scans = [scan_transcript(path) for path in own]
+        if any(scan.sha256 != row["file_hash"] for scan in scans):
             return "its file has other bytes than the recorded version"
+        if any(file_hash(path) != row["file_hash"] for path in copies - set(own)):
+            return "another file with its id has other bytes"
     except OSError:
-        return "its file can't be read"
+        return "a file of it can't be read"
     if reason:
         return reason
-    others = {name for path in paths for name in sharing[str(path)]}
+    # What was indexed, by its own checkpoint, is this file up to its last line.
+    if (row["indexed_transcript_offset"], row["indexed_transcript_prefix"]) != (
+        scans[0].line_end,
+        scans[0].line_end_sha256,
+    ):
+        return _UNCONFIRMED
+    others = {name for path in own for name in sharing.get(str(path), ())}
     for other in _candidate_rows(conn, sorted(others - {row["session_id"]})):
         if _why_unproven(other) or other["file_hash"] != row["file_hash"]:
             return "it shares its file with a session that search has not confirmed"
@@ -1442,7 +1487,7 @@ def _why_unproven(row: Any) -> str | None:
     if len(row["file_hash"] or "") != 64:
         return _NO_HASH
     if not _state_is_current(row) or row["indexed_artifact_hash"] is not None:
-        return "search has not confirmed its text"
+        return _UNCONFIRMED
     return None
 
 
