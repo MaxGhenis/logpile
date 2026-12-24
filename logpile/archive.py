@@ -1359,18 +1359,17 @@ def choose_trial(
 ) -> list[str]:
     """The first sessions that could go up now. Sends nothing.
 
-    When a new trial takes the place of another one, sessions whose stored
-    versions are all damaged or gone wait until it is over, so they can't keep it
-    from being passed as well. They are chosen only if there are no others.
+    One whose stored versions are all damaged or gone waits until the trial is
+    over, so it can't keep the next trial from being passed as well. Such
+    sessions are chosen only if there are no others.
     """
 
-    again = catalog.trial() is not None
     chosen: list[str] = []
     waiting: list[str] = []
     for unit in selection.allowed:
         if len(chosen) == TRIAL:
             break
-        stored = again and catalog.find(unit.main.session_id)
+        stored = catalog.find(unit.main.session_id)
         waits = stored and not _still_there(store, catalog, stored, listing, patience)
         try:
             members = session_members(unit)

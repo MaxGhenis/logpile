@@ -1708,10 +1708,11 @@ def _live_through(root, steps, ending):
         return whole
 
     def contradict(number):
-        """Add a sound record that says something else about a stored version."""
+        """Add a sound record that says something else, beside a right one."""
 
-        if truth:
-            version_id = sorted(truth)[number % len(truth)]
+        there = {_id(name) for name in store.objects if "/record-" in name}
+        if beside := sorted(truth.keys() & there):
+            version_id = beside[number % len(beside)]
             wrong = {"source": "x"} if number % 2 else {"sha256": "0" * 64}
             contradicted.add(version_id)
             archive._send_record(
@@ -1720,7 +1721,7 @@ def _live_through(root, steps, ending):
             )
 
     def restore(number):
-        """Whether a version came back, which must then be the right one."""
+        """Bring a version back, which must then be the right one."""
 
         with mac.opened() as catalog:
             if not (ids := sorted(catalog.ids())):
@@ -1728,22 +1729,23 @@ def _live_through(root, steps, ending):
             version = catalog.get(ids[number % len(ids)])
             session_id = version.facts["session_id"]
             place = [v.id for v in catalog.find(session_id)].index(version.id)
-            into = root / f"back-{secrets.token_hex(8)}"
-            how = {"dest": into, "version": place + 1}
-            path, kept = None, catalog.mistaken()
+            into, wrong = root / f"back-{secrets.token_hex(8)}", catalog.mistaken()
             try:
                 path = archive.restore_session(
-                    store, catalog, session_id, b"made-up", **how
+                    *(store, catalog, session_id, b"made-up"),
+                    dest=into,
+                    version=place + 1,
                 )
-            finally:
-                now = catalog.get(version.id)
-                if path:
-                    came = hashlib.sha256(path.read_bytes()).hexdigest()
-                    assert now.read_back
-                    assert came == truth[version.id]["files"][0]["sha256"]
-                elif version.id not in catalog.mistaken():
-                    assert not now.read_back
-                assert set(kept) <= set(catalog.mistaken())
+            except ArchiveError as exc:
+                # What it found out is kept, one way or the other.
+                if isinstance(exc, archive.Contradiction):
+                    assert version.id in catalog.mistaken()
+                else:
+                    assert not catalog.get(version.id).read_back
+                raise
+            assert catalog.get(version.id).read_back and catalog.mistaken() == wrong
+            came = hashlib.sha256(path.read_bytes()).hexdigest()
+            assert came == truth[version.id]["files"][0]["sha256"]
 
     mac = machine()
     # Once all harm is healed, nothing may stand in the way for good. Nor may it
