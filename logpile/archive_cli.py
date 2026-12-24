@@ -23,24 +23,6 @@ from .archive_policy import (
 )
 
 STATE = Path.home() / ".logpile-archive"
-TRIAL = 25
-# What makes a check fail.
-BAD = (
-    "missing",
-    "wrong size",
-    "downloaded and different",
-    "catalog parts missing",
-    "catalog parts damaged",
-    "catalog parts unknown here",
-    "catalog gaps",
-    "not in the stored catalog yet",
-)
-
-
-def _bad(counts) -> bool:
-    return any(counts[reason] for reason in BAD)
-
-
 RECOVERY_NOTE = b"""Encrypted archive of agent sessions, made by Logpile.
 
 To recover on a new computer you need this bucket and the ten words.
@@ -51,15 +33,16 @@ With Logpile: install it with age (1.3 or later) and zstd, then run
     logpile archive restore SESSION_ID
 
 Without Logpile: make a new, empty folder. Put the .age file from recovery/ and
-one object in it, open Terminal there, then run
+one object from sessions/ in it, open Terminal there, then run
 
     set -o pipefail
     age -d -i KEYFILE.age OBJECT | zstd -d --long=27 | tar -xkpf -
 
 It must ask for the ten words. If it does not, stop: that is not your key file.
-Objects under catalog/ open the same way. They list which session each object
-under sessions/ holds. The last file in each session lists the SHA-256 of every
-other file.
+Each folder under sessions/ holds one session. "data" is the session itself.
+"record-..." is small and says which session it is, so open the records first.
+Several .age files with the same start hold the same key; any one that opens will do.
+The last file in each session lists the SHA-256 of every other file.
 
 If the ten words are lost, nobody can open this archive.
 """
@@ -194,7 +177,7 @@ def archive_init():
         if not click.confirm("Did age make those words (not you)?"):
             raise ArchiveError("Run init again; the words must be age's own.")
         key.rename(folder / key_file_name(recipient))
-        catalog.set("checked_recipient", recipient)
+        catalog.set(checked_recipient=recipient)
         catalog.close()
     except ArchiveError as exc:
         _fail(exc)
@@ -218,16 +201,19 @@ def archive_plan(policy, db):
 @archive_group.command("push")
 @_policy
 @_db
-@click.option("--limit", type=click.IntRange(min=1), help="Upload at most N sessions.")
 @click.option("--settle-days", type=click.FloatRange(min=1), default=14.0)
-def archive_push(policy, db, limit, settle_days):
+@click.option("--new-trial", is_flag=True, help="Owner: choose new trial sessions.")
+def archive_push(policy, db, settle_days, new_trial):
     """Upload settled sessions, then download and compare each one."""
 
+    if new_trial:
+        _owner_only()  # Every list lets a few more sessions up.
     from .archive import (
         ArchiveError,
         Catalog,
         check_ready,
         push,
+        recovery_files,
         single_run,
         store_recovery,
     )
@@ -243,39 +229,47 @@ def archive_push(policy, db, limit, settle_days):
                 raise ArchiveError("The owner has not run 'archive init' yet.")
             sealed_key = _own_key(folder, recipient).read_bytes()
             store = _store()
-            check_ready(store, catalog, recipient)
-            on_trial = not catalog.setting("opened")
-            if on_trial:
-                # Nothing shows the owner can open real objects until one was.
-                left = max(0, TRIAL - catalog.archived())
-                limit = min(left if limit is None else limit, left)
-            store_recovery(store, recipient, sealed_key, RECOVERY_NOTE)
+            listing = check_ready(store, catalog, recipient)
+            store_recovery(store, recovery_files(recipient, sealed_key, RECOVERY_NOTE))
             result = push(
                 store,
                 catalog,
                 chosen,
                 recipient,
+                listing,
                 settle_days=settle_days,
-                limit=limit,
                 still_allowed=lambda: load_rules(policy).digest == chosen.rules.digest,
+                new_trial=new_trial,
                 say=click.echo,
             )
-            number, sha256 = catalog.chain()
-            if on_trial and not left and not result.unlisted:
-                # The push above still stored what an earlier one left unlisted.
-                raise ArchiveError("The owner must first run 'archive verify --open'.")
+            sessions, versions = catalog.held()
+            on_trial = len(catalog.trial() or ())
+            unknown = len(listing.ids() - set(catalog.ids()))
     except (ArchiveError, PolicyError) as exc:
         _fail(exc)
     for reason, count in sorted(result.counts.items()):
         click.echo(f"{reason}: {count}")
-    click.echo(f"HEAD {number} {sha256[:16]}")
+    click.echo(f"The archive holds {sessions} sessions in {versions} versions.")
+    if unknown:
+        click.echo(f"It also holds {unknown} that this machine doesn't know.")
     if result.stopped:
         click.echo(f"Stopped early: {result.stopped}")
+    if on_trial and result.good and not result.stuck:
+        click.echo(
+            f"{result.good} of the {on_trial} trial sessions are stored. Nothing else "
+            "goes up until the owner runs 'archive verify --open'."
+        )
+    elif on_trial:
+        click.echo(
+            f"{on_trial - result.good} of the {on_trial} trial sessions are damaged or "
+            "not stored. If that stays so, the owner runs 'archive push --new-trial'."
+        )
     if (
         result.counts["failed"]
         or result.counts["changed or unreadable"]
-        or result.unlisted
-        or (result.stopped and result.stopped != "limit reached")
+        or result.counts["no answer about a record"]
+        or result.stopped
+        or (on_trial and (result.stuck or not result.good))
     ):
         raise SystemExit(1)
 
@@ -287,7 +281,17 @@ def archive_push(policy, db, limit, settle_days):
 def archive_verify(sample, everything, with_key):
     """Compare the bucket with the catalog. Needs no key unless --open."""
 
-    from .archive import ArchiveError, Catalog, load_identity, single_run, verify
+    from .archive import (
+        BAD,
+        UNKNOWN,
+        UNSAVED,
+        ArchiveError,
+        Catalog,
+        load_identity,
+        recovery_files,
+        single_run,
+        verify,
+    )
 
     folder = _state()
     if with_key:
@@ -295,24 +299,36 @@ def archive_verify(sample, everything, with_key):
     try:
         with single_run(folder):
             catalog = Catalog(folder / "catalog.db")
-            identity = None
-            if with_key:
-                own = _own_key(folder, catalog.setting("checked_recipient"))
-                identity = load_identity(own)
-            counts = verify(_store(), catalog, None if everything else sample, identity)
-            enough = max(1, min(TRIAL, catalog.archived()))
-            if counts["opened and equal"] >= enough and not _bad(counts):
-                catalog.set("opened", "yes")
+            was_on_trial = bool(catalog.trial())
+            recipient = catalog.setting("checked_recipient")
+            own = _own_key(folder, recipient)
+            counts = verify(
+                _store(),
+                catalog,
+                None if everything else sample,
+                load_identity(own) if with_key else None,
+                recovery_files(recipient, own.read_bytes(), RECOVERY_NOTE),
+            )
+            on_trial = bool(catalog.trial())
     except ArchiveError as exc:
         _fail(exc)
     for reason, count in sorted(counts.items()):
         if count:
             click.echo(f"{reason}: {count}")
     if not everything:
-        click.echo(f"Downloaded a random sample of up to {sample}, not everything.")
-    if counts["catalog parts unknown here"]:
+        click.echo(
+            f"Downloaded what was in doubt and a random sample of up to {sample}, "
+            "not everything."
+        )
+    if counts[UNKNOWN]:
         click.echo("This machine's catalog is behind. Run 'archive rebuild'.")
-    if _bad(counts):
+    if counts[UNSAVED]:
+        click.echo("The next 'archive push' stores the recovery files again.")
+    if was_on_trial and not on_trial:
+        click.echo("The trial is passed: the owner's key opened every trial session.")
+    elif on_trial and with_key:
+        click.echo("The trial is not passed: some of its sessions didn't open.")
+    if any(counts[reason] for reason in BAD) or (on_trial and with_key):
         raise SystemExit(1)
 
 
@@ -330,6 +346,11 @@ def archive_restore(session_id, dest, version, key):
     folder = _state()
     try:
         catalog = Catalog(folder / "catalog.db")
+        if catalog.setting("rebuild"):
+            click.echo(
+                "The last rebuild didn't read everything, so newer versions may be "
+                "missing here. Run 'archive rebuild' to look again."
+            )
         path = restore_session(
             _store(),
             catalog,
@@ -355,14 +376,12 @@ def archive_restore(session_id, dest, version, key):
 
 
 @archive_group.command("rebuild")
-@click.option("--head", help="The HEAD line push printed, to rule out an older copy.")
 @_key
-def archive_rebuild(head, key):
+def archive_rebuild(key):
     """On a new machine: learn what the archive holds."""
 
     _owner_only()
     from .archive import (
-        RECOVERY_PREFIX,
         ArchiveError,
         Catalog,
         check_owner_key,
@@ -377,54 +396,68 @@ def archive_rebuild(head, key):
     try:
         with single_run(folder):
             catalog = Catalog(folder / "catalog.db")
-            source = key
-            if source is None and (known := catalog.setting("checked_recipient")):
-                source = _own_key(folder, known)
-            if source is None:
-                source = folder / "from-bucket.age"
-                names = [
-                    n for n, _ in store.sizes(RECOVERY_PREFIX) if n.endswith(".age")
-                ]
-                if len(names) != 1:
-                    raise ArchiveError(
-                        f"The archive has {len(names)} key files. Download yours; use --key."
-                    )
-                source.write_bytes(b"".join(store.get(names[0])))
-                source.chmod(0o600)
-            identity = load_identity(source)
-            recipient = recipient_of(identity)
-            check_owner_key(recipient, identity)
-            found = rebuild_catalog(store, catalog, identity, head)
-            # Install the file that was just tested, under its own key's name.
-            sealed, own = source.read_bytes(), folder / key_file_name(recipient)
-            if own.exists() and own.read_bytes() != sealed:
-                own.rename(folder / f"earlier-{time.time_ns()}.age")
-            if not own.exists():
-                own.write_bytes(sealed)
-                own.chmod(0o600)
-            catalog.set("checked_recipient", recipient)
+            own = folder / key_file_name(catalog.setting("checked_recipient") or "")
+            identity = None
+            for source in [key] if key else _key_files(store, folder, own):
+                try:
+                    identity = load_identity(source)
+                    check_owner_key(recipient_of(identity), identity)
+                    break
+                except ArchiveError as exc:
+                    identity = None
+                    click.echo(f"{exc} That was {source.name}.")
+            if identity is None:
+                raise ArchiveError("No key file could be opened.")
+
+            def keep_key(recipient: str) -> None:
+                """Keep the file that was just tested, under its own key's name."""
+
+                sealed, place = source.read_bytes(), folder / key_file_name(recipient)
+                if place.exists() and place.read_bytes() != sealed:
+                    place.rename(folder / f"earlier-{time.time_ns()}.age")
+                if not place.exists():
+                    place.write_bytes(sealed)
+                    place.chmod(0o600)
+
+            found = rebuild_catalog(store, catalog, identity, keep_key)
     except ArchiveError as exc:
         _fail(exc)
-    number, _, sha256 = found.head.partition(" ")
-    click.echo(f"{found.sessions} archived objects known. HEAD {number} {sha256[:16]}")
-    if found.set_aside:
-        click.echo(f"{found.set_aside} catalog parts could not be read; set aside.")
-    if found.other_version:
+    click.echo(
+        f"The archive holds {found.sessions} sessions in {found.versions} versions; "
+        f"{found.added} are new here."
+    )
+    if found.unreadable:
         click.echo(
-            f"{found.other_version} of them are from another version of Logpile."
+            f"{found.unreadable} could not be opened: damaged, or not written by this "
+            "version of Logpile with this key."
         )
-    if found.missing:
-        click.echo(f"{found.missing} of those objects are not in the bucket.")
-    if found.unnamed:
-        click.echo(
-            f"{found.unnamed} objects are in no catalog part. An upload that was cut "
-            "off leaves one; many mean that a part was lost."
+    if found.silent:
+        click.echo(f"{found.silent} gave no answer. Run 'archive rebuild' again.")
+    if found.unreadable or found.silent:
+        raise SystemExit(1)
+
+
+def _key_files(store, folder: Path, own: Path):
+    """Key files to try: this machine's own, then each copy in the bucket."""
+
+    from .archive import ArchiveError, TransferError, recovery_keys
+
+    keys = recovery_keys(store)
+    if own.exists() and (own.stem in keys or not keys):
+        yield own
+    if own.stem in keys:
+        copies = keys[own.stem]
+    elif len(keys) == 1:
+        (copies,) = keys.values()
+    else:
+        raise ArchiveError(
+            f"The bucket has {len(keys) or 'no'} key files. Use --key with yours."
         )
-    if found.broken:
-        click.echo(
-            "Parts of the catalog are missing or damaged. Restores work; uploads stop."
-        )
-    if found.broken or found.missing:
-        raise SystemExit(3)
-    if head is None:
-        click.echo("Without --head, nothing rules out that newer entries were removed.")
+    for name in copies:
+        source = folder / "from-bucket.age"
+        try:
+            source.write_bytes(b"".join(store.get(name)))
+        except TransferError:
+            continue
+        source.chmod(0o600)
+        yield source

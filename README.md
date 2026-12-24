@@ -360,7 +360,7 @@ live `logpile.db` while WAL mode is active.
 Keeps whole sessions, encrypted, in private R2 or S3 storage. Each session is
 compressed and encrypted with [age](https://age-encryption.org) on this machine
 before it is sent, then downloaded, decrypted and compared file by file before
-it counts as archived. Object names are random. Nothing local is changed or
+it counts as archived. Object names tell nothing. Nothing local is changed or
 deleted, and nothing in the bucket is replaced or deleted.
 
 It needs age 1.3 or later, zstd and the `cloud` extra. It uses the same R2
@@ -373,14 +373,14 @@ logpile archive init
 # Count what may go up. Contacts nothing.
 logpile archive plan
 
-# Upload. Safe to stop and run again. The first 25 sessions wait for a check.
+# Upload. Safe to stop and run again. It starts with a trial of 25 sessions.
 logpile archive push
 
 # Compare the bucket with the catalog. The owner adds --open to decrypt too.
 logpile archive verify
 logpile archive verify --open
 
-# Bring one session back exactly, or learn the archive's contents elsewhere.
+# Bring one session back exactly, or learn what the archive holds.
 logpile archive restore SESSION_ID
 logpile archive rebuild
 ```
@@ -407,6 +407,8 @@ not allowed, or when its text names an excluded folder or session, any path in
 the home folder that is not allowed, or an unsure word. Sessions that hold
 pictures or binary files, or that used an MCP server or another connected
 account, are left out too, because their content cannot be judged by its text.
+A session goes up only if every value these rules need was read whole; one that
+is cut, missing or can't be parsed keeps the session here.
 What such a session says in plain words without a name, path or tool on these
 lists goes unnoticed, so keep the allow list to public code.
 
@@ -415,13 +417,31 @@ only sealed with the ten words. Whoever loses every copy of the words loses the
 archive. Restores need the bucket and the words, not this machine or Logpile:
 the bucket holds the sealed key and instructions for age, zstd and tar.
 
-`verify` checks every object's size, a random sample of contents (`--all` for
-all of them) and the archive's own catalog. An object that fails is reported
-every time until it passes again or `push` has replaced it. A check fails too
-when a catalog part is missing, damaged or unknown to this machine. `push` then
-adds nothing until a later `verify` or `rebuild` finds the catalog whole, while
-restores go on working. Keep the HEAD line that `push` prints: only
-`rebuild --head` can show a new machine that the newest part was removed.
+Each stored version of a session is two objects under `sessions/ID/`: `data`,
+the session itself, and a small `record-SHA256` that says what it is, named by
+the hash of its own encrypted bytes. Both are written once. No object has an
+order or a link to another session, so a stop, a lost object or a second machine
+never affects more than one version. What the archive holds is what the bucket
+shows, and `~/.logpile-archive/catalog.db` only remembers it.
+
+The first `push` chooses up to 25 sessions and sends no others until the owner
+has opened all that were stored, with `verify --open`. If one of them is lost
+both here and in the bucket, the owner chooses new ones with `push --new-trial`.
+
+`verify` looks at the whole list of objects, downloads what is in doubt and a
+random sample (`--all`: everything), and compares the bytes. A version that is
+damaged or gone is sent again by the next `push` if its files are still here,
+and is reported every time until a good version has the same bytes. A listing is
+never believed about something it leaves out: `verify` and `push` ask for that
+object by name. An object that gives no answer is in doubt until the next look.
+`verify` also checks that the bucket has the sealed key and the instructions.
+
+`rebuild` adds the sessions that this machine doesn't know yet. It can be stopped
+and run again, and it changes nothing that is known already; until one has
+finished, nothing goes up from this machine. If a record is lost
+or damaged, it reads the session itself. Nothing learned that way counts as
+archived before it was downloaded. Note how many sessions `push` says the
+archive holds: a new machine can't tell that someone removed one.
 
 Sizes, upload times and the number of sessions stay visible to the storage
 provider. A restore brings back bytes, times and ordinary permissions. Empty
