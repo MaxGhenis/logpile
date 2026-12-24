@@ -24,7 +24,7 @@ from click.testing import CliRunner
 from hypothesis import event, given, settings
 from hypothesis import strategies as st
 
-from logpile import archive, archive_cli
+from logpile import agents, archive, archive_cli
 from logpile import archive_policy as policy
 from logpile.archive import ArchiveError, Catalog, IntegrityError, OneTimeKey
 from logpile.db import init_db
@@ -2660,8 +2660,9 @@ def test_plan_prints_counts_and_no_names(world):
 
 
 @pytest.mark.parametrize("command", [["init"], ["restore", "x"], ["rebuild"]])
-def test_agents_cannot_run_the_key_commands(command, monkeypatch):
-    monkeypatch.setenv("CLAUDECODE", "1")
+@pytest.mark.parametrize("sign", agents.SIGNS)
+def test_agents_cannot_run_the_key_commands(command, sign, monkeypatch):
+    monkeypatch.setenv(sign, "1")
     result = CliRunner().invoke(archive_cli.archive_group, command)
     assert result.exit_code == 1 and "only the owner" in result.output
 

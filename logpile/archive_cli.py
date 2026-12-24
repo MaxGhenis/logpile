@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
 import sqlite3
 import sys
 import time
@@ -16,6 +15,7 @@ from pathlib import Path
 
 import click
 
+from .agents import agent_session
 from .archive_policy import (
     PolicyError,
     index_stamp,
@@ -108,7 +108,7 @@ def _digest(data: bytes) -> str:
 def _owner_only() -> None:
     """Keep the private key away from agents and out of their transcripts."""
 
-    if os.environ.get("CLAUDECODE") or os.environ.get("CODEX_SANDBOX"):
+    if agent_session():
         _fail(RuntimeError("only the owner runs this, in the Terminal app."))
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         _fail(RuntimeError("this needs a real terminal."))

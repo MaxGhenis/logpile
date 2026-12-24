@@ -5,12 +5,12 @@ from pathlib import Path
 
 import pytest
 
-# No test may see the real home folder: some commands read every transcript in it,
+# Under pytest no test may see the real home folder: some commands read every transcript in it,
 # and some defaults are set when logpile is imported, before a fixture can act.
 _HOME = tempfile.TemporaryDirectory(prefix="logpile-tests-home-")
 os.environ["HOME"] = _HOME.name
 # What an agent's session may not do is tested by setting these.
-for _name in ("CLAUDECODE", "CODEX_SANDBOX"):
+for _name in ("CLAUDECODE", "CODEX_SANDBOX", "CODEX_THREAD_ID", "GEMINI_CLI"):
     os.environ.pop(_name, None)
 
 # Sync defaults to a wall-clock budget and a free-space guard (40 GiB, or

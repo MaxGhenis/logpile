@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .agents import agent_session
 from .discovery import (
     DiscoveredTranscript,
     discover_transcripts,
@@ -1362,7 +1363,7 @@ def check_backup_may_read(db_path: Path | None = None) -> None:
     agent's session.
     """
 
-    if os.environ.get("CLAUDECODE") or os.environ.get("CODEX_SANDBOX"):
+    if agent_session():
         raise ValueError(
             "This reads every transcript, so only the owner runs it, not an agent."
         )
@@ -1400,13 +1401,13 @@ def check_readable_upload(readable: bool, db_path: Path | None = None) -> None:
     that ``logpile archive`` keeps to.
     """
 
+    check_backup_may_read(db_path)
     if not readable:
         raise ValueError(
-            "This uploads every transcript as readable text and leaves nothing out. "
-            "'logpile archive push' encrypts them and keeps to your lists. If "
+            "This uploads every transcript and Codex's log database as readable text "
+            "and leaves nothing out. 'logpile archive push' encrypts them and keeps to your lists. If "
             "readable text is what you want, add --readable."
         )
-    check_backup_may_read(db_path)
 
 
 def push_backup(

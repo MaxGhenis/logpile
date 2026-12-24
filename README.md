@@ -82,7 +82,7 @@ Public-by-default pages showing session counts, activity stats (files written, t
 
 ### `logpile sync`
 
-Indexes your local session JSONL files into SQLite by default. Use `--backend cloud` to upload immutable raw logs to R2/S3 and index exact chunks in Supabase/Postgres, or `--backend both` to do both. The upload is readable text and leaves nothing out, so it needs `--readable` and doesn't run in an agent's session. `logpile archive` is the encrypted way that keeps to your lists.
+Indexes your local session JSONL files into SQLite by default. Use `--backend cloud` to upload immutable raw logs to R2/S3 and index exact chunks in Supabase/Postgres, or `--backend both` to do both. The upload is readable text and leaves nothing out, so it needs `--readable` and doesn't run in a Claude Code, Codex or Gemini session. `logpile archive` is the encrypted way that keeps to your lists.
 
 ```
 Options:
@@ -499,7 +499,7 @@ folders, extended attributes and creation times are not kept.
 `logpile backup push` and `logpile sync` with a cloud backend are separate: they
 upload transcripts without this encryption and without these lists. They only run
 with `--readable`, and never where there are local rules (`~/.logpile-rules`) or in
-an agent's session.
+a Claude Code, Codex or Gemini session.
 
 ### `logpile backup`
 

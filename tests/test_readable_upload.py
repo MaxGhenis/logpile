@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 
-from logpile import archive_cli, backup, sync
+from logpile import agents, archive_cli, backup, sync
 from logpile.cli import DEFAULT_DB, DEFAULT_ROOT, DEFAULT_SHARED, cli
 from logpile.db import init_db, set_meta
 
@@ -33,8 +33,6 @@ class Machine:
         monkeypatch.setenv("LOGPILE_SUPABASE_DB_URL", "postgresql://made-up")
         monkeypatch.setenv("LOGPILE_BACKEND", "cloud")
         monkeypatch.setenv("HOME", str(tmp_path))
-        for name in ("CLAUDECODE", "CODEX_SANDBOX"):
-            monkeypatch.delenv(name, raising=False)
         self.store = mock.Mock(side_effect=RuntimeError("the store was asked for"))
         self.local = mock.Mock(side_effect=sync.SyncLockError("the local sync began"))
         monkeypatch.setattr(backup, "S3ObjectStore", self.store)
@@ -62,13 +60,14 @@ def test_an_upload_of_readable_text_must_be_asked_for(machine, name):
     assert "readable text" in result.output and "archive push" in result.output
 
 
-@pytest.mark.parametrize("agent", ["CLAUDECODE", "CODEX_SANDBOX"])
+@pytest.mark.parametrize("agent", agents.SIGNS)
 @pytest.mark.parametrize("name", ["push", "cloud", "both"])
 def test_no_agent_uploads_readable_text(machine, monkeypatch, name, agent):
     monkeypatch.setenv(agent, "1")
-    result = machine.run(COMMANDS[name], "--readable")
-    assert result.exit_code == 1 and machine.untouched()
-    assert "Only the owner" in result.output
+    for more in ((), ("--readable",)):  # Nor is it told about that word.
+        result = machine.run(COMMANDS[name], *more)
+        assert result.exit_code == 1 and machine.untouched()
+        assert "only the owner" in result.output and "--readable" not in result.output
 
 
 @pytest.mark.parametrize("name", ["push", "cloud"])
@@ -140,6 +139,14 @@ def test_nothing_is_read_where_there_are_rules(
 def test_the_word_none_means_that_there_are_no_rules(machine, transcript, tmp_path):
     (tmp_path / ".logpile-rules").write_text("none")
     assert machine.run(PLANS["plan"]).exit_code == 0
+
+
+def test_a_test_run_starts_as_nobodys_agent():
+    """Even if an agent starts it; conftest.py has the same names."""
+
+    assert not agents.agent_session()
+    source = (Path(__file__).parent / "conftest.py").read_text()
+    assert all(f'"{name}"' in source for name in agents.SIGNS)
 
 
 def test_no_test_can_see_the_real_home():
