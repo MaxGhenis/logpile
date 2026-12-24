@@ -600,7 +600,8 @@ def test_a_known_version_outlives_a_record_that_contradicts_it(world):
             name = f"{archive.SESSION_PREFIX}{version.id}/data"
             name = name if harm == "data" else version.record
             world.store.objects[name] = world.store.objects[name][:-1]
-        assert world.rebuild("catalog.db") == archive.Rebuilt(1, 1, 0, 0)
+        lost = harm == "data"
+        assert world.rebuild("catalog.db") == archive.Rebuilt(1, 1, 0, lost)
         assert not world.catalog.mistaken()
         assert world.catalog.get(version.id).facts == version.facts
 
