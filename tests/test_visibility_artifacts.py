@@ -14,6 +14,7 @@ from click.testing import CliRunner
 from logpile import diskguard, sync
 from logpile.cli import cli
 from logpile.db import ensure_user, init_db, update_user
+from logpile.local_rules import Gate, LocalRules
 from logpile.parsers import render_claudecode_transcript
 from logpile.publish import open_verified_public_artifact
 from logpile.sync import StorageSafetyError, sync_sessions
@@ -829,6 +830,7 @@ class VisibilityArtifactTests(unittest.TestCase):
                         existing={},
                         patterns=[],
                         disk_guarded=guarded,
+                        gate=Gate(LocalRules(None), None),
                     )
                 return stderr.getvalue()
 

@@ -563,7 +563,7 @@ def may_move_command(session_ids, db):
     from contextlib import closing
 
     from .discovery import every_transcript_file
-    from .local_rules import LocalRulesError, load_local_rules
+    from .local_rules import Gate, LocalRulesError, load_local_rules
     from .search import may_move_files
 
     ids: list[str] = []
@@ -582,8 +582,8 @@ def may_move_command(session_ids, db):
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             here = every_transcript_file(Path.home())
-            rules = load_local_rules(Path.home(), conn, remember=False)
-            for session_id, reason in may_move_files(conn, ids, here, rules):
+            gate = Gate(load_local_rules(Path.home(), conn, remember=False), conn)
+            for session_id, reason in may_move_files(conn, ids, here, gate):
                 all_may = all_may and reason is None
                 answer = "yes" if reason is None else f"no\t{reason}"
                 click.echo(f"{session_id}\t{answer}")

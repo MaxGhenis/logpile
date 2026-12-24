@@ -18,8 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -57,7 +56,7 @@ from .db import (
 )
 from .discovery import claude_projects_root, codex_session_roots, discover_transcripts
 from .diskguard import DiskGuardPolicy, check_disk_space, list_local_snapshots
-from .local_rules import LocalRules, load_local_rules
+from .local_rules import Gate, folders_named, load_local_rules
 from .objectives import SESSION_OBJECTIVE_VERSION, derive_session_objective
 from .origins import SESSION_ORIGIN_VERSION, derive_session_origin
 from .parsers import (
@@ -1653,71 +1652,6 @@ def _format_copy_volume(value: int) -> str:
     return f"{amount:.1f} {unit}"
 
 
-class _Gate:
-    """Asks the local rules before a transcript is opened, and counts each no.
-
-    A session is read only if all its files and the folder it ran in are open.
-    The folder comes from the index, or from an earlier look at one of the files.
-    """
-
-    def __init__(self, rules: LocalRules, conn) -> None:
-        self.rules = rules
-        self.closed: set[str] = set()
-        self._conn = conn
-        self._folders: dict[str, set[str]] = {}
-        if rules.in_use:
-            for path, folder in conn.execute(
-                "SELECT source_path, folder FROM closed_transcripts"
-            ):
-                self._folders.setdefault(Path(path).stem, set()).add(folder)
-
-    def _paths(self, path: Path, row) -> list[str | None]:
-        paths = [str(path)]
-        if row is not None:
-            paths += [row["workspace_root"], *filter(None, [row["worktree_root"]])]
-        return [*paths, *sorted(self._folders.get(path.stem, ()))]
-
-    def learn(self, files: Iterable[tuple[Path, object]]) -> None:
-        """Ask about these files at once; one by one takes far longer."""
-        if self.rules.in_use:
-            self.rules.learn(name for file in files for name in self._paths(*file))
-
-    def closed_ids(self, paths: Iterable[Path], existing: dict) -> set[str]:
-        """The sessions with several files here, of which one is closed.
-
-        Which of the files counts is read from them, or depends on their order,
-        so with one of them closed none is opened.
-        """
-        if not self.rules.in_use:
-            return set()
-        paths = list(paths)
-        times = Counter(path.stem for path in paths)
-        copies = [path for path in paths if times[path.stem] > 1]
-        self.learn((path, existing.get(path.stem)) for path in copies)
-        return {
-            path.stem
-            for path in copies
-            if not self.allows(path, existing.get(path.stem))
-        }
-
-    def allows(self, path: Path, row) -> bool:
-        allowed = self.rules.allow(*self._paths(path, row))
-        if not allowed:
-            self.closed.add(str(path))
-        return allowed
-
-    def allows_folder(self, path: Path, folder: str | None) -> bool:
-        """Ask about the folder that a new or changed file itself names."""
-        if self.rules.allow(folder):
-            return True
-        self.closed.add(str(path))
-        self._conn.execute(
-            "INSERT OR REPLACE INTO closed_transcripts VALUES (?, ?)",
-            (str(path), folder or ""),
-        )
-        return False
-
-
 def _preflight_shared_copy_volume(
     *,
     home: Path,
@@ -1725,7 +1659,7 @@ def _preflight_shared_copy_volume(
     existing: dict[str, object],
     patterns: list[str],
     disk_guarded: bool,
-    gate: _Gate,
+    gate: Gate,
 ) -> tuple[int, int, dict[str, tuple[int, float, str]]]:
     """Plan the archival-copy volume before mutating storage.
 
@@ -1743,14 +1677,26 @@ def _preflight_shared_copy_volume(
     )
     public_source_hashes: dict[str, tuple[int, float, str]] = {}
     seen_session_ids: set[tuple[str, str]] = set()
-    for discovered in discover_transcripts(home):
+    transcripts = [
+        discovered
+        for discovered in discover_transcripts(home)
+        if not should_ignore(discovered.path, patterns)
+        and not (
+            discovered.source == "claudecode"
+            and _is_claude_workflow_journal(discovered.path)
+        )
+    ]
+    if gate.rules.in_use:
+        gate.learn_copies((found.path for found in transcripts), existing)
+        # These are read although their files haven't changed.
+        gate.learn(
+            (found.path, row)
+            for found in transcripts
+            if (row := existing.get(found.path.stem)) is not None
+            and (row["visibility"] == "public" or _needs_structure_backfill(row))
+        )
+    for discovered in transcripts:
         jsonl_path = discovered.path
-        if should_ignore(jsonl_path, patterns):
-            continue
-        if discovered.source == "claudecode" and _is_claude_workflow_journal(
-            jsonl_path
-        ):
-            continue
         session_key = (discovered.source, jsonl_path.stem)
         if session_key in seen_session_ids:
             continue
@@ -2291,7 +2237,10 @@ def _compute_duration(t1: str, t2: str) -> float | None:
 
 
 def _backfill_tokens_from_shared(
-    conn, verbose: bool = False, control: _SyncControl | None = None
+    conn,
+    verbose: bool = False,
+    control: _SyncControl | None = None,
+    gate: Gate | None = None,
 ) -> tuple[int, set[str]]:
     """Re-parse stale sessions whose source is gone but shared copy survives.
 
@@ -2309,7 +2258,8 @@ def _backfill_tokens_from_shared(
     """
     rows = conn.execute(
         """
-        SELECT session_id, source, source_path, shared_path
+        SELECT session_id, source, source_path, shared_path,
+               workspace_root, worktree_root, repo_root
         FROM sessions
         WHERE (
                 COALESCE(token_version, 0) < ?
@@ -2321,9 +2271,12 @@ def _backfill_tokens_from_shared(
     ).fetchall()
     backfilled = 0
     affected: set[str] = set()
+    closed = gate.closed_rows(rows) if gate is not None else set()
     for row in rows:
         if control is not None and control.should_stop():
             break
+        if row["session_id"] in closed:
+            continue
         if Path(row["source_path"]).exists():
             continue  # live files belong to the main scan loops
         shared_file = Path(row["shared_path"])
@@ -3095,6 +3048,7 @@ def _sync_sessions(
                     identity_version,
                     workspace_root,
                     worktree_root,
+                    repo_root,
                     repo_name,
                     shared_path,
                     source,
@@ -3116,7 +3070,7 @@ def _sync_sessions(
                 """
             )
         }
-        gate = _Gate(load_local_rules(home, conn), conn)
+        gate = Gate(load_local_rules(home, conn), conn)
         _planned_bytes, _planned_files, preflight_source_hashes = (
             _preflight_shared_copy_volume(
                 home=home,
@@ -3166,6 +3120,23 @@ def _sync_sessions(
                 if verbose:
                     print(f"  Search index deferred for {path}: {exc}", file=sys.stderr)
 
+        def named_folders(path: Path, scan: TranscriptScan) -> set[str] | None:
+            if not gate.rules.in_use:
+                return None
+            return folders_named(path, scan.size, scan.sha256)
+
+        def stays_open(
+            path: Path, scan: TranscriptScan, workspace_root, repo_metadata
+        ) -> bool:
+            """Ask about the folder and the repository that a parse has found."""
+            roots = (repo_metadata["repo_root"], repo_metadata["worktree_root"])
+            found = [folder for folder in (workspace_root, *roots) if folder]
+            if not found or gate.allows_folders(path, found, scan.size):
+                return True
+            parse_slot.release()
+            remove_parse_state(state_dir / _parse_state_name(path))
+            return False
+
         def flush_if_needed() -> None:
             nonlocal processed_count
             processed_count += 1
@@ -3180,17 +3151,8 @@ def _sync_sessions(
             claude_root = claude_projects_root(home)
             if claude_root.exists():
                 claude_paths = sorted(claude_root.rglob("*.jsonl"))
-                closed_ids = gate.closed_ids(
-                    (
-                        path
-                        for path in claude_paths
-                        if not should_ignore(path, patterns)
-                        and not _is_claude_workflow_journal(path)
-                    ),
-                    existing,
-                )
                 canonical = _canonical_claude_copies(
-                    [path for path in claude_paths if path.stem not in closed_ids],
+                    [path for path in claude_paths if not gate.has_closed_copy(path)],
                     patterns,
                     _CopyMarkerCache(state_dir),
                 )
@@ -3252,7 +3214,7 @@ def _sync_sessions(
                         else:
                             skipped_count += 1
                         continue
-                    if session_id in closed_ids:
+                    if gate.has_closed_copy(jsonl_path):
                         skipped_count += 1
                         continue
                     if canonical.get(session_id, jsonl_path) != jsonl_path:
@@ -3297,6 +3259,7 @@ def _sync_sessions(
                             session_id,
                             resume=not needs_structure_backfill,
                         )
+                        folders = named_folders(jsonl_path, transcript.scan)
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3305,6 +3268,9 @@ def _sync_sessions(
                         continue
 
                     scan = transcript.scan
+                    if not gate.allows_folders(jsonl_path, folders, scan.size):
+                        skipped_count += 1
+                        continue
                     fhash = scan.sha256
                     file_stat = transcript.stat
                     if (
@@ -3429,13 +3395,12 @@ def _sync_sessions(
                         info.workspace_root
                         or (info.project if info.project != "unknown" else None)
                     )
-                    if not gate.allows_folder(jsonl_path, workspace_root):
-                        flush_if_needed()
-                        skipped_count += 1
-                        continue
                     repo_metadata = _resolve_repo_metadata(
                         workspace_root, repo_metadata_cache
                     )
+                    if not stays_open(jsonl_path, scan, workspace_root, repo_metadata):
+                        skipped_count += 1
+                        continue
                     session_paths = _annotate_session_paths(
                         info.session_paths,
                         repo_root=repo_metadata["repo_root"],
@@ -3607,15 +3572,6 @@ def _sync_sessions(
         def run_codex_pass() -> None:
             nonlocal new_count, updated_count, skipped_count, affected_native
             # ── Codex sessions ─────────────────────────────────────────────────────
-            closed_ids = gate.closed_ids(
-                (
-                    path
-                    for root in codex_session_roots(home)
-                    for path in root.rglob("*.jsonl")
-                    if not should_ignore(path, patterns)
-                ),
-                existing,
-            )
             seen_codex_stems: set[str] = set()
             for codex_root in codex_session_roots(home):
                 for jsonl_path in sorted(codex_root.rglob("*.jsonl")):
@@ -3631,9 +3587,6 @@ def _sync_sessions(
                         skipped_count += 1
                         continue
                     seen_codex_stems.add(session_id)
-                    if session_id in closed_ids:
-                        skipped_count += 1
-                        continue
                     existing_row = existing.get(session_id)
                     needs_structure_backfill = _needs_structure_backfill(existing_row)
 
@@ -3670,6 +3623,7 @@ def _sync_sessions(
                             session_id,
                             resume=not needs_structure_backfill,
                         )
+                        folders = named_folders(jsonl_path, transcript.scan)
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3679,6 +3633,9 @@ def _sync_sessions(
                         continue
 
                     scan = transcript.scan
+                    if not gate.allows_folders(jsonl_path, folders, scan.size):
+                        skipped_count += 1
+                        continue
                     fhash = scan.sha256
                     file_stat = transcript.stat
                     if (
@@ -3817,13 +3774,12 @@ def _sync_sessions(
                         info.workspace_root
                         or (info.project if info.project != "unknown" else None)
                     )
-                    if not gate.allows_folder(jsonl_path, workspace_root):
-                        flush_if_needed()
-                        skipped_count += 1
-                        continue
                     repo_metadata = _resolve_repo_metadata(
                         workspace_root, repo_metadata_cache
                     )
+                    if not stays_open(jsonl_path, scan, workspace_root, repo_metadata):
+                        skipped_count += 1
+                        continue
                     session_paths = _annotate_session_paths(
                         info.session_paths,
                         repo_root=repo_metadata["repo_root"],
@@ -4015,7 +3971,7 @@ def _sync_sessions(
             set_meta(conn, "sync_first_pass", next_first)
 
         backfilled, backfill_affected = _backfill_tokens_from_shared(
-            conn, verbose=verbose, control=control
+            conn, verbose=verbose, control=control, gate=gate
         )
         updated_count += backfilled
         affected_native |= backfill_affected
@@ -4042,11 +3998,11 @@ def _sync_sessions(
             verbose=verbose,
             deadline=control.deadline,
             should_stop=control.stop_requested,
-            rules=gate.rules,
+            closed_rows=gate.closed_rows,
         )
-        if gate.closed:
+        if gate.closed_files:
             print(
-                f"Local rules kept {len(gate.closed)} transcript(s) closed.",
+                f"Local rules kept {len(gate.closed_files)} transcript(s) closed.",
                 file=sys.stderr,
             )
         if search_backfill.closed:

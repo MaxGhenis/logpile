@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import IO, Any, TextIO
 
 from .db import SEARCH_INDEX_VERSION, _ensure_column, get_meta, set_meta
-from .local_rules import NO_RULES, LocalRules
+from .local_rules import Gate
 from .parsers import (
     SearchTranscriptReadError,
     clean_search_text,
@@ -149,7 +149,7 @@ class SearchBackfillStats:
     # Stale rows left for a later call because the deadline passed.
     deferred: int = 0
     # Sessions with a file here that search has not read whole as the recorded
-    # revision, whatever the reason but the next. None if told to stop.
+    # revision, unless the local rules keep it closed. None if told to stop.
     unconfirmed: int | None = None
     # Sessions whose files this call left unread because of the local rules.
     closed: int = 0
@@ -1188,12 +1188,6 @@ def _state_matches(row: Any) -> bool:
     )
 
 
-def _rule_paths(row: Any) -> list[str | None]:
-    """What the local rules are asked about before a file of the session is read."""
-    others = (_value(row, name) for name in ("shared_path", "worktree_root"))
-    return [row["source_path"], row["workspace_root"], *filter(None, others)]
-
-
 def _is_settled_without_file(conn: sqlite3.Connection, row: Any) -> bool:
     """Whether a session without a local file was already indexed as such.
 
@@ -1399,7 +1393,7 @@ def may_move_files(
     conn: sqlite3.Connection,
     session_ids: Iterable[str],
     transcripts: Iterable[Path],
-    rules: LocalRules = NO_RULES,
+    gate: Gate | None = None,
 ) -> Iterator[tuple[str, str | None]]:
     """Whether search keeps each session's text once its own files are gone.
 
@@ -1410,7 +1404,7 @@ def may_move_files(
     bytes that its indexed text was read from, and that the same holds for each
     session that shares a file with it.
 
-    A session that the local ``rules`` keep closed gets a no, unread.
+    A session that the ``gate`` keeps closed gets a no, unread.
 
     Ask again right before each file goes: it may have grown. This speaks for
     search only, and for transcripts, not for the folders beside them.
@@ -1439,15 +1433,21 @@ def may_move_files(
             for name in {row["shared_path"], row["source_path"]} - {None, ""}:
                 sharing.setdefault(str(Path(name)), set()).add(row["session_id"])
         rows = {row["session_id"]: row for row in _candidate_rows(conn, asked)}
-        asks = {
-            name: [*_rule_paths(row), *sorted(copies.get(name, ()))]
-            for name, row in rows.items()
-        }
-        rules.learn(path for paths in asks.values() for path in paths)
+        closed: set[str] = set()
+        if gate is not None:
+            closed = gate.closed_rows(list(rows.values()))
+            files = [
+                (path, rows[name])
+                for name, several in copies.items()
+                if name in rows
+                for path in several
+            ]
+            gate.learn(files)
+            closed |= {path.stem for path, row in files if not gate.allows(path, row)}
         for session_id in asked:
             if session_id not in rows:
                 yield session_id, "not in the index"
-            elif not rules.allow(*asks[session_id]):
+            elif session_id in closed:
                 yield session_id, "local rules keep its file closed"
             else:
                 others = copies.get(session_id, set())
@@ -1654,11 +1654,11 @@ class _BackfillRun:
         verbose: bool,
         deadline: float | None,
         should_stop: Callable[[], bool] | None = None,
-        rules: LocalRules = NO_RULES,
+        closed_rows: Callable[[list[Any]], set[str]] | None = None,
     ) -> None:
         self.conn = conn
-        self.rules = rules
-        self.closed = 0
+        self.closed_rows = closed_rows or (lambda rows: set())
+        self.closed: set[str] = set()
         self.shared_dir = shared_dir
         self.batch_size = max(1, batch_size)
         self.verbose = verbose
@@ -1706,13 +1706,9 @@ class _BackfillRun:
         handled row (-1 for none) when the deadline or ``should_stop`` ended
         the run. Both are checked before every row (see must_stop_before_row).
         """
-        if self.rules.in_use:
-            self.rules.learn(
-                name
-                for row in rows
-                if not _state_is_current(row)
-                for name in _rule_paths(row)
-            )
+        self.closed |= self.closed_rows(
+            [row for row in rows if not _state_is_current(row)]
+        )
         for position, row in enumerate(rows):
             if row["session_id"] in self.attempted:
                 continue
@@ -1774,8 +1770,7 @@ class _BackfillRun:
         if not conn.in_transaction:
             conn.execute("BEGIN")
 
-        if not self.rules.allow(*_rule_paths(row)):
-            self.closed += 1
+        if row["session_id"] in self.closed:
             self._keep_without_reading(row, _CLOSED)
             return
         if row["visibility"] == "public":
@@ -1858,6 +1853,17 @@ class _BackfillRun:
             _record_search_error(conn, row, status=status, error=reason)
             return True
         try:
+            if reason == _CLOSED:
+                # Not by way of a public session's reviewed copy: nothing is read.
+                _replace_session_search_documents(
+                    conn,
+                    _session_row(conn, row["session_id"]),
+                    transcript_source=None,
+                    transcript_status=status,
+                    artifact_hash=None,
+                    last_error=reason,
+                )
+                return True
             replace_session_search_index(
                 conn,
                 row["session_id"],
@@ -1879,7 +1885,7 @@ def backfill_search_index(
     verbose: bool = False,
     deadline: float | None = None,
     should_stop: Callable[[], bool] | None = None,
-    rules: LocalRules = NO_RULES,
+    closed_rows: Callable[[list[Any]], set[str]] | None = None,
 ) -> SearchBackfillStats:
     """Resume the extracted-text index across every durable session row.
 
@@ -1897,8 +1903,9 @@ def backfill_search_index(
     (a termination signal or low disk in sync) stops before any further
     transcript. Finished work is committed and verification keeps its
     cursor. Stale rows that this kept back are reported as ``deferred``, and
-    sessions whose file here isn't confirmed yet as ``unconfirmed``. ``rules``
-    say which files stay closed; the text of those sessions stays as it is.
+    sessions whose file here isn't confirmed yet as ``unconfirmed``.
+    ``closed_rows`` says which of some rows' files stay closed (local_rules.py);
+    their text stays as it is.
     """
     started = time.monotonic()
     now = datetime.now(UTC)
@@ -1909,7 +1916,7 @@ def backfill_search_index(
         verbose=verbose,
         deadline=deadline,
         should_stop=should_stop,
-        rules=rules,
+        closed_rows=closed_rows,
     )
     waiting = _waiting_ids(conn)
     known = set(waiting)
@@ -1966,7 +1973,7 @@ def backfill_search_index(
         elapsed_seconds=time.monotonic() - started,
         deferred=len(run.left - run.attempted),
         unconfirmed=unconfirmed,
-        closed=run.closed,
+        closed=len(run.closed),
     )
 
 
