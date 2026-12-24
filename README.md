@@ -29,7 +29,7 @@ on `PATH` (for example, `ln -s ~/logpile/logpile.sh ~/bin/logpile`).
 
 `./logpile.sh serve` builds and starts the Next.js app. Add `--dev` for HMR during development. Add `--public` to expose only public sessions and profiles (safe for hosted instances).
 
-Logpile is local-first by default. Nothing leaves your machine unless you opt into the cloud backend with `LOGPILE_BACKEND=cloud`, `--backend cloud`, or the `logpile backup` commands.
+Logpile is local-first by default. Nothing leaves your machine unless you opt into the cloud backend with `LOGPILE_BACKEND=cloud`, `--backend cloud`, or the `logpile backup` or `logpile archive` commands.
 
 ---
 
@@ -354,6 +354,149 @@ including profiles, visibility and review decisions, and rules. It does not
 copy transcript JSONL files. Preserve those separately with the cloud backup
 workflow below or an appropriate filesystem backup; do not copy or commit the
 live `logpile.db` while WAL mode is active.
+
+### `logpile archive`
+
+Keeps whole sessions, encrypted, in private R2 or S3 storage. Each session is
+compressed and encrypted with [age](https://age-encryption.org) on this machine
+before it is sent, then downloaded, decrypted and compared file by file before
+it counts as archived. Object names tell nothing. Nothing local is changed or
+deleted, and nothing in the bucket is replaced or deleted.
+
+It needs age 1.3 or later, zstd and the `cloud` extra. It uses the same R2
+settings as `logpile backup`.
+
+```bash
+# Owner, in a plain terminal: make the key and keep its ten words in two places,
+# with the dashes and in small letters. Keep a copy of the .age file it names too.
+logpile archive init
+
+# Count what may go up. Contacts nothing.
+logpile archive plan
+
+# Upload. Safe to stop and run again. It starts with a trial of 25 sessions.
+logpile archive push
+
+# Compare the bucket with the catalog. The owner adds --open to decrypt too.
+logpile archive verify
+logpile archive verify --open
+
+# Bring one session back exactly, or all of them.
+logpile archive restore SESSION_ID
+logpile archive restore --all
+```
+
+A session's ID is the name of its `.jsonl` file.
+
+On a new computer, or after this one is lost, you need the bucket and the ten
+words, and nothing else from the old computer. Install Logpile with the `cloud`
+extra, age and zstd, set the bucket's settings (`LOGPILE_R2_BUCKET`,
+`LOGPILE_R2_ACCOUNT_ID`, `LOGPILE_R2_ACCESS_KEY_ID` and
+`LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain terminal:
+
+```bash
+# Take the sealed key from the bucket and learn what the archive holds.
+logpile archive rebuild
+
+# Bring everything back to where it was in the home folder, or into a new folder.
+logpile archive restore --all
+logpile archive restore --all --to ~/restored-sessions
+```
+
+Both ask for the ten words: in small letters with a dash between each two, as age
+showed them. `rebuild` first tries this machine's copy of the key, if there is
+one, then the bucket's, says which, and asks for the words each time. If no copy
+opens, check the words and run it again. If they are right, the copies are
+damaged: use the one you kept, with `logpile archive rebuild --key FILE`. With
+`--to`, all sessions lie side by side in that folder, without their project
+folders.
+
+A restore never replaces a file. Each session comes
+back in its newest version; if that one is damaged, in the newest whole one, and
+the command says so. It ends with exit 1 if any session isn't back in its newest
+version, also if the bucket lists something that `rebuild` couldn't read. If it
+stops, run it again: it goes on with what isn't there yet.
+
+To upload from the new computer too, run `logpile sync` first, and write
+`policy.json` and its lists again (see below) or bring them from a backup. They
+aren't in the bucket. Don't run `init` there: it makes the key of a new archive. A
+push leaves out every session with a file that is gone, changing or unreadable,
+counts it and tries again next time.
+
+`push` sends only what `~/.logpile-archive/policy.json` allows, and leaves out
+and counts everything else:
+
+```json
+{
+  "allow": ["~/archive/allowed-repositories.txt"],
+  "exclude": ["~/archive/excluded.txt"],
+  "exclude_ids": ["~/archive/excluded-session-ids.txt"],
+  "unsure_words": ["~/archive/mail-and-chat-tools.txt"],
+  "neutral": ["~/archive/shared-tool-folders.txt"]
+}
+```
+
+Each file has one entry per line. Excluded lines take the forms
+`prefix PATH`, `path-contains TEXT`, `component-contains TEXT`,
+`name-contains TEXT`, `ids-file FILE` and `endings-file FILE`; a file may be
+pinned as `FILE@SHA256`. A missing, empty or unreadable list stops the run. A
+session is also left out when it, a parent or a subagent used a folder that is
+not allowed, or when its text names an excluded folder or session, any path in
+the home folder that is not allowed, or an unsure word. Sessions that hold
+pictures or binary files, or that used an MCP server or another connected
+account, are left out too, because their content cannot be judged by its text.
+A session goes up only if every value these rules need was read whole; one that
+is cut, missing or can't be parsed keeps the session here.
+What such a session says in plain words without a name, path or tool on these
+lists goes unnoticed, so keep the allow list to public code.
+
+The private key never reaches the screen, and reaches the disk and the bucket
+only sealed with the ten words. Whoever loses every copy of the words loses the
+archive. Restores need the bucket and the words, not this machine or Logpile:
+the bucket holds the sealed key and instructions for age, zstd and tar.
+
+Each stored version of a session is two objects under `sessions/ID/`: `data`,
+the session itself, and a small `record-SHA256` that says what it is, named by
+the hash of its own encrypted bytes. Both are written once. No object has an
+order or a link to another session, so a stop, a lost object or a second machine
+never affects more than one version. What the archive holds is what the bucket
+shows, and `~/.logpile-archive/catalog.db` only remembers it.
+
+The first `push` chooses up to 25 sessions and sends no others until the owner
+has opened all that were stored, with `verify --open`. If some of them can't be
+stored, the owner goes on to the next ones with `push --new-trial`.
+
+`verify` looks at the whole list of objects, downloads what is in doubt and a
+random sample (`--all`: every version, but not a damaged one that a good one has
+replaced), and compares the bytes. A version that is damaged or gone is sent again
+by the next `push` if its files are still here, and is reported every time until a
+good version has the same bytes. A listing is never believed about something it
+leaves out: `verify` asks for the data of every such version by name, and `push`
+for the data and records of the sessions it is about to skip. An object that gives
+no answer is in doubt until the next look, and the command that asked for it ends
+with exit 1. `verify` also checks that the bucket has the sealed key and the
+instructions.
+
+`push`, `verify` and `restore` use this machine's key file only if it is byte for
+byte the one that the ten words opened, in `init` or `rebuild`. So a damaged key
+file is never taken for the archive's key.
+
+`rebuild` adds the sessions that this machine doesn't know yet. It can be stopped
+and run again; until one has finished, nothing goes up from this machine. If a
+record is lost or damaged, or two contradict each other, it reads the session
+itself. Nothing learned that way counts as archived before it was downloaded. If
+what this machine noted about a session turns out wrong, that note counts for
+nothing, and `push`, `verify` and `restore` say so, until `rebuild` has asked the
+session itself and noted what it says. That is the only thing that changes what is
+known already. `push` says how many sessions are noted
+here and how many of them the bucket lists. Write that number down: a new machine
+can't tell that someone removed one.
+
+Sizes, upload times and the number of sessions stay visible to the storage
+provider. A restore brings back bytes, times and ordinary permissions. Empty
+folders, extended attributes and creation times are not kept.
+`logpile backup` is separate: it uploads transcripts without this encryption
+and without these lists.
 
 ### `logpile backup`
 
