@@ -5,6 +5,7 @@ import json
 import math
 import os
 import socket
+from contextlib import closing
 from datetime import UTC
 from pathlib import Path
 
@@ -117,6 +118,22 @@ def _excerpt(text: str, query: str, *, width: int = 600) -> str:
     return prefix + clean[start:end].strip() + suffix
 
 
+def _open_to_show(db_path: Path):
+    """Open the index for a command that shows sessions, without the hidden ones."""
+    import sqlite3
+
+    from .hidden import hide
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        hide(conn, db_path)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def _local_search(
     db_path: Path,
     query: str,
@@ -124,12 +141,9 @@ def _local_search(
     limit: int,
     public_mode: bool = False,
 ) -> list[dict]:
-    import sqlite3
-
     from .search import search_sessions
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = _open_to_show(db_path)
     try:
         return search_sessions(
             conn,
@@ -149,10 +163,8 @@ def _local_raw_search(
     public_mode: bool = False,
 ) -> list[dict]:
     """Legacy raw JSONL grep retained only for explicit forensic use."""
-    import sqlite3
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = _open_to_show(db_path)
     pattern = f"%{query}%"
     visibility_clause = "AND s.listed_public = 1" if public_mode else ""
     rows = conn.execute(
@@ -259,10 +271,7 @@ def _local_raw_search(
 
 
 def _local_status(db_path: Path) -> dict:
-    import sqlite3
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = _open_to_show(db_path)
     sessions = conn.execute(
         """
         SELECT
@@ -325,8 +334,10 @@ def cli():
 def db_backup(output: Path, db: Path):
     """Create a verified point-in-time SQLite backup at OUTPUT."""
     from .backup import create_sqlite_snapshot
+    from .hidden import copy_list
 
     try:
+        copy_list(db, output)
         destination = create_sqlite_snapshot(db, output)
     except (OSError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
@@ -451,7 +462,9 @@ def search_command(query, backend, db, db_url, limit, public_mode, raw, json_out
             selected = _select_backend(backend, db_path=db_path, db_url=db_url)
             if selected == "cloud":
                 from .backup import SupabaseArchive
+                from .hidden import refuse_beside_list
 
+                refuse_beside_list(db_path, DEFAULT_DB)
                 rows = SupabaseArchive(db_url).search(query, limit=limit)
             else:
                 rows = _local_raw_search(
@@ -578,7 +591,9 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
         selected = _select_backend(backend, db_path=db_path, db_url=db_url)
         if selected == "cloud":
             from .backup import SupabaseArchive
+            from .hidden import refuse_beside_list
 
+            refuse_beside_list(db_path, DEFAULT_DB)
             chunks = SupabaseArchive(db_url).session_chunks(session_id, limit=limit)
             if not chunks:
                 raise click.ClickException(
@@ -606,18 +621,19 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
                 click.echo("")
             return
 
-        import sqlite3
-
         from .parsers import render_claudecode_transcript, render_codex_transcript
 
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
+        conn = _open_to_show(db_path)
         rows = conn.execute(
             """
             SELECT *
             FROM session_catalog
-            WHERE session_id = ?
-               OR session_id LIKE ?
+            WHERE session_id IN (
+                -- The ids alone first: the filter for hidden sessions reads
+                -- whole rows, and would otherwise read all of them.
+                SELECT session_id FROM main.sessions
+                WHERE session_id = ? OR session_id LIKE ?
+            )
             ORDER BY session_id
             LIMIT 2
             """,
@@ -786,6 +802,10 @@ def sync(
     verbose,
 ):
     """Index local sessions, upload raw logs to cloud storage, or both."""
+    if backend in {"cloud", "both"}:
+        from .hidden import refuse_beside_list
+
+        refuse_beside_list(db, DEFAULT_DB)
     if backend in {"local", "both"}:
         from dataclasses import replace
 
@@ -1479,8 +1499,10 @@ def rules_apply(db, shared, identifier, session_id_prefix, include_manual):
 def rules_test(session_id_prefix, db):
     """Preview the computed visibility for an existing session."""
     from .db import get_db, preview_session_visibility
+    from .hidden import hide
 
     with get_db(_prepare_db(db)) as conn:
+        hide(conn, db)
         preview = preview_session_visibility(conn, session_id_prefix)
         if not preview:
             click.echo(f"No session found matching '{session_id_prefix}'")
@@ -1541,6 +1563,7 @@ def publish_queue(
 ):
     """List candidate sessions for publication."""
     from .db import get_db
+    from .hidden import hide
     from .publish import (
         count_publish_candidates,
         format_publish_queue,
@@ -1549,6 +1572,7 @@ def publish_queue(
     )
 
     with get_db(_prepare_db(db)) as conn:
+        hide(conn, db)
         total = count_publish_candidates(
             conn,
             user_identifier=user,
@@ -1612,7 +1636,9 @@ def backup_schema():
 def backup_plan(home, db, shared, include_codex_db, limit, json_output):
     """Show the raw local log files that would be backed up."""
     from .backup import format_bytes, plan_backup, plan_to_dict
+    from .hidden import refuse_beside_list
 
+    refuse_beside_list(db, DEFAULT_DB)
     plan = plan_backup(
         home=Path(home),
         db_path=Path(db),
@@ -1709,7 +1735,9 @@ def backup_push(
         push_backup,
         r2_config_from_env,
     )
+    from .hidden import refuse_beside_list
 
+    refuse_beside_list(db, DEFAULT_DB)
     if dry_run:
         plan = plan_backup(
             home=Path(home),
@@ -1943,7 +1971,9 @@ def backup_search(query, db_url, limit, json_output):
         raise SystemExit(1)
 
     from .backup import SupabaseArchive
+    from .hidden import refuse_beside_list
 
+    refuse_beside_list(DEFAULT_DB)
     try:
         rows = SupabaseArchive(db_url).search(query, limit=limit)
     except RuntimeError as exc:
@@ -1973,6 +2003,7 @@ def backup_search(query, db_url, limit, json_output):
 def publish_review(session_id, db, json_output):
     """Inspect a session for risky content before publishing."""
     from .db import get_db
+    from .hidden import hide
     from .publish import (
         format_publish_review,
         review_publish_session,
@@ -1980,6 +2011,7 @@ def publish_review(session_id, db, json_output):
     )
 
     with get_db(_prepare_db(db)) as conn:
+        hide(conn, db)
         try:
             review = review_publish_session(conn, session_id)
         except ValueError as exc:
@@ -2020,6 +2052,7 @@ def publish_review(session_id, db, json_output):
 def _publish_apply_impl(session_id, db, shared, visibility, force):
     from .db import get_db, transition_session_visibility
     from .publish import (
+        _load_session_row,
         can_apply_visibility,
         format_publish_review,
         preserve_reviewed_artifact,
@@ -2029,7 +2062,19 @@ def _publish_apply_impl(session_id, db, shared, visibility, force):
     from .sync import StorageSafetyError
 
     review = None
-    with get_db(_prepare_db(db)) as conn:
+    db_path = _prepare_db(db)
+    # A hidden session can't be published, and none of its findings are shown.
+    with closing(_open_to_show(db_path)) as shown:
+        try:
+            visible = _load_session_row(shown, session_id)
+        except ValueError as exc:
+            click.echo(str(exc), err=True)
+            raise SystemExit(1)
+    if not visible:
+        click.echo(f"No session found matching '{session_id}'")
+        raise SystemExit(1)
+    session_id = visible["session_id"]
+    with get_db(db_path) as conn:
         try:
             review = review_publish_session(
                 conn,

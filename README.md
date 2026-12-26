@@ -522,6 +522,30 @@ Rules support modes `equals`, `contains`, `prefix`, `suffix`, `regex`, `fuzzy` (
 
 Or add `# logpile:private` (or `# agentus:private`, `# ccshare:private`) anywhere in the first user message of a session to mark it private at sync time.
 
+### Hide single sessions from every search and page
+
+`logpile.db.hidden`, beside the database, lists sessions that Logpile must not
+show, one SHA-256 per line: `printf %s SESSION_ID | shasum -a 256`, with the id
+as `search` prints it. The name of a folder works too, such as a workflow run's.
+Everything below the name is hidden with it, sub-agents and forks included, also
+what a later sync brings in. To change the list, write a new file and move it
+over the old one, so that nobody reads half of it.
+
+- `search` (also `--raw`), `show`, `status`, the publish commands and both web
+  pages act as if these sessions weren't there. If the list is empty or can't be
+  read, they show nothing and say why. Without the file, nothing is hidden.
+- `db-backup` puts the list beside the copy, which still holds everything.
+- `backup plan`, `backup push` and searches in the cloud don't run while there is
+  a list: not all of their files and rows can be traced to a session.
+- Nothing is deleted. A sync still reads and indexes these sessions;
+  `~/.logpile-ignore` stops that. Its messages can name their files, and so can
+  `reclone-shared -v`.
+- `stats` still counts them, under their projects' names. A session that quotes
+  a hidden one is still shown.
+- It is a filter, not a lock: whoever opens the database file, a copy of it or
+  the shared folder goes around it. A web server that is already running reads
+  the list only when it starts (`web/`) or with each page (`logpile serve --flask`).
+
 ### Publish queue
 
 Before publishing anything, `/publish` shows every session needing review with:
