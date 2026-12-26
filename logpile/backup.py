@@ -21,6 +21,7 @@ from .discovery import (
     discover_transcripts,
     transcript_roots,
 )
+from .hidden import refuse_beside_list
 from .local_rules import IN_USE, SETTING
 from .parsers import _extract_text, _normalize_codex_record
 
@@ -436,6 +437,8 @@ def _discover_raw_files(
     shared_dir: Path | None = None,
     include_codex_db: bool = True,
 ) -> Iterator[DiscoveredTranscript]:
+    if db_path is not None:
+        refuse_beside_list(db_path)
     yield from discover_transcripts(
         home,
         db_path=db_path,
