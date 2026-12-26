@@ -80,7 +80,7 @@ function remembered(answer: (key: string) => boolean) {
 
 export function hiddenMatcher(hashes: Set<string>) {
   const nameListed = remembered((name) => {
-    const names = [name, name.split(".")[0], ...(name.toLowerCase().match(UUID) ?? [])];
+    const names = [name, ...(name.toLowerCase().match(UUID) ?? [])];
     return [...names, ...names.map((n) => n.toLowerCase())].some(
       (n) => n && hashes.has(createHash("sha256").update(n).digest("hex")),
     );
@@ -91,7 +91,12 @@ export function hiddenMatcher(hashes: Set<string>) {
       if (!value) return false;
       const path = String(value);
       const cut = path.lastIndexOf("/");
-      return nameListed(path.slice(cut + 1)) || (cut > 0 && folderListed(path.slice(0, cut)));
+      const name = path.slice(cut + 1);
+      return (
+        nameListed(name) ||
+        nameListed(name.slice(0, Math.max(name.lastIndexOf("."), 0))) ||
+        (cut > 0 && folderListed(path.slice(0, cut)))
+      );
     })
       ? 1
       : 0;

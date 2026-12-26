@@ -466,7 +466,7 @@ def search_command(query, backend, db, db_url, limit, public_mode, raw, json_out
                 from .backup import SupabaseArchive
                 from .hidden import refuse_beside_list
 
-                refuse_beside_list(db_path)
+                refuse_beside_list(db_path, DEFAULT_DB)
                 rows = SupabaseArchive(db_url).search(query, limit=limit)
             else:
                 rows = _local_raw_search(
@@ -650,7 +650,7 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
             from .backup import SupabaseArchive
             from .hidden import refuse_beside_list
 
-            refuse_beside_list(db_path)
+            refuse_beside_list(db_path, DEFAULT_DB)
             chunks = SupabaseArchive(db_url).session_chunks(session_id, limit=limit)
             if not chunks:
                 raise click.ClickException(
@@ -867,7 +867,9 @@ def sync(
     """Index local sessions, upload raw logs to cloud storage, or both."""
     if backend in {"cloud", "both"}:
         from .backup import check_readable_upload
+        from .hidden import refuse_beside_list
 
+        refuse_beside_list(db, DEFAULT_DB)
         try:
             check_readable_upload(
                 readable, Path.home(), Path(db)
@@ -1710,7 +1712,9 @@ def backup_schema():
 def backup_plan(home, db, shared, include_codex_db, limit, json_output):
     """Show the raw local log files that would be backed up."""
     from .backup import format_bytes, plan_backup, plan_to_dict
+    from .hidden import refuse_beside_list
 
+    refuse_beside_list(db, DEFAULT_DB)
     try:
         plan = plan_backup(
             home=Path(home),
@@ -1818,7 +1822,9 @@ def backup_push(
         push_backup,
         r2_config_from_env,
     )
+    from .hidden import refuse_beside_list
 
+    refuse_beside_list(db, DEFAULT_DB)
     try:
         if not dry_run:
             check_readable_upload(readable, Path(home), Path(db))
