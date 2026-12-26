@@ -522,6 +522,23 @@ Rules support modes `equals`, `contains`, `prefix`, `suffix`, `regex`, `fuzzy` (
 
 Or add `# logpile:private` (or `# agentus:private`, `# ccshare:private`) anywhere in the first user message of a session to mark it private at sync time.
 
+### Hide single sessions from every search and page
+
+`logpile.db.hidden`, beside the database, lists sessions that Logpile must not
+show, one SHA-256 per line: `printf %s SESSION_ID | shasum -a 256`. The name of a
+folder works too, such as a workflow run's. Everything below the name is hidden
+with it, sub-agents included, also what a later sync brings in.
+
+- `search` (also `--raw`), `show`, `status`, the publish commands and both web
+  pages act as if these sessions weren't there. If the list can't be read, they
+  show nothing at all. Without the file, nothing is hidden.
+- Nothing is deleted and no hidden file is opened to show it. A sync still reads
+  and indexes these sessions; `~/.logpile-ignore` stops that.
+- `stats` still counts them. A session that quotes a hidden one is still shown.
+- It is a filter, not a lock: whoever opens the database file, a copy of it or
+  the shared folder goes around it. A web server that is already running reads
+  the list only when it starts (`web/`) or with each page (`logpile serve --flask`).
+
 ### Publish queue
 
 Before publishing anything, `/publish` shows every session needing review with:

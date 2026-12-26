@@ -1,0 +1,303 @@
+"""Hidden sessions stay in the index, and no command or page shows them."""
+
+import contextlib
+import hashlib
+import json
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from logpile.cli import cli
+from logpile.hidden import HiddenListError, hide, matcher, read_list
+from logpile.sync import SyncLimits, sync_sessions
+from logpile.web.app import create_app
+
+SECRET = "tamarillo"  # In every session that must not be shown.
+OPEN = "aaaaaaaa-0000-4000-8000-000000000001"
+CLOSED = "bbbbbbbb-0000-4000-8000-000000000002"
+BELOW = "agent-a1111111111111111"
+DEEP = "agent-a2222222222222222"
+ALONE = "agent-a3333333333333333"
+SISTER = "agent-a4444444444444444"
+IN_RUN = "agent-a5555555555555555"
+RUN = "wf_12345678-abc"
+HIDDEN = {CLOSED, BELOW, DEEP, ALONE, IN_RUN}
+SHOWN = {OPEN, SISTER}
+LISTED = (CLOSED, ALONE, RUN)
+
+
+def digest(name):
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def transcript(name, text):
+    base = {"sessionId": name, "timestamp": "2026-12-01T10:00:00Z", "cwd": "/made/up"}
+    says = {"type": "text", "text": f"answer {text}"}
+    runs = {
+        "type": "tool_use",
+        "id": "t1",
+        "name": "Bash",
+        "input": {"command": f"echo {text}"},
+    }
+    answer = {
+        "role": "assistant",
+        "id": f"m-{name}",
+        "model": "made-up",
+        "content": [says, runs],
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    lines = [
+        {
+            **base,
+            "type": "user",
+            "uuid": f"u-{name}",
+            "message": {"role": "user", "content": f"question {text}"},
+        },
+        {**base, "type": "assistant", "uuid": f"a-{name}", "message": answer},
+    ]
+    return "".join(json.dumps(line) + "\n" for line in lines)
+
+
+def build(tmp_path):
+    home = tmp_path / "home"
+    project = home / ".claude" / "projects" / "-made-up"
+    files = {
+        project / f"{OPEN}.jsonl": f"{OPEN} papaya",
+        project / f"{CLOSED}.jsonl": SECRET,
+        project / CLOSED / "subagents" / f"{BELOW}.jsonl": SECRET,
+        project / CLOSED / "subagents" / "workflows" / "wf_x" / f"{DEEP}.jsonl": SECRET,
+        project / OPEN / "subagents" / f"{ALONE}.jsonl": SECRET,
+        project / OPEN / "subagents" / f"{SISTER}.jsonl": "papaya",
+        project / OPEN / "subagents" / "workflows" / RUN / f"{IN_RUN}.jsonl": SECRET,
+    }
+    for path, text in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(transcript(path.stem, text))
+    db = tmp_path / "logpile" / "logpile.db"
+    sync_sessions(
+        shared_dir=db.parent / "shared",
+        db_path=db,
+        username="trial",
+        machine="x",
+        home=home,
+        limits=SyncLimits.unlimited(),
+    )
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert {i for (i,) in conn.execute("SELECT session_id FROM sessions")} == (
+            HIDDEN | SHOWN
+        )
+    return db
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    """One index for all tests that only read it: building one writes megabytes."""
+
+    return build(tmp_path_factory.mktemp("built"))
+
+
+@pytest.fixture
+def place(built):
+    yield built
+    Path(f"{built}.hidden").unlink(missing_ok=True)
+
+
+def close(db):
+    lines = "".join(f"{digest(name)}\n" for name in LISTED)
+    Path(f"{db}.hidden").write_text(f"# closed\n\n{lines}")
+
+
+def run(*args):
+    return CliRunner().invoke(cli, [str(a) for a in args])
+
+
+def commands(db):
+    """Every command that shows sessions, asked for the hidden text or a hidden id."""
+
+    at = ("--db", db)
+    shared = ("--shared", db.parent / "shared")
+    yield ("search", SECRET, "--backend", "local", *at)
+    yield ("search", SECRET, "--backend", "local", "--json", *at)
+    yield ("search", SECRET, "--raw", "--backend", "local", "--json", *at)
+    yield ("publish", "queue", "--visibility", "all", "--json", *at)
+    for name in sorted(HIDDEN):
+        yield ("show", name, "--backend", "local", *at)
+        yield ("show", name[:14], "--backend", "local", "--json", *at)
+        yield ("publish", "review", name, *at)
+        yield ("publish", "review", name, "--json", *at)
+        yield ("publish", "approve", name, "--force", *at, *shared)
+
+
+def leaks(text, asked=""):
+    return SECRET in text or any(n in text for n in HIDDEN if n not in asked)
+
+
+def test_the_text_is_shown_without_a_list(place):
+    """Otherwise the tests below would prove nothing."""
+
+    found = [leaks(run(*c).output, "".join(map(str, c[1:3]))) for c in commands(place)]
+    assert all(found[:4])
+    assert sum(found) >= len(HIDDEN) + 4
+
+
+def test_no_command_shows_a_hidden_session(place):
+    close(place)
+    for command in commands(place):
+        result = run(*command)
+        # An answer may repeat the id or the word that was asked for, no more.
+        output = result.output.replace(str(command[1]), "").replace(str(command[2]), "")
+        assert not leaks(output), command
+        if command[0] == "show" or command[1] in {"review", "approve"}:
+            assert result.exit_code != 0, command
+    with contextlib.closing(sqlite3.connect(place)) as conn:
+        assert conn.execute("SELECT DISTINCT visibility FROM sessions").fetchall() == [
+            ("unlisted",)
+        ]
+
+
+def test_the_other_sessions_are_still_shown(place):
+    close(place)
+    at = ("--backend", "local", "--db", place)
+    rows = json.loads(run("search", "papaya", "--json", *at).output)["results"]
+    assert {row["session_id"] for row in rows} == SHOWN
+    raw = json.loads(run("search", "papaya", "--raw", "--json", *at).output)
+    assert {row["session_id"] for row in raw["results"]} == SHOWN
+    assert "papaya" in run("show", OPEN, *at).output
+    status = json.loads(run("status", "--json", *at).output)
+    assert status["sessions"]["count"] == len(SHOWN)
+    queue = run("publish", "queue", "--visibility", "all", "--json", "--db", place)
+    assert json.loads(queue.output)["total"] == len(SHOWN)
+    assert run("publish", "review", OPEN, "--db", place).exit_code == 0
+
+
+def test_no_page_shows_a_hidden_session(place):
+    def pages():
+        client = create_app(place, shared_dir=place.parent / "shared").test_client()
+        rules = client.application.url_map.iter_rules()
+        for rule in rules:
+            if "GET" not in rule.methods or rule.endpoint == "static":
+                continue
+            for name in sorted(HIDDEN) if "session_id" in rule.arguments else [""]:
+                url = str(rule).replace("<session_id>", name)
+                url = url.replace("<username>", "trial")
+                for query in ("", f"?q={SECRET}"):
+                    answer = client.get(url + query)
+                    text = answer.get_data(as_text=True)
+                    text = text.replace(f'value="{SECRET}"', "")
+                    yield url + query, answer.status_code, leaks(text, name)
+
+    assert sum(leak for _, _, leak in pages()) >= len(HIDDEN)
+    close(place)
+    seen = list(pages())
+    assert [url for url, _, leak in seen if leak] == []
+    assert any(code == 200 for _, code, _ in seen)
+
+
+def test_nothing_is_deleted_and_a_sync_goes_on(tmp_path):
+    place = build(tmp_path)
+    close(place)
+    home = place.parent.parent / "home"
+    late = home / ".claude/projects/-made-up" / CLOSED / "subagents/agent-a6.jsonl"
+    late.write_text(transcript("agent-a6", SECRET))
+    sync_sessions(
+        shared_dir=place.parent / "shared",
+        db_path=place,
+        username="trial",
+        machine="x",
+        home=home,
+        limits=SyncLimits.unlimited(),
+    )
+    with contextlib.closing(sqlite3.connect(place)) as conn:
+        kept = {i for (i,) in conn.execute("SELECT session_id FROM sessions")}
+    assert kept == HIDDEN | SHOWN | {"agent-a6"}
+    found = run("search", SECRET, "--json", "--backend", "local", "--db", place)
+    assert json.loads(found.output)["results"] == []
+
+
+@pytest.mark.parametrize("bad", ["not a hash\n", f"{digest('x')} more\n", "\xff"])
+def test_a_broken_list_shows_nothing(place, bad):
+    Path(f"{place}.hidden").write_bytes(bad.encode("latin-1"))
+    with pytest.raises(HiddenListError):
+        read_list(place)
+    for command in commands(place):
+        result = run(*command)
+        assert result.exit_code != 0, command
+        assert SECRET not in result.output.replace(str(command[1]), "")
+
+
+def test_the_list_is_found_through_a_link(place, tmp_path):
+    close(place)
+    link = tmp_path / "elsewhere.db"
+    link.symlink_to(place)
+    assert read_list(link) == {digest(name) for name in LISTED}
+
+
+def test_a_connection_that_shows_sessions_cannot_change_them(place):
+    close(place)
+    with contextlib.closing(sqlite3.connect(place)) as conn:
+        hide(conn, place)
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("UPDATE sessions SET project = 'x'")
+
+
+CASES = [
+    (CLOSED,),
+    (CLOSED.upper(),),
+    (f"/h/.claude/projects/p/{CLOSED}.jsonl",),
+    (f"/h/{CLOSED}/subagents/x.jsonl",),
+    (f"rollout-2026-12-01T10-00-00-{CLOSED}",),
+    (None, None, CLOSED),
+    (f"/h/{RUN}/journal.jsonl",),
+    (f"/h/x{RUN}/a.jsonl",),
+    (f"{CLOSED[:-1]}3",),
+    (OPEN, None, "", f"/h/{OPEN}.jsonl"),
+    ("/h/ünï/a b.jsonl",),
+]
+WANTED = [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]
+
+
+def test_names_are_matched_whole():
+    is_hidden = matcher(frozenset(digest(name) for name in LISTED))
+    assert [is_hidden(*case) for case in CASES] == WANTED
+
+
+def test_the_web_page_hides_the_same_sessions(place):
+    """The page's own filter, on Node's built-in SQLite instead of better-sqlite3."""
+
+    close(place)
+    node = shutil.which("node")
+    source = Path(__file__).parent.parent / "web" / "src" / "lib" / "hidden.ts"
+    code = f"""
+        import {{ DatabaseSync }} from "node:sqlite";
+        import {{ hiddenMatcher, hideSessions }} from {json.dumps(source.as_uri())};
+        const hidden = hiddenMatcher(new Set({json.dumps([digest(n) for n in LISTED])}));
+        const path = {json.dumps(str(place))};
+        const db = new DatabaseSync(path, {{ readOnly: true }});
+        const ids = (from) => db.prepare(`SELECT session_id FROM ${{from}}`).all()
+            .map((row) => row.session_id);
+        const before = ids("sessions");
+        hideSessions(db, path);
+        console.log(JSON.stringify([
+            {json.dumps(CASES)}.map((c) => hidden(...c)),
+            before, ids("sessions"), ids("session_catalog"),
+        ]));
+    """
+    if node is None:
+        pytest.skip("no Node here")
+    result = subprocess.run(
+        [node, "--experimental-strip-types", "--input-type=module", "-e", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if "bad option" in result.stderr or "node:sqlite" in result.stderr:
+        pytest.skip("this Node can't read TypeScript or SQLite")
+    assert result.returncode == 0, result.stderr
+    cases, before, sessions, catalog = json.loads(result.stdout)
+    assert cases == WANTED
+    assert set(before) == HIDDEN | SHOWN
+    assert set(sessions) == set(catalog) == SHOWN

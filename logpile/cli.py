@@ -5,6 +5,7 @@ import json
 import math
 import os
 import socket
+from contextlib import closing
 from datetime import UTC
 from pathlib import Path
 
@@ -117,6 +118,22 @@ def _excerpt(text: str, query: str, *, width: int = 600) -> str:
     return prefix + clean[start:end].strip() + suffix
 
 
+def _open_to_show(db_path: Path):
+    """Open the index for a command that shows sessions, without the hidden ones."""
+    import sqlite3
+
+    from .hidden import hide
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        hide(conn, db_path)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def _local_search(
     db_path: Path,
     query: str,
@@ -124,12 +141,9 @@ def _local_search(
     limit: int,
     public_mode: bool = False,
 ) -> list[dict]:
-    import sqlite3
-
     from .search import search_sessions
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = _open_to_show(db_path)
     try:
         return search_sessions(
             conn,
@@ -149,10 +163,8 @@ def _local_raw_search(
     public_mode: bool = False,
 ) -> list[dict]:
     """Legacy raw JSONL grep retained only for explicit forensic use."""
-    import sqlite3
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = _open_to_show(db_path)
     pattern = f"%{query}%"
     visibility_clause = "AND s.listed_public = 1" if public_mode else ""
     rows = conn.execute(
@@ -259,10 +271,7 @@ def _local_raw_search(
 
 
 def _local_status(db_path: Path) -> dict:
-    import sqlite3
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = _open_to_show(db_path)
     sessions = conn.execute(
         """
         SELECT
@@ -606,18 +615,19 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
                 click.echo("")
             return
 
-        import sqlite3
-
         from .parsers import render_claudecode_transcript, render_codex_transcript
 
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
+        conn = _open_to_show(db_path)
         rows = conn.execute(
             """
             SELECT *
             FROM session_catalog
-            WHERE session_id = ?
-               OR session_id LIKE ?
+            WHERE session_id IN (
+                -- The ids alone first: the filter for hidden sessions reads
+                -- whole rows, and would otherwise read all of them.
+                SELECT session_id FROM main.sessions
+                WHERE session_id = ? OR session_id LIKE ?
+            )
             ORDER BY session_id
             LIMIT 2
             """,
@@ -1541,6 +1551,7 @@ def publish_queue(
 ):
     """List candidate sessions for publication."""
     from .db import get_db
+    from .hidden import hide
     from .publish import (
         count_publish_candidates,
         format_publish_queue,
@@ -1549,6 +1560,7 @@ def publish_queue(
     )
 
     with get_db(_prepare_db(db)) as conn:
+        hide(conn, db)
         total = count_publish_candidates(
             conn,
             user_identifier=user,
@@ -1973,6 +1985,7 @@ def backup_search(query, db_url, limit, json_output):
 def publish_review(session_id, db, json_output):
     """Inspect a session for risky content before publishing."""
     from .db import get_db
+    from .hidden import hide
     from .publish import (
         format_publish_review,
         review_publish_session,
@@ -1980,6 +1993,7 @@ def publish_review(session_id, db, json_output):
     )
 
     with get_db(_prepare_db(db)) as conn:
+        hide(conn, db)
         try:
             review = review_publish_session(conn, session_id)
         except ValueError as exc:
@@ -2020,6 +2034,7 @@ def publish_review(session_id, db, json_output):
 def _publish_apply_impl(session_id, db, shared, visibility, force):
     from .db import get_db, transition_session_visibility
     from .publish import (
+        _load_session_row,
         can_apply_visibility,
         format_publish_review,
         preserve_reviewed_artifact,
@@ -2029,7 +2044,19 @@ def _publish_apply_impl(session_id, db, shared, visibility, force):
     from .sync import StorageSafetyError
 
     review = None
-    with get_db(_prepare_db(db)) as conn:
+    db_path = _prepare_db(db)
+    # A hidden session can't be published, and none of its findings are shown.
+    with closing(_open_to_show(db_path)) as shown:
+        try:
+            visible = _load_session_row(shown, session_id)
+        except ValueError as exc:
+            click.echo(str(exc), err=True)
+            raise SystemExit(1)
+    if not visible:
+        click.echo(f"No session found matching '{session_id}'")
+        raise SystemExit(1)
+    session_id = visible["session_id"]
+    with get_db(db_path) as conn:
         try:
             review = review_publish_session(
                 conn,

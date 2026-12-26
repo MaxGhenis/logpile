@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import { config } from "./config";
+import { hideSessions } from "./hidden";
 import type {
   ActivityFilter,
   ContextExplosionWorkstreamRow,
@@ -20,8 +21,10 @@ let _db: Database.Database | null = null;
 /** Get (or create) the singleton SQLite connection. Read-only. */
 export function getDb(): Database.Database {
   if (!_db) {
-    _db = new Database(config.dbPath, { readonly: true });
-    _db.pragma("journal_mode = WAL");
+    const db = new Database(config.dbPath, { readonly: true });
+    db.pragma("journal_mode = WAL");
+    hideSessions(db, config.dbPath); // Before any page can use the connection.
+    _db = db;
     _db.function("objective_family", (sessionGoal: string | null, firstUserMessage: string | null, sessionSummary: string | null) => {
       return normalizeObjectiveFamily(
         objectiveSeedText({
