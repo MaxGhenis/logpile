@@ -21,6 +21,7 @@ from .discovery import (
     discover_transcripts,
     transcript_roots,
 )
+from .hidden import hidden_files
 from .local_rules import IN_USE, SETTING
 from .parsers import _extract_text, _normalize_codex_record
 
@@ -436,12 +437,16 @@ def _discover_raw_files(
     shared_dir: Path | None = None,
     include_codex_db: bool = True,
 ) -> Iterator[DiscoveredTranscript]:
-    yield from discover_transcripts(
+    is_hidden = hidden_files(db_path)
+    for transcript in discover_transcripts(
         home,
         db_path=db_path,
         shared_dir=shared_dir,
-    )
-    if include_codex_db:
+    ):
+        if is_hidden is None or not is_hidden(transcript.path):
+            yield transcript
+    # Codex's own database can't be filtered, so it stays here once a list exists.
+    if include_codex_db and is_hidden is None:
         path = home / ".codex" / "logs_2.sqlite"
         if path.is_file():
             # WAL and SHM are deliberately excluded. snapshot_candidate()

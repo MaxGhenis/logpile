@@ -82,7 +82,7 @@ Public-by-default pages showing session counts, activity stats (files written, t
 
 ### `logpile sync`
 
-Indexes your local session JSONL files into SQLite by default. Use `--backend cloud` to upload immutable raw logs to R2/S3 and index exact chunks in Supabase/Postgres, or `--backend both` to do both. The upload is readable text and leaves nothing out, so it needs `--readable` and doesn't run in a Claude Code, Codex or Gemini session. `logpile archive` is the encrypted way that keeps to your lists.
+Indexes your local session JSONL files into SQLite by default. Use `--backend cloud` to upload immutable raw logs to R2/S3 and index exact chunks in Supabase/Postgres, or `--backend both` to do both. The upload is readable text and leaves out only [hidden sessions](#hide-single-sessions-from-every-search-and-page), so it needs `--readable` and doesn't run in a Claude Code, Codex or Gemini session. `logpile archive` is the encrypted way that keeps to your lists.
 
 ```
 Options:
@@ -704,10 +704,14 @@ folder works too, such as a workflow run's. Everything below the name is hidden
 with it, sub-agents included, also what a later sync brings in.
 
 - `search` (also `--raw`), `show`, `status`, the publish commands and both web
-  pages act as if these sessions weren't there. If the list can't be read, they
-  show nothing at all. Without the file, nothing is hidden.
-- Nothing is deleted and no hidden file is opened to show it. A sync still reads
-  and indexes these sessions; `~/.logpile-ignore` stops that.
+  pages act as if these sessions weren't there, and so do the cloud commands. If
+  the list can't be read, they show nothing at all. Without the file, nothing is
+  hidden.
+- `db-backup` puts the list beside the copy, which still holds everything.
+  `backup push` leaves hidden files out, and Codex's own log database with them.
+- The encrypted archive (`logpile archive`) doesn't read this list: it has its own.
+- Nothing is deleted. A sync still reads and indexes these sessions;
+  `~/.logpile-ignore` stops that.
 - `stats` still counts them. A session that quotes a hidden one is still shown.
 - It is a filter, not a lock: whoever opens the database file, a copy of it or
   the shared folder goes around it. A web server that is already running reads
