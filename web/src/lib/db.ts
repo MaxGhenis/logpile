@@ -496,7 +496,8 @@ export function getSessionToolCalls(sessionId: string) {
   return db
     .prepare(
       `SELECT tool_name, command, is_error
-      FROM tool_calls WHERE session_id = ?`
+      FROM tool_calls
+      WHERE session_id = (SELECT session_id FROM sessions WHERE session_id = ?)`
     )
     .all(sessionId) as { tool_name: string; command: string | null; is_error: number }[];
 }

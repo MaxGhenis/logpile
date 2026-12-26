@@ -334,8 +334,10 @@ def cli():
 def db_backup(output: Path, db: Path):
     """Create a verified point-in-time SQLite backup at OUTPUT."""
     from .backup import create_sqlite_snapshot
+    from .hidden import copy_list
 
     try:
+        copy_list(db, output)
         destination = create_sqlite_snapshot(db, output)
     except (OSError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
@@ -460,8 +462,10 @@ def search_command(query, backend, db, db_url, limit, public_mode, raw, json_out
             selected = _select_backend(backend, db_path=db_path, db_url=db_url)
             if selected == "cloud":
                 from .backup import SupabaseArchive
+                from .hidden import shown_rows
 
                 rows = SupabaseArchive(db_url).search(query, limit=limit)
+                rows = shown_rows(rows, db_path)
             else:
                 rows = _local_raw_search(
                     db_path,
@@ -587,8 +591,10 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
         selected = _select_backend(backend, db_path=db_path, db_url=db_url)
         if selected == "cloud":
             from .backup import SupabaseArchive
+            from .hidden import shown_rows
 
             chunks = SupabaseArchive(db_url).session_chunks(session_id, limit=limit)
+            chunks = shown_rows(chunks, db_path)
             if not chunks:
                 raise click.ClickException(
                     f"No cloud chunks found for session '{session_id}'."
@@ -1955,9 +1961,11 @@ def backup_search(query, db_url, limit, json_output):
         raise SystemExit(1)
 
     from .backup import SupabaseArchive
+    from .hidden import shown_rows
 
     try:
         rows = SupabaseArchive(db_url).search(query, limit=limit)
+        rows = shown_rows(rows, DEFAULT_DB)
     except RuntimeError as exc:
         click.echo(str(exc), err=True)
         raise SystemExit(1)

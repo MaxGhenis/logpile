@@ -530,10 +530,13 @@ folder works too, such as a workflow run's. Everything below the name is hidden
 with it, sub-agents included, also what a later sync brings in.
 
 - `search` (also `--raw`), `show`, `status`, the publish commands and both web
-  pages act as if these sessions weren't there. If the list can't be read, they
-  show nothing at all. Without the file, nothing is hidden.
-- Nothing is deleted and no hidden file is opened to show it. A sync still reads
-  and indexes these sessions; `~/.logpile-ignore` stops that.
+  pages act as if these sessions weren't there, and so do the cloud commands. If
+  the list can't be read, they show nothing at all. Without the file, nothing is
+  hidden.
+- `db-backup` puts the list beside the copy, which still holds everything.
+  `backup push` leaves hidden files out, and Codex's own log database with them.
+- Nothing is deleted. A sync still reads and indexes these sessions;
+  `~/.logpile-ignore` stops that.
 - `stats` still counts them. A session that quotes a hidden one is still shown.
 - It is a filter, not a lock: whoever opens the database file, a copy of it or
   the shared folder goes around it. A web server that is already running reads

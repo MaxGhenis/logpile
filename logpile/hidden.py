@@ -10,9 +10,11 @@ in a folder of that name. The list holds hashes so that it doesn't point to what
 it hides. Nothing is deleted, and nothing of a hidden session is opened.
 
 Every connection that shows sessions calls ``hide``. It puts filtered views in
-front of ``sessions`` and ``session_catalog``, for that connection only. This is a
-filter for Logpile's own commands and pages: whoever opens the database file
-or the shared copies directly goes around it.
+front of ``sessions`` and ``session_catalog``, for that connection only. A copy
+of the database takes the list along, an upload leaves hidden files out, and
+what the cloud commands read is filtered too. This is a filter for Logpile's own
+commands and pages: whoever opens the database file or the shared copies
+directly goes around it.
 """
 
 from __future__ import annotations
@@ -22,6 +24,9 @@ import hashlib
 import os
 import re
 import sqlite3
+import tempfile
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 SUFFIX = ".hidden"
@@ -111,3 +116,54 @@ def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:
             f"CREATE TEMP VIEW {name} AS SELECT * FROM main.{name} "
             f"WHERE NOT logpile_hidden({', '.join(COLUMNS)})"
         )
+
+
+def shown_rows(rows: list[dict], db_path: Path | str) -> list[dict]:
+    """The rows of a cloud answer that belong to no hidden session."""
+
+    is_hidden = matcher(read_list(db_path))
+    keys = ("session_id", "relative_path", "source_path")
+    return [row for row in rows if not is_hidden(*(row.get(key) for key in keys))]
+
+
+def hidden_files(db_path: Path | str | None) -> Callable[[Path], bool] | None:
+    """Says whether a transcript file is hidden; None if there is no list.
+
+    The path of Logpile's own copy doesn't name the session above it, and a
+    reviewed copy is named by its content, so the index says which are hidden.
+    """
+
+    hashes = read_list(db_path) if db_path else frozenset()
+    if not hashes:
+        return None
+    is_hidden = matcher(hashes)
+    names: set[str] = set()
+    if Path(db_path).is_file():
+        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.create_function("logpile_hidden", len(COLUMNS), is_hidden)
+            for paths in conn.execute(
+                "SELECT source_path, shared_path, reviewed_artifact_path FROM sessions "
+                f"WHERE logpile_hidden({', '.join(COLUMNS)})"
+            ):
+                names.update(Path(path).name for path in paths if path)
+    return lambda path: path.name in names or bool(is_hidden(path))
+
+
+def copy_list(source: Path, destination: Path) -> None:
+    """Put the list beside a copy of the database, before the copy is there."""
+
+    hashes = read_list(source)
+    if not hashes:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    target = Path(os.path.realpath(destination.parent)) / destination.name
+    lines = sorted(hashes | read_list(target))
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(f"{line}\n" for line in lines)
+        os.replace(name, f"{target}{SUFFIX}")
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise

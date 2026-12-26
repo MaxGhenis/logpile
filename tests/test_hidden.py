@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -11,6 +12,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from logpile.backup import discover_raw_paths
 from logpile.cli import cli
 from logpile.hidden import HiddenListError, hide, matcher, read_list
 from logpile.sync import SyncLimits, sync_sessions
@@ -43,11 +45,17 @@ def transcript(name, text):
         "name": "Bash",
         "input": {"command": f"echo {text}"},
     }
+    reads = {
+        "type": "tool_use",
+        "id": "t2",
+        "name": "Read",
+        "input": {"file_path": f"/made/up/{text}.txt"},
+    }
     answer = {
         "role": "assistant",
         "id": f"m-{name}",
         "model": "made-up",
-        "content": [says, runs],
+        "content": [says, runs, reads],
         "usage": {"input_tokens": 1, "output_tokens": 1},
     }
     lines = [
@@ -265,39 +273,176 @@ def test_names_are_matched_whole():
     assert [is_hidden(*case) for case in CASES] == WANTED
 
 
-def test_the_web_page_hides_the_same_sessions(place):
-    """The page's own filter, on Node's built-in SQLite instead of better-sqlite3."""
-
+def test_a_copy_of_the_database_takes_the_list_along(place, tmp_path):
     close(place)
+    copy = tmp_path / "new" / "copy.db"
+    assert run("db-backup", copy, "--db", place).exit_code == 0
+    assert read_list(copy) == {digest(name) for name in LISTED}
+    assert Path(f"{copy}.hidden").stat().st_mode & 0o777 == 0o600
+    found = run("search", SECRET, "--json", "--backend", "local", "--db", copy)
+    assert json.loads(found.output)["results"] == []
+    assert [path.name for path in copy.parent.iterdir() if ".tmp" in path.name] == []
+
+
+def test_no_copy_is_made_with_a_broken_list(place, tmp_path):
+    Path(f"{place}.hidden").write_text("not a hash\n")
+    assert run("db-backup", tmp_path / "copy.db", "--db", place).exit_code != 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_upload_leaves_hidden_files_out(place):
+    home, shared = place.parent.parent / "home", place.parent / "shared"
+    codex = home / ".codex" / "logs_2.sqlite"
+    codex.parent.mkdir(exist_ok=True)
+    codex.write_text("made up")
+    # Leaves a reviewed copy, which is named by its content.
+    for name in (OPEN, BELOW):
+        run("publish", "approve", name, "--force", "--db", place, "--shared", shared)
+
+    def upload():
+        found = list(discover_raw_paths(home, db_path=place, shared_dir=shared))
+        closed = {path for path in found if SECRET in path.read_text()}
+        return closed, set(found) - closed - {codex}, codex in found
+
+    try:
+        closed, others, with_codex = upload()
+        reviewed = {p for p in closed | others if len(p.stem) == 64}
+        assert reviewed & closed
+        assert reviewed & others
+        assert len(closed - reviewed) == 2 * len(HIDDEN)  # The original and a copy.
+        assert with_codex
+        close(place)
+        assert upload() == (set(), others, False)
+        at = ("--home", home, "--db", place, "--shared", shared)
+        plan = json.loads(run("backup", "plan", "--json", *at).output)
+        assert {f["path"] for f in plan["files"]} <= {str(path) for path in others}
+        assert plan["file_count"] == len(SHOWN)  # Copies with the same content once.
+    finally:
+        codex.unlink()
+
+
+def test_the_cloud_commands_hide_the_same_sessions(place, monkeypatch):
+    def row(name, path):
+        return {
+            "session_id": name,
+            "relative_path": path,
+            "excerpt": SECRET if name != OPEN or RUN in path else "papaya",
+            "content": SECRET if name != OPEN or RUN in path else "papaya",
+        }
+
+    rows = [
+        row(OPEN, f"p/{OPEN}.jsonl"),
+        row(CLOSED, f"p/{CLOSED}.jsonl"),
+        row(CLOSED, f"p/{CLOSED}/subagents/{BELOW}.jsonl"),
+        row(OPEN, f"p/{OPEN}/subagents/workflows/{RUN}/{IN_RUN}.jsonl"),
+    ]
+
+    class Cloud:
+        def __init__(self, url):
+            pass
+
+        def search(self, query, limit):
+            return rows
+
+        def session_chunks(self, session_id, limit):
+            return [row for row in rows if row["session_id"] == session_id]
+
+    monkeypatch.setattr("logpile.backup.SupabaseArchive", Cloud)
+    monkeypatch.setattr("logpile.cli.DEFAULT_DB", place)
+    url = ("--db-url", "made-up")
+    cloud = ("--backend", "cloud", "--db", place, *url)
+    asked = [
+        ("search", "x", "--raw", *cloud),
+        ("backup", "search", "x", *url),
+        ("show", CLOSED, *cloud),
+        ("show", OPEN, *cloud),
+    ]
+    assert all(SECRET in run(*command).output for command in asked)
+    close(place)
+    answers = [run(*command).output for command in asked]
+    assert not any(SECRET in answer for answer in answers)
+    assert ["papaya" in answer for answer in answers] == [True, True, False, True]
+
+
+# Runs the page's own queries on Node's SQLite, since better-sqlite3 isn't here.
+PAGE = """
+import { registerHooks } from "node:module";
+const shim = `import { DatabaseSync } from "node:sqlite";
+export default class extends DatabaseSync {
+  constructor(path) { super(path, { readOnly: true }); }
+  pragma() {}
+}`;
+registerHooks({
+  resolve(name, context, next) {
+    if (name === "better-sqlite3")
+      return { url: "data:text/javascript," + encodeURIComponent(shim), shortCircuit: true };
+    return next(/^\\.\\/[\\w-]+$/.test(name) ? name + ".ts" : name, context);
+  },
+});
+const { lib, ids, secret, cases, hashes } = JSON.parse(process.env.ASKED);
+const { hiddenMatcher } = await import(lib + "/hidden.ts");
+const page = await import(lib + "/db.ts");
+const hidden = hiddenMatcher(new Set(hashes));
+const asked = [[], ["trial"], [{}], [{ q: secret, query: secret, limit: 50 }]];
+const answers = {};
+let failed = 0;
+for (const [name, ask] of Object.entries(page)) {
+  if (!name.startsWith("get") || name === "getDb") continue;
+  for (const args of [...asked, ...ids.map((id) => [id])]) {
+    try {
+      (answers[name] ??= []).push(ask(...args));
+    } catch (error) {
+      if (/hidden|no such/.test(error.message)) throw error;
+      failed += 1; // This function takes other arguments.
+    }
+  }
+}
+console.log(JSON.stringify({ cases: cases.map((c) => hidden(...c)), answers, failed }));
+"""
+
+
+def test_the_web_page_hides_the_same_sessions(place):
     node = shutil.which("node")
-    source = Path(__file__).parent.parent / "web" / "src" / "lib" / "hidden.ts"
-    code = f"""
-        import {{ DatabaseSync }} from "node:sqlite";
-        import {{ hiddenMatcher, hideSessions }} from {json.dumps(source.as_uri())};
-        const hidden = hiddenMatcher(new Set({json.dumps([digest(n) for n in LISTED])}));
-        const path = {json.dumps(str(place))};
-        const db = new DatabaseSync(path, {{ readOnly: true }});
-        const ids = (from) => db.prepare(`SELECT session_id FROM ${{from}}`).all()
-            .map((row) => row.session_id);
-        const before = ids("sessions");
-        hideSessions(db, path);
-        console.log(JSON.stringify([
-            {json.dumps(CASES)}.map((c) => hidden(...c)),
-            before, ids("sessions"), ids("session_catalog"),
-        ]));
-    """
     if node is None:
         pytest.skip("no Node here")
-    result = subprocess.run(
-        [node, "--experimental-strip-types", "--input-type=module", "-e", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if "bad option" in result.stderr or "node:sqlite" in result.stderr:
-        pytest.skip("this Node can't read TypeScript or SQLite")
-    assert result.returncode == 0, result.stderr
-    cases, before, sessions, catalog = json.loads(result.stdout)
-    assert cases == WANTED
-    assert set(before) == HIDDEN | SHOWN
-    assert set(sessions) == set(catalog) == SHOWN
+    lib = Path(__file__).parent.parent / "web" / "src" / "lib"
+    asked = {
+        "lib": lib.as_uri(),
+        "ids": sorted(HIDDEN),
+        "secret": SECRET,
+        "cases": CASES,
+        "hashes": [digest(name) for name in LISTED],
+    }
+
+    def ask():
+        return subprocess.run(
+            [node, "--experimental-strip-types", "--input-type=module", "-e", PAGE],
+            env={
+                **os.environ,
+                "ASKED": json.dumps(asked),
+                "LOGPILE_DB_PATH": str(place),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def leaking(result):
+        assert result.returncode == 0, result.stderr
+        answers = json.loads(result.stdout)["answers"]
+        return {name for name, answer in answers.items() if leaks(json.dumps(answer))}
+
+    open_page = ask()
+    if any(
+        w in open_page.stderr for w in ("bad option", "registerHooks", "node:sqlite")
+    ):
+        pytest.skip("this Node is too old")
+    # Sessions, tool calls, commands and the publish queue: without a list all leak.
+    assert len(leaking(open_page)) >= 6, open_page.stdout
+    close(place)
+    closed_page = ask()
+    assert leaking(closed_page) == set()
+    assert json.loads(closed_page.stdout)["cases"] == WANTED
+    assert OPEN in closed_page.stdout
+    Path(f"{place}.hidden").write_text("not a hash\n")
+    assert ask().returncode != 0
