@@ -464,10 +464,10 @@ def search_command(query, backend, db, db_url, limit, public_mode, raw, json_out
             selected = _select_backend(backend, db_path=db_path, db_url=db_url)
             if selected == "cloud":
                 from .backup import SupabaseArchive
-                from .hidden import shown_rows
+                from .hidden import refuse_beside_list
 
+                refuse_beside_list(db_path)
                 rows = SupabaseArchive(db_url).search(query, limit=limit)
-                rows = shown_rows(rows, db_path)
             else:
                 rows = _local_raw_search(
                     db_path,
@@ -648,10 +648,10 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
         selected = _select_backend(backend, db_path=db_path, db_url=db_url)
         if selected == "cloud":
             from .backup import SupabaseArchive
-            from .hidden import shown_rows
+            from .hidden import refuse_beside_list
 
+            refuse_beside_list(db_path)
             chunks = SupabaseArchive(db_url).session_chunks(session_id, limit=limit)
-            chunks = shown_rows(chunks, db_path)
             if not chunks:
                 raise click.ClickException(
                     f"No cloud chunks found for session '{session_id}'."
@@ -1570,8 +1570,10 @@ def rules_apply(db, shared, identifier, session_id_prefix, include_manual):
 def rules_test(session_id_prefix, db):
     """Preview the computed visibility for an existing session."""
     from .db import get_db, preview_session_visibility
+    from .hidden import hide
 
     with get_db(_prepare_db(db)) as conn:
+        hide(conn, db)
         preview = preview_session_visibility(conn, session_id_prefix)
         if not preview:
             click.echo(f"No session found matching '{session_id_prefix}'")
@@ -2059,11 +2061,11 @@ def backup_search(query, db_url, limit, json_output):
         raise SystemExit(1)
 
     from .backup import SupabaseArchive
-    from .hidden import shown_rows
+    from .hidden import refuse_beside_list
 
+    refuse_beside_list(DEFAULT_DB)
     try:
         rows = SupabaseArchive(db_url).search(query, limit=limit)
-        rows = shown_rows(rows, DEFAULT_DB)
     except RuntimeError as exc:
         click.echo(str(exc), err=True)
         raise SystemExit(1)
