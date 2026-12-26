@@ -35,6 +35,7 @@ _LINE = re.compile(r"([0-9a-f]{64})(?:\s+\*?-)?")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 # The web page (web/src/lib/hidden.ts) uses the same views and the same rules.
 VIEWS = ("sessions", "session_catalog")
+_COLUMNS = {"thread_id", "parent_session_id", "parent_thread_id", "shared_path"}
 # A session is hidden if it or any session above it names something on the list.
 # A Codex session knows only the one directly above it, so the filter climbs.
 SHOWN = """
@@ -102,14 +103,14 @@ def read_list(db_path: Path | str) -> frozenset[str]:
 def matcher(hashes: frozenset[str]):
     """A function that says whether an id or a path names something on the list.
 
-    A name counts whole, as a part of the path, without its ending, or as a UUID
-    inside a longer name, as written or in lower case. The index has far fewer
-    folders than sessions, so each folder is looked at once.
+    A name counts whole, as a part of the path, as a file's name without its
+    ending, or as a UUID inside a longer name; as written or in lower case. The
+    index has far fewer folders than sessions, so each folder is looked at once.
     """
 
     @functools.lru_cache(maxsize=1 << 16)
     def name_listed(name: str) -> bool:
-        names = {name, name.split(".")[0], *_UUID.findall(name.lower())}
+        names = {name, *_UUID.findall(name.lower())}
         names |= {n.lower() for n in names}
         return any(
             hashlib.sha256(n.encode("utf-8", "replace")).hexdigest() in hashes
@@ -125,7 +126,9 @@ def matcher(hashes: frozenset[str]):
         for value in values:
             if value:
                 folder, _, name = str(value).rpartition("/")
-                if name_listed(name) or (folder and folder_listed(folder)):
+                if name_listed(name) or name_listed(name.rpartition(".")[0]):
+                    return 1
+                if folder and folder_listed(folder):
                     return 1
         return 0
 
@@ -138,6 +141,12 @@ def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:
     hashes = read_list(db_path)
     if not hashes:
         return
+    there = {row[1] for row in conn.execute("PRAGMA main.table_info(sessions)")}
+    if not there.issuperset(_COLUMNS):
+        raise HiddenListError(
+            "Nothing is shown, because this index is too old for its list of hidden "
+            "sessions. Run 'logpile sync' first."
+        )
     conn.create_function("logpile_hidden", 6, matcher(hashes), deterministic=True)
     for name in VIEWS:
         # A temporary view comes before the table or view of the same name. A
@@ -148,15 +157,16 @@ def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:
         )
 
 
-def refuse_beside_list(db_path: Path | str) -> None:
+def refuse_beside_list(*db_paths: Path | str) -> None:
     """Stop what can't be filtered reliably: readable uploads, cloud searches."""
 
-    if read_list(db_path):
-        raise HiddenListError(
-            "This doesn't run while there is a list of hidden sessions "
-            f"({_list_paths(db_path)[0]}), because it could pass them on. "
-            "Searches work with --backend local."
-        )
+    for db_path in db_paths:
+        if read_list(db_path):
+            raise HiddenListError(
+                "This doesn't run while there is a list of hidden sessions beside "
+                f"{db_path}, because it could pass them on. Searches work with "
+                "--backend local."
+            )
 
 
 def copy_list(source: Path, destination: Path) -> None:

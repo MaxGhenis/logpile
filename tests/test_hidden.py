@@ -156,45 +156,68 @@ def run(*args):
     return CliRunner().invoke(cli, [str(a) for a in args])
 
 
+# Stands in every session's first message, so asking for it asks for them all.
+ASKED = "question"
+
+
 def commands(db):
-    """Every command that shows sessions, asked for the hidden text or a hidden id."""
+    """Every command that shows sessions, asked for all of them or for a hidden id."""
 
     at = ("--db", db)
     shared = ("--shared", db.parent / "shared")
-    yield ("search", SECRET, "--backend", "local", *at)
-    yield ("search", SECRET, "--backend", "local", "--json", *at)
-    yield ("search", SECRET, "--raw", "--backend", "local", "--json", *at)
+    yield ("search", ASKED, "--backend", "local", *at)
+    yield ("search", ASKED, "--backend", "local", "--json", *at)
+    yield ("search", ASKED, "--raw", "--backend", "local", "--json", *at)
     yield ("publish", "queue", "--visibility", "all", "--json", *at)
     for name in sorted(HIDDEN):
         yield ("show", name, "--backend", "local", *at)
         yield ("show", name[:-4], "--backend", "local", "--json", *at)
         yield ("publish", "review", name, *at)
         yield ("publish", "review", name, "--json", *at)
-        yield ("publish", "approve", name, "--force", *at, *shared)
         yield ("rules", "test", name[:-4], *at)
+        yield ("publish", "approve", name, "--force", *at, *shared)
 
 
 def leaks(text, asked=""):
     return SECRET in text or any(n in text for n in HIDDEN if n not in asked)
 
 
-def test_the_text_is_shown_without_a_list(place):
-    """Otherwise the tests below would prove nothing."""
+def lists_all(command):
+    return command[0] == "search" or command[1] == "queue"
 
-    found = [leaks(run(*c).output, "".join(map(str, c[1:3]))) for c in commands(place)]
-    assert all(found[:4])
-    assert sum(found) >= len(HIDDEN) + 4
+
+def test_every_command_shows_them_without_a_list(place):
+    """Otherwise the next test would prove nothing."""
+
+    for command in commands(place):
+        result = run(*command)
+        assert result.exit_code == 0, command
+        if command[1] == "approve":
+            assert result.output.startswith("Updated 1 session")
+        elif command[1] == "review":  # Names the session, and no more of its text.
+            assert command[2] in result.output
+        else:
+            assert leaks(result.output), command
 
 
 def test_no_command_shows_a_hidden_session(place):
     close(place)
     for command in commands(place):
         result = run(*command)
-        # An answer may repeat the id or the word that was asked for, no more.
-        output = result.output.replace(str(command[1]), "").replace(str(command[2]), "")
-        assert not leaks(output), command
-        if command[0] == "show" or command[1] in {"review", "approve", "test"}:
-            assert result.exit_code != 0, command
+        if lists_all(command):
+            assert result.exit_code == 0, command
+            assert all(name in result.output for name in SHOWN), command
+            assert not leaks(result.output), command
+        else:
+            # Exactly as for an id that doesn't exist.
+            assert result.exit_code == 1, command
+            other = [
+                str(arg).replace(command[1 + (command[0] != "show")], "no-such")
+                for arg in command
+            ]
+            answer = run(*other).output
+            asked = str(command[1 + (command[0] != "show")])
+            assert result.output.replace(asked, "no-such") == answer, command
     with contextlib.closing(sqlite3.connect(place)) as conn:
         assert conn.execute("SELECT DISTINCT visibility FROM sessions").fetchall() == [
             ("unlisted",)
@@ -219,24 +242,29 @@ def test_the_other_sessions_are_still_shown(place):
 def test_no_page_shows_a_hidden_session(place):
     def pages():
         client = create_app(place, shared_dir=place.parent / "shared").test_client()
-        rules = client.application.url_map.iter_rules()
-        for rule in rules:
+        seen = {}
+        for rule in client.application.url_map.iter_rules():
             if "GET" not in rule.methods or rule.endpoint == "static":
                 continue
-            for name in sorted(HIDDEN) if "session_id" in rule.arguments else [""]:
+            names = [*HIDDEN, *SHOWN] if "session_id" in rule.arguments else [""]
+            for name in sorted(names):
                 url = str(rule).replace("<session_id>", name)
                 url = url.replace("<username>", "trial")
-                for query in ("", f"?q={SECRET}"):
+                for query in ("", f"?q={ASKED}"):
                     answer = client.get(url + query)
-                    text = answer.get_data(as_text=True)
-                    text = text.replace(f'value="{SECRET}"', "")
-                    yield url + query, answer.status_code, leaks(text, name)
+                    leak = leaks(answer.get_data(as_text=True), name)
+                    seen[url + query] = (answer.status_code, leak, name in HIDDEN)
+        return seen
 
-    assert sum(leak for _, _, leak in pages()) >= len(HIDDEN)
+    before = pages()
+    assert sum(leak for _, leak, _ in before.values()) >= len(HIDDEN)
+    assert {code for code, _, _ in before.values()} == {200}
     close(place)
-    seen = list(pages())
-    assert [url for url, _, leak in seen if leak] == []
-    assert any(code == 200 for _, code, _ in seen)
+    after = pages()
+    assert [url for url, (_, leak, _) in after.items() if leak] == []
+    assert after.keys() == before.keys()
+    for url, (code, _, hidden) in after.items():
+        assert code == (404 if hidden else 200), url
 
 
 def test_nothing_is_deleted_and_a_sync_goes_on(tmp_path):
@@ -255,7 +283,12 @@ def test_nothing_is_deleted_and_a_sync_goes_on(tmp_path):
     )
     with contextlib.closing(sqlite3.connect(place)) as conn:
         kept = {i for (i,) in conn.execute("SELECT session_id FROM sessions")}
+        text = conn.execute(
+            "SELECT transcript_text FROM session_search_documents "
+            "WHERE session_id = 'agent-a6' AND field_label = 'transcript_user'"
+        ).fetchall()
     assert kept == HIDDEN | SHOWN | {"agent-a6"}
+    assert text == [(f"question {SECRET}",)]
     found = run("search", SECRET, "--json", "--backend", "local", "--db", place)
     assert json.loads(found.output)["results"] == []
 
@@ -296,6 +329,16 @@ def test_the_list_is_found_beside_a_link_and_beside_the_real_file(place, tmp_pat
     assert read_list(link) == {digest(name) for name in (*LISTED, "x")}
 
 
+def test_an_older_index_shows_nothing_beside_a_list(tmp_path):
+    db = tmp_path / "old.db"
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE sessions (session_id TEXT, source_path TEXT)")
+    close(db)
+    result = run("status", "--backend", "local", "--db", db)
+    assert result.exit_code == 1
+    assert "too old for its list" in result.output
+
+
 def test_a_connection_that_shows_sessions_cannot_change_them(place):
     close(place)
     with contextlib.closing(sqlite3.connect(place)) as conn:
@@ -304,23 +347,26 @@ def test_a_connection_that_shows_sessions_cannot_change_them(place):
             conn.execute("UPDATE sessions SET project = 'x'")
 
 
-CASES = [
-    (CLOSED,),
-    (CLOSED.upper(),),
-    (f"/h/.claude/projects/p/{CLOSED}.jsonl",),
-    (f"/h/{CLOSED}/subagents/x.jsonl",),
-    (f"rollout-2026-12-01T10-00-00-{CLOSED}",),
-    (None, None, CLOSED),
-    (f"/h/{RUN}/journal.jsonl",),
-    (f"/h/x{RUN}/a.jsonl",),
-    (CODEX[0],),
-    (f"/h/{CODEX[0]}.jsonl",),
-    (CODEX[0][-36:],),
-    (f"{CLOSED[:-1]}3",),
-    (OPEN, None, "", f"/h/{OPEN}.jsonl"),
-    ("/h/ünï/a b.jsonl",),
-]
-WANTED = [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0]
+MATCHED = {
+    (CLOSED,): 1,
+    (CLOSED.upper(),): 1,
+    (f"/h/.claude/projects/p/{CLOSED}.jsonl",): 1,
+    (f"/h/{CLOSED}/subagents/x.jsonl",): 1,
+    (f"rollout-2026-12-01T10-00-00-{CLOSED}",): 1,
+    (None, None, CLOSED): 1,
+    (f"/h/{RUN}/journal.jsonl",): 1,
+    (f"/h/{ALONE}.jsonl",): 1,
+    (CODEX[0],): 1,
+    (f"/h/{CODEX[0]}.jsonl",): 1,
+    (f"/h/x{RUN}/a.jsonl",): 0,
+    (f"/h/{RUN}.other/a.jsonl",): 0,
+    (f"/h/{ALONE}.other.jsonl",): 0,
+    (CODEX[4],): 0,
+    (f"{CLOSED[:-1]}3",): 0,
+    (OPEN, None, "", f"/h/{OPEN}.jsonl"): 0,
+    ("/h/ünï/a b.jsonl",): 0,
+}
+CASES, WANTED = list(MATCHED), list(MATCHED.values())
 
 
 def test_names_are_matched_whole():
@@ -352,7 +398,9 @@ def test_a_copy_onto_itself_leaves_the_list_alone(place):
     assert Path(f"{place}.hidden").read_text() == before
 
 
-def test_uploads_and_cloud_searches_do_not_run_beside_a_list(place, monkeypatch):
+def test_uploads_and_cloud_searches_do_not_run_beside_a_list(
+    place, tmp_path, monkeypatch
+):
     class Cloud:
         def __init__(self, url):
             pass
@@ -376,6 +424,13 @@ def test_uploads_and_cloud_searches_do_not_run_beside_a_list(place, monkeypatch)
     ]
     assert [run(*command).exit_code for command in commands] == [0] * 5
     close(place)
+    elsewhere = tmp_path / "other.db"
+    commands += [
+        ("sync", "--backend", "cloud", "--db", place, *url),
+        ("search", "x", "--raw", "--backend", "cloud", "--db", elsewhere, *url),
+        ("show", BELOW, "--backend", "cloud", "--db", elsewhere, *url),
+        ("backup", "push", "--db", elsewhere, *url),
+    ]
     for command in commands:
         result = run(*command)
         assert result.exit_code == 1, command
@@ -417,7 +472,10 @@ for (const [name, ask] of Object.entries(page)) {
     }
   }
 }
-console.log(JSON.stringify({ cases: cases.map((c) => hidden(...c)), answers, failed }));
+console.log(JSON.stringify({
+  cases: cases.map((c) => hidden(...c)), answers, failed,
+  asked: Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, v.length])),
+}));
 """
 
 
@@ -464,5 +522,9 @@ def test_the_web_page_hides_the_same_sessions(place):
     assert leaking(closed_page) == set()
     assert json.loads(closed_page.stdout)["cases"] == WANTED
     assert OPEN in closed_page.stdout
+    for part in ("failed", "asked"):  # The same functions answered both times.
+        assert (
+            json.loads(closed_page.stdout)[part] == json.loads(open_page.stdout)[part]
+        )
     Path(f"{place}.hidden").write_text("not a hash\n")
     assert ask().returncode != 0
