@@ -19,7 +19,7 @@ from .discovery import (
     discover_transcripts,
     transcript_roots,
 )
-from .hidden import hidden_files
+from .hidden import refuse_beside_list
 from .parsers import _extract_text, _normalize_codex_record
 
 MAX_TEXT_CHARS = 12_000
@@ -434,16 +434,14 @@ def _discover_raw_files(
     shared_dir: Path | None = None,
     include_codex_db: bool = True,
 ) -> Iterator[DiscoveredTranscript]:
-    is_hidden = hidden_files(db_path)
-    for transcript in discover_transcripts(
+    if db_path is not None:
+        refuse_beside_list(db_path)
+    yield from discover_transcripts(
         home,
         db_path=db_path,
         shared_dir=shared_dir,
-    ):
-        if is_hidden is None or not is_hidden(transcript.path):
-            yield transcript
-    # Codex's own database can't be filtered, so it stays here once a list exists.
-    if include_codex_db and is_hidden is None:
+    )
+    if include_codex_db:
         path = home / ".codex" / "logs_2.sqlite"
         if path.is_file():
             # WAL and SHM are deliberately excluded. snapshot_candidate()

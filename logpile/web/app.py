@@ -9,7 +9,7 @@ from flask import Flask, abort, g, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
 from ..db import get_user_by_identifier, init_db, list_visibility_rules
-from ..hidden import hide
+from ..hidden import HiddenListError, hide
 from ..objectives import (
     display_objective_label as _core_display_objective_label,
 )
@@ -59,6 +59,10 @@ def create_app(
             )
             g.db = conn
         return g.db
+
+    @app.errorhandler(HiddenListError)
+    def hidden_list_error(exc):
+        return exc.message, 500, {"Content-Type": "text/plain; charset=utf-8"}
 
     @app.teardown_appcontext
     def close_db(exc):

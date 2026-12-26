@@ -27,9 +27,14 @@ ALONE = "agent-a3333333333333333"
 SISTER = "agent-a4444444444444444"
 IN_RUN = "agent-a5555555555555555"
 RUN = "wf_12345678-abc"
-HIDDEN = {CLOSED, BELOW, DEEP, ALONE, IN_RUN}
-SHOWN = {OPEN, SISTER}
-LISTED = (CLOSED, ALONE, RUN)
+# Codex: a listed session, its sub-agent, that one's sub-agent, a fork of that.
+CODEX = [
+    f"rollout-2026-12-01T10-00-0{i}-0198c0de-0000-7000-8000-00000000000{i}"
+    for i in range(1, 6)
+]
+HIDDEN = {CLOSED, BELOW, DEEP, ALONE, IN_RUN, *CODEX[:4]}
+SHOWN = {OPEN, SISTER, CODEX[4]}
+LISTED = (CLOSED, ALONE, RUN, CODEX[0])
 
 
 def digest(name):
@@ -70,6 +75,23 @@ def transcript(name, text):
     return "".join(json.dumps(line) + "\n" for line in lines)
 
 
+def rollout(name, text, above=None, fork=None):
+    at = {"timestamp": "2026-12-01T10:00:00Z"}
+    meta = {**at, "id": name[-36:], "cwd": "/made/up"}
+    if above:
+        spawn = {"parent_thread_id": above[-36:], "depth": 1}
+        meta["source"] = {"subagent": {"thread_spawn": spawn}}
+    if fork:
+        meta["forked_from_id"] = fork[-36:]
+    says = [{"type": "input_text", "text": f"question {text}"}]
+    asks = {"type": "message", "role": "user", "content": says}
+    lines = [
+        {**at, "type": "session_meta", "payload": meta},
+        {**at, "type": "response_item", "payload": asks},
+    ]
+    return "".join(json.dumps(line) + "\n" for line in lines)
+
+
 def build(tmp_path):
     home = tmp_path / "home"
     project = home / ".claude" / "projects" / "-made-up"
@@ -85,6 +107,17 @@ def build(tmp_path):
     for path, text in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(transcript(path.stem, text))
+    day = home / ".codex" / "sessions" / "2026" / "12" / "01"
+    day.mkdir(parents=True)
+    first, below, deeper, fork, other = CODEX
+    for name, text in (
+        (first, rollout(first, SECRET)),
+        (below, rollout(below, SECRET, above=first)),
+        (deeper, rollout(deeper, SECRET, above=below)),
+        (fork, rollout(fork, SECRET, fork=deeper)),
+        (other, rollout(other, "papaya")),
+    ):
+        (day / f"{name}.jsonl").write_text(text)
     db = tmp_path / "logpile" / "logpile.db"
     sync_sessions(
         shared_dir=db.parent / "shared",
@@ -134,10 +167,11 @@ def commands(db):
     yield ("publish", "queue", "--visibility", "all", "--json", *at)
     for name in sorted(HIDDEN):
         yield ("show", name, "--backend", "local", *at)
-        yield ("show", name[:14], "--backend", "local", "--json", *at)
+        yield ("show", name[:-4], "--backend", "local", "--json", *at)
         yield ("publish", "review", name, *at)
         yield ("publish", "review", name, "--json", *at)
         yield ("publish", "approve", name, "--force", *at, *shared)
+        yield ("rules", "test", name[:-4], *at)
 
 
 def leaks(text, asked=""):
@@ -159,7 +193,7 @@ def test_no_command_shows_a_hidden_session(place):
         # An answer may repeat the id or the word that was asked for, no more.
         output = result.output.replace(str(command[1]), "").replace(str(command[2]), "")
         assert not leaks(output), command
-        if command[0] == "show" or command[1] in {"review", "approve"}:
+        if command[0] == "show" or command[1] in {"review", "approve", "test"}:
             assert result.exit_code != 0, command
     with contextlib.closing(sqlite3.connect(place)) as conn:
         assert conn.execute("SELECT DISTINCT visibility FROM sessions").fetchall() == [
@@ -226,22 +260,40 @@ def test_nothing_is_deleted_and_a_sync_goes_on(tmp_path):
     assert json.loads(found.output)["results"] == []
 
 
-@pytest.mark.parametrize("bad", ["not a hash\n", f"{digest('x')} more\n", "\xff"])
-def test_a_broken_list_shows_nothing(place, bad):
-    Path(f"{place}.hidden").write_bytes(bad.encode("latin-1"))
+@pytest.mark.parametrize(
+    "bad", ["not a hash\n", f"{digest('x')} more\n", "\xff", "", "# empty\n", None]
+)
+def test_a_broken_list_shows_nothing_and_says_why(place, bad):
+    path = Path(f"{place}.hidden")
+    if bad is None:
+        path.symlink_to("gone")
+    else:
+        path.write_bytes(bad.encode("latin-1"))
     with pytest.raises(HiddenListError):
         read_list(place)
     for command in commands(place):
         result = run(*command)
-        assert result.exit_code != 0, command
+        assert result.exit_code == 1, command
+        assert result.output.startswith("Error: Nothing is shown, because the list")
+        assert str(path) in result.output
         assert SECRET not in result.output.replace(str(command[1]), "")
+    client = create_app(place, shared_dir=place.parent / "shared").test_client()
+    page = client.get(f"/sessions/{OPEN}")
+    assert (page.status_code, page.text[:18]) == (500, "Nothing is shown, ")
 
 
-def test_the_list_is_found_through_a_link(place, tmp_path):
+def test_the_list_may_look_as_shasum_prints_it(place):
+    Path(f"{place}.hidden").write_text(f"{digest('x').upper()}  -\r\n")
+    assert read_list(place) == {digest("x")}
+
+
+def test_the_list_is_found_beside_a_link_and_beside_the_real_file(place, tmp_path):
     close(place)
     link = tmp_path / "elsewhere.db"
     link.symlink_to(place)
     assert read_list(link) == {digest(name) for name in LISTED}
+    Path(f"{link}.hidden").write_text(f"{digest('x')}\n")
+    assert read_list(link) == {digest(name) for name in (*LISTED, "x")}
 
 
 def test_a_connection_that_shows_sessions_cannot_change_them(place):
@@ -261,11 +313,14 @@ CASES = [
     (None, None, CLOSED),
     (f"/h/{RUN}/journal.jsonl",),
     (f"/h/x{RUN}/a.jsonl",),
+    (CODEX[0],),
+    (f"/h/{CODEX[0]}.jsonl",),
+    (CODEX[0][-36:],),
     (f"{CLOSED[:-1]}3",),
     (OPEN, None, "", f"/h/{OPEN}.jsonl"),
     ("/h/ünï/a b.jsonl",),
 ]
-WANTED = [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]
+WANTED = [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0]
 
 
 def test_names_are_matched_whole():
@@ -290,78 +345,43 @@ def test_no_copy_is_made_with_a_broken_list(place, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_an_upload_leaves_hidden_files_out(place):
-    home, shared = place.parent.parent / "home", place.parent / "shared"
-    codex = home / ".codex" / "logs_2.sqlite"
-    codex.parent.mkdir(exist_ok=True)
-    codex.write_text("made up")
-    # Leaves a reviewed copy, which is named by its content.
-    for name in (OPEN, BELOW):
-        run("publish", "approve", name, "--force", "--db", place, "--shared", shared)
-
-    def upload():
-        found = list(discover_raw_paths(home, db_path=place, shared_dir=shared))
-        closed = {path for path in found if SECRET in path.read_text()}
-        return closed, set(found) - closed - {codex}, codex in found
-
-    try:
-        closed, others, with_codex = upload()
-        reviewed = {p for p in closed | others if len(p.stem) == 64}
-        assert reviewed & closed
-        assert reviewed & others
-        assert len(closed - reviewed) == 2 * len(HIDDEN)  # The original and a copy.
-        assert with_codex
-        close(place)
-        assert upload() == (set(), others, False)
-        at = ("--home", home, "--db", place, "--shared", shared)
-        plan = json.loads(run("backup", "plan", "--json", *at).output)
-        assert {f["path"] for f in plan["files"]} <= {str(path) for path in others}
-        assert plan["file_count"] == len(SHOWN)  # Copies with the same content once.
-    finally:
-        codex.unlink()
+def test_a_copy_onto_itself_leaves_the_list_alone(place):
+    close(place)
+    before = Path(f"{place}.hidden").read_text()
+    assert run("db-backup", place, "--db", place).exit_code != 0
+    assert Path(f"{place}.hidden").read_text() == before
 
 
-def test_the_cloud_commands_hide_the_same_sessions(place, monkeypatch):
-    def row(name, path):
-        return {
-            "session_id": name,
-            "relative_path": path,
-            "excerpt": SECRET if name != OPEN or RUN in path else "papaya",
-            "content": SECRET if name != OPEN or RUN in path else "papaya",
-        }
-
-    rows = [
-        row(OPEN, f"p/{OPEN}.jsonl"),
-        row(CLOSED, f"p/{CLOSED}.jsonl"),
-        row(CLOSED, f"p/{CLOSED}/subagents/{BELOW}.jsonl"),
-        row(OPEN, f"p/{OPEN}/subagents/workflows/{RUN}/{IN_RUN}.jsonl"),
-    ]
-
+def test_uploads_and_cloud_searches_do_not_run_beside_a_list(place, monkeypatch):
     class Cloud:
         def __init__(self, url):
             pass
 
         def search(self, query, limit):
-            return rows
+            return [{"session_id": BELOW, "excerpt": SECRET}]
 
         def session_chunks(self, session_id, limit):
-            return [row for row in rows if row["session_id"] == session_id]
+            return [{"session_id": BELOW, "content": SECRET}]
 
     monkeypatch.setattr("logpile.backup.SupabaseArchive", Cloud)
     monkeypatch.setattr("logpile.cli.DEFAULT_DB", place)
-    url = ("--db-url", "made-up")
-    cloud = ("--backend", "cloud", "--db", place, *url)
-    asked = [
-        ("search", "x", "--raw", *cloud),
+    home, url = place.parent.parent / "home", ("--db-url", "made-up")
+    at = ("--home", home, "--db", place, "--shared", place.parent / "shared")
+    commands = [
+        ("search", "x", "--raw", "--backend", "cloud", "--db", place, *url),
+        ("show", BELOW, "--backend", "cloud", "--db", place, *url),
         ("backup", "search", "x", *url),
-        ("show", CLOSED, *cloud),
-        ("show", OPEN, *cloud),
+        ("backup", "plan", *at),
+        ("backup", "push", "--dry-run", *at),
     ]
-    assert all(SECRET in run(*command).output for command in asked)
+    assert [run(*command).exit_code for command in commands] == [0] * 5
     close(place)
-    answers = [run(*command).output for command in asked]
-    assert not any(SECRET in answer for answer in answers)
-    assert ["papaya" in answer for answer in answers] == [True, True, False, True]
+    for command in commands:
+        result = run(*command)
+        assert result.exit_code == 1, command
+        assert result.output.startswith("Error: This doesn't run while there is a list")
+    with pytest.raises(HiddenListError):
+        list(discover_raw_paths(home, db_path=place))
 
 
 # Runs the page's own queries on Node's SQLite, since better-sqlite3 isn't here.
