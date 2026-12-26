@@ -25,9 +25,9 @@ os.environ.setdefault("LOGPILE_SYNC_BUDGET_SECONDS", "0")
 def pytest_sessionstart(session):
     """Stop before any test if logpile knows the real home folder after all."""
 
-    from logpile import cli
+    from logpile import archive_cli, cli
 
     real = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    known = (Path.home(), cli.DEFAULT_ROOT.parent)
+    known = (Path.home(), cli.DEFAULT_ROOT.parent, archive_cli.STATE.parent)
     if real in {place.resolve() for place in known}:
         pytest.exit("The tests can see the real home folder.", returncode=3)

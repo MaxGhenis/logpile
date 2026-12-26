@@ -18,8 +18,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -55,6 +56,7 @@ from .db import (
 )
 from .discovery import claude_projects_root, codex_session_roots, discover_transcripts
 from .diskguard import DiskGuardPolicy, check_disk_space, list_local_snapshots
+from .local_rules import Gate, load_local_rules
 from .objectives import SESSION_OBJECTIVE_VERSION, derive_session_objective
 from .origins import SESSION_ORIGIN_VERSION, derive_session_origin
 from .parsers import (
@@ -271,6 +273,10 @@ class _SyncControl:
             snapshots_known=True,
         )
         return None if decision.ok else decision.reason
+
+    def look_at_disk_next(self) -> None:
+        """Check the free space before the next session, not at the next interval."""
+        self._next_disk_check = self._clock()
 
     def stop_requested(self) -> bool:
         """A reason to stop now, whatever this run has finished: a
@@ -919,6 +925,13 @@ def _clone_to_temporary_sibling(
     return tmp
 
 
+# Called after each full copy. The plan at the start of a sync counts on clones,
+# which take next to no space, so a sync looks at the disk after each of these.
+_AFTER_FULL_COPY: ContextVar[Callable[[], None]] = ContextVar(
+    "after_full_copy", default=lambda: None
+)
+
+
 def _secure_copy_file(
     src: Path,
     dst: Path,
@@ -973,6 +986,7 @@ def _secure_copy_file(
             os.fsync(target_file.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, dst)
+        _AFTER_FULL_COPY.get()()
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -1644,20 +1658,45 @@ def _preflight_shared_copy_volume(
     shared_dir: Path,
     existing: dict[str, object],
     patterns: list[str],
+    disk_guarded: bool,
+    gate: Gate,
 ) -> tuple[int, int, dict[str, tuple[int, float, str]]]:
-    """Plan conservative archival-copy volume before mutating storage."""
+    """Plan the archival-copy volume before mutating storage.
+
+    A clone shares its blocks with the source, so the files that can be cloned
+    are reported but need no room. If they don't clone after all, the free-space
+    guard ends the sync at its floor. Without that guard every file must fit.
+    Files that the local rules keep closed are neither opened nor planned.
+    """
+    planned: list[tuple[Path, object, os.stat_result]] = []
     planned_bytes = 0
     planned_files = 0
+    cloned_bytes = 0
+    clone_device = (
+        os.stat(shared_dir).st_dev if disk_guarded and apfs.clone_available() else None
+    )
     public_source_hashes: dict[str, tuple[int, float, str]] = {}
     seen_session_ids: set[tuple[str, str]] = set()
-    for discovered in discover_transcripts(home):
+    transcripts = [
+        discovered
+        for discovered in discover_transcripts(home)
+        if not should_ignore(discovered.path, patterns)
+        and not (
+            discovered.source == "claudecode"
+            and _is_claude_workflow_journal(discovered.path)
+        )
+    ]
+    if gate.rules.in_use:
+        gate.learn_copies((found.path for found in transcripts), existing)
+        # These are read although their files haven't changed.
+        gate.learn(
+            (found.path, row)
+            for found in transcripts
+            if (row := existing.get(found.path.stem)) is not None
+            and (row["visibility"] == "public" or _needs_structure_backfill(row))
+        )
+    for discovered in transcripts:
         jsonl_path = discovered.path
-        if should_ignore(jsonl_path, patterns):
-            continue
-        if discovered.source == "claudecode" and _is_claude_workflow_journal(
-            jsonl_path
-        ):
-            continue
         session_key = (discovered.source, jsonl_path.stem)
         if session_key in seen_session_ids:
             continue
@@ -1665,8 +1704,12 @@ def _preflight_shared_copy_volume(
         row = existing.get(jsonl_path.stem)
         preflight_source = None
         if row is not None and row["visibility"] == "public":
+            if not gate.allows(jsonl_path, row):
+                continue
             try:
                 source_stat = jsonl_path.stat()
+                if not gate.looks_open(jsonl_path, source_stat.st_size, row=row):
+                    continue
                 preflight_source = (
                     source_stat.st_size,
                     source_stat.st_mtime,
@@ -1683,22 +1726,32 @@ def _preflight_shared_copy_volume(
         ):
             continue
         try:
-            size = jsonl_path.stat().st_size
+            source_stat = jsonl_path.stat()
         except OSError:
             continue
-        planned_bytes += max(0, size)
+        planned.append((jsonl_path, row, source_stat))
+
+    gate.learn((path, row) for path, row, _stat in planned)
+    for jsonl_path, row, source_stat in planned:
+        if not gate.allows(jsonl_path, row):
+            continue
+        size = max(0, source_stat.st_size)
+        planned_bytes += size
         planned_files += 1
+        if source_stat.st_dev == clone_device and _clone_allowed_by_flags(source_stat):
+            cloned_bytes += size
 
     if not planned_files:
         return 0, 0, public_source_hashes
     free_bytes = shutil.disk_usage(shared_dir).free
     message = (
         "Archival shared-copy preflight plans "
-        f"{_format_copy_volume(planned_bytes)} across {planned_files} transcript(s); "
+        f"{_format_copy_volume(planned_bytes)} across {planned_files} transcript(s), "
+        f"{_format_copy_volume(cloned_bytes)} of it as clones that share their blocks; "
         f"{_format_copy_volume(free_bytes)} free at {shared_dir}."
     )
     print(f"Warning: {message}", file=sys.stderr)
-    if planned_bytes > free_bytes:
+    if planned_bytes - cloned_bytes > free_bytes:
         raise StorageSafetyError(
             f"{message} Not enough free space; no transcript copies were started."
         )
@@ -1853,6 +1906,53 @@ def _normalize_workspace_root(workspace_root: str | None) -> str | None:
         except OSError:
             pass
     return str(path)
+
+
+def repository_roots() -> Callable[[str], list[str]]:
+    """A function that names the worktree and the repository around a folder."""
+    known: dict[str, list[str]] = {}
+
+    def roots(folder: str) -> list[str]:
+        workspace = _normalize_workspace_root(folder) or folder
+        if workspace not in known:
+            try:
+                found = _git_output(
+                    Path(workspace),
+                    *("rev-parse", "--path-format=absolute"),
+                    *("--show-toplevel", "--git-common-dir"),
+                )
+            except UnicodeDecodeError:
+                raise  # There is a repository, and its name can't be read.
+            except ValueError:
+                found = None  # No folder can have such a name.
+            known[workspace] = [
+                # A repository's own folder is the one that .git lies in.
+                str(Path(line).parent) if Path(line).name == ".git" else line
+                for line in (found or "").splitlines()
+            ]
+        return known[workspace]
+
+    return roots
+
+
+def _public_source_closed(
+    gate: Gate, path: Path, row, looked_at: Mapping[str, object]
+) -> bool:
+    """Whether a public session's file must stay shut.
+
+    Unlike others it is read even if nothing changed. The space plan looks at
+    only one of a session's files, and another may be the one that counts.
+    """
+    if row is None or row["visibility"] != "public":
+        return False
+    if not gate.allows(path, row):
+        return True
+    if not gate.rules.in_use or str(path) in looked_at:
+        return False
+    try:
+        return not gate.looks_open(path, path.stat().st_size, row=row)
+    except OSError:
+        return True
 
 
 def _repo_relative_path(normalized_path: str | None, root: str | None) -> str | None:
@@ -2186,7 +2286,10 @@ def _compute_duration(t1: str, t2: str) -> float | None:
 
 
 def _backfill_tokens_from_shared(
-    conn, verbose: bool = False, control: _SyncControl | None = None
+    conn,
+    verbose: bool = False,
+    control: _SyncControl | None = None,
+    gate: Gate | None = None,
 ) -> tuple[int, set[str]]:
     """Re-parse stale sessions whose source is gone but shared copy survives.
 
@@ -2204,7 +2307,8 @@ def _backfill_tokens_from_shared(
     """
     rows = conn.execute(
         """
-        SELECT session_id, source, source_path, shared_path
+        SELECT session_id, source, source_path, shared_path,
+               workspace_root, worktree_root, repo_root
         FROM sessions
         WHERE (
                 COALESCE(token_version, 0) < ?
@@ -2216,9 +2320,12 @@ def _backfill_tokens_from_shared(
     ).fetchall()
     backfilled = 0
     affected: set[str] = set()
+    closed = gate.closed_rows(rows) if gate is not None else set()
     for row in rows:
         if control is not None and control.should_stop():
             break
+        if row["session_id"] in closed:
+            continue
         if Path(row["source_path"]).exists():
             continue  # live files belong to the main scan loops
         shared_file = Path(row["shared_path"])
@@ -2230,6 +2337,9 @@ def _backfill_tokens_from_shared(
             else parse_codex_session
         )
         try:
+            size = shared_file.stat().st_size
+            if gate is not None and not gate.looks_open(shared_file, size, row=row):
+                continue
             info = parser(shared_file)
         except OSError as exc:
             if exc.errno == errno.ENOSPC:
@@ -2873,10 +2983,14 @@ def sync_sessions(
         if deferral is not None:
             print(f"Deferred: {deferral}; sync did not start.", file=sys.stderr)
             return SyncDiskDeferred(deferral)
-        with _graceful_termination(control):
-            return _sync_sessions(
-                shared_dir, db_path, username, machine, home, verbose, control
-            )
+        token = _AFTER_FULL_COPY.set(control.look_at_disk_next)
+        try:
+            with _graceful_termination(control):
+                return _sync_sessions(
+                    shared_dir, db_path, username, machine, home, verbose, control
+                )
+        finally:
+            _AFTER_FULL_COPY.reset(token)
 
 
 def sync_lock_path(db_path: Path) -> Path:
@@ -2986,6 +3100,7 @@ def _sync_sessions(
                     identity_version,
                     workspace_root,
                     worktree_root,
+                    repo_root,
                     repo_name,
                     shared_path,
                     source,
@@ -3007,12 +3122,16 @@ def _sync_sessions(
                 """
             )
         }
+        gate = Gate(load_local_rules(home, conn), conn, repository_roots())
         _planned_bytes, _planned_files, preflight_source_hashes = (
             _preflight_shared_copy_volume(
                 home=home,
                 shared_dir=shared_dir,
                 existing=existing,
                 patterns=patterns,
+                # A floor of nothing would let failing clones fill the disk.
+                disk_guarded=limits.disk.enabled and limits.disk.min_free_bytes > 0,
+                gate=gate,
             )
         )
         processed_count = 0
@@ -3068,7 +3187,9 @@ def _sync_sessions(
             if claude_root.exists():
                 claude_paths = sorted(claude_root.rglob("*.jsonl"))
                 canonical = _canonical_claude_copies(
-                    claude_paths, patterns, _CopyMarkerCache(state_dir)
+                    [path for path in claude_paths if gate.may_count(path)],
+                    patterns,
+                    _CopyMarkerCache(state_dir),
                 )
                 for jsonl_path in claude_paths:
                     parse_slot.release()
@@ -3134,6 +3255,11 @@ def _sync_sessions(
                         continue
                     needs_structure_backfill = _needs_structure_backfill(existing_row)
 
+                    if _public_source_closed(
+                        gate, jsonl_path, existing_row, preflight_source_hashes
+                    ):
+                        skipped_count += 1
+                        continue
                     if (
                         existing_row
                         and not needs_structure_backfill
@@ -3148,6 +3274,9 @@ def _sync_sessions(
                     ):
                         skipped_count += 1
                         continue
+                    if not gate.allows(jsonl_path, existing_row):
+                        skipped_count += 1
+                        continue
 
                     try:
                         # One read hashes exactly the bytes present at open time
@@ -3160,6 +3289,10 @@ def _sync_sessions(
                             session_id,
                             resume=not needs_structure_backfill,
                         )
+                        scan = transcript.scan
+                        looks_open = gate.looks_open(
+                            jsonl_path, scan.size, scan.sha256, existing_row
+                        )
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3167,7 +3300,9 @@ def _sync_sessions(
                         skipped_count += 1
                         continue
 
-                    scan = transcript.scan
+                    if not looks_open:
+                        skipped_count += 1
+                        continue
                     fhash = scan.sha256
                     file_stat = transcript.stat
                     if (
@@ -3484,6 +3619,14 @@ def _sync_sessions(
                     existing_row = existing.get(session_id)
                     needs_structure_backfill = _needs_structure_backfill(existing_row)
 
+                    if _public_source_closed(
+                        gate, jsonl_path, existing_row, preflight_source_hashes
+                    ):
+                        if str(jsonl_path) not in gate.closed_files:
+                            # It couldn't be read, so the next file has its turn.
+                            seen_codex_stems.discard(session_id)
+                        skipped_count += 1
+                        continue
                     if (
                         existing_row
                         and not needs_structure_backfill
@@ -3498,6 +3641,11 @@ def _sync_sessions(
                     ):
                         skipped_count += 1
                         continue
+                    if not gate.allows(jsonl_path, existing_row):
+                        if gate.steps_aside(jsonl_path):
+                            seen_codex_stems.discard(session_id)
+                        skipped_count += 1
+                        continue
 
                     try:
                         # One consistent scan — see the Claude loop.
@@ -3507,6 +3655,10 @@ def _sync_sessions(
                             session_id,
                             resume=not needs_structure_backfill,
                         )
+                        scan = transcript.scan
+                        looks_open = gate.looks_open(
+                            jsonl_path, scan.size, scan.sha256, existing_row
+                        )
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3515,7 +3667,11 @@ def _sync_sessions(
                         skipped_count += 1
                         continue
 
-                    scan = transcript.scan
+                    if not looks_open:
+                        if gate.steps_aside(jsonl_path):
+                            seen_codex_stems.discard(session_id)
+                        skipped_count += 1
+                        continue
                     fhash = scan.sha256
                     file_stat = transcript.stat
                     if (
@@ -3848,7 +4004,7 @@ def _sync_sessions(
             set_meta(conn, "sync_first_pass", next_first)
 
         backfilled, backfill_affected = _backfill_tokens_from_shared(
-            conn, verbose=verbose, control=control
+            conn, verbose=verbose, control=control, gate=gate
         )
         updated_count += backfilled
         affected_native |= backfill_affected
@@ -3875,7 +4031,19 @@ def _sync_sessions(
             verbose=verbose,
             deadline=control.deadline,
             should_stop=control.stop_requested,
+            gate=gate,
         )
+        if gate.closed_files:
+            print(
+                f"Local rules kept {len(gate.closed_files)} transcript(s) closed.",
+                file=sys.stderr,
+            )
+        if search_backfill.closed:
+            print(
+                f"Search index: {search_backfill.closed} session(s) left unread, as "
+                "the local rules keep their files closed.",
+                file=sys.stderr,
+            )
         if search_backfill.indexed or search_backfill.missing or search_backfill.errors:
             gib = search_backfill.indexed_bytes / (1024**3)
             print(
@@ -3885,10 +4053,17 @@ def _sync_sessions(
                 f"{search_backfill.missing} missing, {search_backfill.errors} error(s).",
                 file=sys.stderr,
             )
+        if search_backfill.unconfirmed:
+            print(
+                f"Search index: {search_backfill.unconfirmed} session(s) have a file "
+                "here that search has not confirmed yet; later syncs go on.",
+                file=sys.stderr,
+            )
         if (
             search_backfill.missing
             or search_backfill.errors
             or search_backfill.deferred
+            or search_backfill.unconfirmed != 0
         ):
             set_meta(conn, "search_refresh_pending", "1")
         else:

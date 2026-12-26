@@ -29,7 +29,7 @@ on `PATH` (for example, `ln -s ~/logpile/logpile.sh ~/bin/logpile`).
 
 `./logpile.sh serve` builds and starts the Next.js app. Add `--dev` for HMR during development. Add `--public` to expose only public sessions and profiles (safe for hosted instances).
 
-Logpile is local-first by default. Nothing leaves your machine unless you opt into the cloud backend with `LOGPILE_BACKEND=cloud`, `--backend cloud`, or the `logpile backup` commands.
+Logpile is local-first by default. Nothing leaves your machine unless you opt into the cloud backend with `LOGPILE_BACKEND=cloud`, `--backend cloud`, or the `logpile backup` or `logpile archive` commands. An upload of readable transcripts also needs `--readable`.
 
 ---
 
@@ -82,13 +82,14 @@ Public-by-default pages showing session counts, activity stats (files written, t
 
 ### `logpile sync`
 
-Indexes your local session JSONL files into SQLite by default. Use `--backend cloud` to upload immutable raw logs to R2/S3 and index exact chunks in Supabase/Postgres, or `--backend both` to do both.
+Indexes your local session JSONL files into SQLite by default. Use `--backend cloud` to upload immutable raw logs to R2/S3 and index exact chunks in Supabase/Postgres, or `--backend both` to do both. The upload is readable text and leaves nothing out, so it needs `--readable` and doesn't run in a Claude Code, Codex or Gemini session. `logpile archive` is the encrypted way that keeps to your lists.
 
 ```
 Options:
   --shared PATH                 Shared directory    [default: ~/logpile/shared]
   --db PATH                     SQLite database     [default: ~/logpile/logpile.db]
   --backend MODE                local | cloud | both [default: local]
+  --readable                    Owner: yes, upload readable text (cloud, both)
   --username TEXT               Override system username
   --machine TEXT                Override hostname
   --budget SECONDS              Wall-clock budget, 0 = unlimited [default: 900]
@@ -355,6 +356,156 @@ copy transcript JSONL files. Preserve those separately with the cloud backup
 workflow below or an appropriate filesystem backup; do not copy or commit the
 live `logpile.db` while WAL mode is active.
 
+### `logpile archive`
+
+Keeps whole sessions, encrypted, in private Cloudflare R2 storage. Each session is
+compressed and encrypted with [age](https://age-encryption.org) on this machine
+before it is sent, then downloaded, decrypted and compared file by file before
+it counts as archived. Object names tell nothing. Nothing local is changed or
+deleted, and nothing in the bucket is replaced or deleted.
+
+It needs age 1.3 or later, zstd and the `cloud` extra. It uses the same R2
+settings as `logpile backup`. For another S3 service, set `LOGPILE_R2_ENDPOINT_URL`
+instead of the account ID; only R2 has been tested.
+
+```bash
+# Owner, in a plain terminal: make the key and keep its ten words in two places,
+# with the dashes and in small letters. Keep a copy of the .age file it names too.
+logpile archive init
+
+# Count what may go up. Contacts nothing.
+logpile archive plan
+
+# Upload. Safe to stop and run again. It starts with a trial of 25 sessions.
+logpile archive push
+
+# Compare the bucket with the catalog. The owner adds --open to decrypt too.
+logpile archive verify
+logpile archive verify --open
+
+# Bring one session back exactly, or all of them.
+logpile archive restore SESSION_ID
+logpile archive restore --all
+```
+
+A session's ID is the name of its `.jsonl` file.
+
+On a new computer, or after this one is lost, you need the ten words and the
+sign-in to the storage account, and nothing else from the old computer. So keep
+that sign-in somewhere other than on this computer. The account shows the bucket's
+name and the account ID, and there you can make a new access key. Install Logpile
+with the `cloud` extra, age and zstd, set the bucket's settings
+(`LOGPILE_R2_BUCKET`, `LOGPILE_R2_ACCOUNT_ID`, `LOGPILE_R2_ACCESS_KEY_ID` and
+`LOGPILE_R2_SECRET_ACCESS_KEY`), and run in a plain terminal:
+
+```bash
+# Take the sealed key from the bucket and learn what the archive holds.
+logpile archive rebuild
+
+# Bring everything back to where it was in the home folder, or into a new folder.
+logpile archive restore --all
+logpile archive restore --all --to ~/restored-sessions
+```
+
+Both ask for the ten words: in small letters with a dash between each two, as age
+showed them. `rebuild` first tries this machine's copy of the key, if there is
+one, then the bucket's, says which, and asks for the words each time. If no copy
+opens, check the words and run it again. If they are right, the copies are
+damaged: use the one you kept, with `logpile archive rebuild --key FILE`. With
+`--to`, all sessions lie side by side in that folder, without their project
+folders. Restored files keep their old dates, so Claude Code may soon tidy them away
+again from the home folder. The archive still has them, and with `--to` they go
+where Claude Code doesn't look.
+
+A restore never replaces a file. Each session comes
+back in its newest version; if that one is damaged, in the newest whole one, and
+the command says so. It ends with exit 1 if any session isn't back in its newest
+version, also if the bucket lists something that `rebuild` couldn't read. If it
+stops, run it again: it goes on with what isn't there yet.
+
+To upload from the new computer too, run `logpile sync` first, and write
+`policy.json` and its lists again (see below) or bring them from a backup. They
+aren't in the bucket. Don't run `init` there: it makes the key of a new archive. A
+push leaves out every session with a file that is gone, changing or unreadable,
+counts it and tries again next time.
+
+`push` sends only what `~/.logpile-archive/policy.json` allows, and leaves out
+and counts everything else:
+
+```json
+{
+  "allow": ["~/archive/allowed-repositories.txt"],
+  "exclude": ["~/archive/excluded.txt"],
+  "exclude_ids": ["~/archive/excluded-session-ids.txt"],
+  "unsure_words": ["~/archive/mail-and-chat-tools.txt"],
+  "neutral": ["~/archive/shared-tool-folders.txt"]
+}
+```
+
+Each file has one entry per line. Excluded lines take the forms
+`prefix PATH`, `path-contains TEXT`, `component-contains TEXT`,
+`name-contains TEXT`, `ids-file FILE` and `endings-file FILE`; a file may be
+pinned as `FILE@SHA256`. A missing, empty or unreadable list stops the run. A
+session is also left out when it, a parent or a subagent used a folder that is
+not allowed, or when its text names an excluded folder or session, any path in
+the home folder that is not allowed, or an unsure word. Sessions that hold
+pictures or binary files, or that used an MCP server or another connected
+account, are left out too, because their content cannot be judged by its text.
+A session goes up only if every value these rules need was read whole; one that
+is cut, missing or can't be parsed keeps the session here.
+What such a session says in plain words without a name, path or tool on these
+lists goes unnoticed, so keep the allow list to public code.
+
+The private key never reaches the screen, and reaches the disk and the bucket
+only sealed with the ten words. Whoever loses every copy of the words loses the
+archive. Restores need access to the bucket and the words, not this machine or Logpile:
+the bucket holds the sealed key and instructions for age, zstd and tar.
+
+Each stored version of a session is two objects under `sessions/ID/`: `data`,
+the session itself, and a small `record-SHA256` that says what it is, named by
+the hash of its own encrypted bytes. Both are written once. No object has an
+order or a link to another session, so a stop, a lost object or a second machine
+never affects more than one version. What the archive holds is what the bucket
+shows, and `~/.logpile-archive/catalog.db` only remembers it.
+
+The first `push` chooses up to 25 sessions and sends no others until the owner
+has opened all that were stored, with `verify --open`. If some of them can't be
+stored, the owner goes on to the next ones with `push --new-trial`.
+
+`verify` looks at the whole list of objects, downloads what is in doubt and a
+random sample (`--all`: every version, but not a damaged one that a good one has
+replaced), and compares the bytes. A version that is damaged or gone is sent again
+by the next `push` if its files are still here, and is reported every time until a
+good version has the same bytes. A listing is never believed about something it
+leaves out: `verify` asks for the data of every such version by name, and `push`
+for the data and records of the sessions it is about to skip. An object that gives
+no answer is in doubt until the next look, and the command that asked for it ends
+with exit 1. `verify` also checks that the bucket has the sealed key and the
+instructions.
+
+`push`, `verify` and `restore` use this machine's key file only if it is byte for
+byte the one that the ten words opened, in `init` or `rebuild`. So a damaged key
+file is never taken for the archive's key.
+
+`rebuild` adds the sessions that this machine doesn't know yet. It can be stopped
+and run again; until one has finished, nothing goes up from this machine. If a
+record is lost or damaged, or two contradict each other, it reads the session
+itself. Nothing learned that way counts as archived before it was downloaded. If
+what this machine noted about a session turns out wrong, that note counts for
+nothing, and `push`, `verify` and `restore` say so, until `rebuild` has asked the
+session itself and noted what it says. That is the only thing that changes what is
+known already. `push` says how many sessions are noted
+here and how many of them the bucket lists. Write that number down: a new machine
+can't tell that someone removed one.
+
+Sizes, upload times and the number of sessions stay visible to the storage
+provider. A restore brings back bytes, times and ordinary permissions. Empty
+folders, extended attributes and creation times are not kept.
+`logpile backup push` and `logpile sync` with a cloud backend are separate: they
+upload transcripts without this encryption and without these lists. They only run
+with `--readable`, and never where there are local rules (`~/.logpile-rules`) or in
+a Claude Code, Codex or Gemini session.
+
 ### `logpile backup`
 
 Backs up immutable raw logs to object storage and indexes exact searchable chunks in Supabase/Postgres. This is not a summarization path: message text, tool inputs, and tool outputs are chunked from the original JSONL so searches can link back to exact raw records.
@@ -372,10 +523,10 @@ LOGPILE_R2_ACCOUNT_ID="..." \
 LOGPILE_R2_BUCKET="logpile-raw" \
 LOGPILE_R2_ACCESS_KEY_ID="..." \
 LOGPILE_R2_SECRET_ACCESS_KEY="..." \
-logpile backup push
+logpile backup push --readable
 
 # Rehydrate a new database from local originals without duplicating sha256s already indexed.
-logpile backup push --missing --defer-search-index
+logpile backup push --readable --missing --defer-search-index
 
 # Search the exact raw chunks, not summaries.
 logpile backup search "specific thing x"
@@ -511,6 +662,29 @@ logpile rules apply --user maxghenis
 Rules support modes `equals`, `contains`, `prefix`, `suffix`, `regex`, `fuzzy` (with `--threshold`). Precedence: manual > first enabled rule by priority > user default.
 
 ### Ignore files and inline markers
+
+`~/.logpile-rules` names a Python file that says which transcripts no script may
+open on this machine. The file holds one function, `closed(paths)`, which returns
+the ones among them that must stay closed. Before a sync reads a new or changed
+transcript, or its own copy of one, it asks about all the files and folders that
+it knows of the session: where they lie, where the session ran, and its
+repository. If one of them is closed, so is the session. Any doubt closes: with a
+missing or broken rule file a sync stops, and once rules were in use, it also
+stops if the setting is gone. Write `none` into it to sync without rules again.
+
+- A file may name a folder that nothing told of before. So each one is looked at
+  before anything of it is used, for every folder that its records give, and for
+  the repository around each. If one is closed, the file isn't opened again. If
+  it names none and the index knows none, it is looked at again once it has grown.
+- Git names the repository. It can't once the folder is gone, so for a deleted
+  worktree the rule file must know the worktree's own path.
+- If one of a session's several files names no folder, another one may count for it.
+- What is in the index already stays there, and stays searchable.
+- `logpile may-move` asks the rules too. `logpile show`, `logpile search --raw`,
+  `logpile publish`, `logpile reclone-shared` and the web page don't. A cloud sync
+  and `logpile backup plan` and `push`, a dry run too, would read every file, so
+  they don't run where there are rules, nor in a Claude Code, Codex or Gemini
+  session.
 
 `~/.logpile-ignore` (and legacy `~/.agentus-ignore`) skip files at sync time, gitignore-style:
 

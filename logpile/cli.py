@@ -5,11 +5,15 @@ import json
 import math
 import os
 import socket
+import sqlite3
+import sys
 from contextlib import closing
 from datetime import UTC
 from pathlib import Path
 
 import click
+
+from .archive_cli import archive_group
 
 
 def _default_root() -> Path:
@@ -120,8 +124,6 @@ def _excerpt(text: str, query: str, *, width: int = 600) -> str:
 
 def _open_to_show(db_path: Path):
     """Open the index for a command that shows sessions, without the hidden ones."""
-    import sqlite3
-
     from .hidden import hide
 
     conn = sqlite3.connect(db_path)
@@ -550,6 +552,61 @@ def _print_turn(turn: dict, *, index: int) -> None:
     click.echo("")
 
 
+@cli.command(name="may-move")
+@click.argument("session_ids", nargs=-1, required=True)
+@click.option("--db", default=str(DEFAULT_DB), show_default=True)
+def may_move_command(session_ids, db):
+    """Say whether search keeps these sessions' text once their files are gone.
+
+    Prints one line per SESSION_ID: the id, "yes" or "no", and for no the reason,
+    separated by tabs. "-" reads the ids from standard input, one per line. It
+    looks through the session folders once, reads the asked sessions' transcripts
+    to compare their bytes, and prints no text, title or path. It writes nothing
+    to the index; SQLite may leave its two small side files beside it.
+
+    Act only on a line that says yes, and ask again right before a file goes: it
+    may have grown. Ask only about sessions that ended long ago, because a file
+    that is written again starts anew. A yes speaks for search only, and for the
+    transcripts, not for the folders beside them: keep the bytes elsewhere.
+    """
+    from contextlib import closing
+
+    from .discovery import every_transcript_file
+    from .local_rules import Gate, LocalRulesError, load_local_rules
+    from .search import may_move_files
+    from .sync import repository_roots
+
+    ids: list[str] = []
+    for item in session_ids:
+        if item == "-":
+            given = sys.stdin.buffer.read().decode("utf-8", "replace")
+            ids += given.removesuffix("\n").split("\n")
+        else:
+            ids.append(item)
+    if not all(item.isprintable() and item.strip() for item in ids):
+        raise click.UsageError("An id is empty or holds a control character.")
+    all_may = True
+    try:
+        # Read-only, so that asking never upgrades an index.
+        uri = f"{Path(db).resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            here = every_transcript_file(Path.home())
+            rules = load_local_rules(Path.home(), conn, remember=False)
+            gate = Gate(rules, conn, repository_roots(), remember=False)
+            for session_id, reason in may_move_files(conn, ids, here, gate):
+                all_may = all_may and reason is None
+                answer = "yes" if reason is None else f"no\t{reason}"
+                click.echo(f"{session_id}\t{answer}")
+    except (sqlite3.Error, ValueError, LocalRulesError) as exc:
+        raise click.ClickException(str(exc)) from None
+    except OSError as exc:
+        # Its message would hold a path.
+        raise click.ClickException(f"A folder can't be read: {exc.strerror}") from None
+    if not all_may:
+        raise SystemExit(1)
+
+
 @cli.command(name="show")
 @click.argument("session_id")
 @click.option(
@@ -739,6 +796,11 @@ _BUDGET = _BudgetSeconds()
     show_default=True,
     help="Index exact JSONL chunks in cloud mode.",
 )
+@click.option(
+    "--readable",
+    is_flag=True,
+    help="Owner: yes, upload transcripts as readable text (cloud or both).",
+)
 @click.option("--username", default=None, help="Override system username")
 @click.option("--machine", default=None, help="Override machine/hostname")
 @click.option(
@@ -787,6 +849,7 @@ def sync(
     access_key_id,
     secret_access_key,
     index_text,
+    readable,
     username,
     machine,
     budget_seconds,
@@ -796,10 +859,21 @@ def sync(
     verbose,
 ):
     """Index local sessions, upload raw logs to cloud storage, or both."""
+    if backend in {"cloud", "both"}:
+        from .backup import check_readable_upload
+
+        try:
+            check_readable_upload(
+                readable, Path.home(), Path(db)
+            )  # Before anything starts.
+        except (RuntimeError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+
     if backend in {"local", "both"}:
         from dataclasses import replace
 
         from .diskguard import DiskGuardPolicy
+        from .local_rules import LocalRulesError
         from .sync import SyncLimits, SyncLockError, SyncStatus, sync_sessions
 
         username = _resolve_sync_username(db, username)
@@ -822,7 +896,7 @@ def sync(
                 verbose=verbose,
                 limits=limits,
             )
-        except SyncLockError as exc:
+        except (SyncLockError, LocalRulesError) as exc:
             raise click.ClickException(str(exc)) from exc
         if local_result.status in {
             SyncStatus.LOCK_CONTENDED,
@@ -863,6 +937,7 @@ def sync(
             db_path=Path(db),
             shared_dir=Path(shared),
             index_text=index_text,
+            readable=readable,
         )
         plan = result["plan"]
         click.echo(
@@ -1599,6 +1674,9 @@ def publish_queue(
             click.echo(line)
 
 
+cli.add_command(archive_group)
+
+
 @cli.group(name="backup")
 def backup_group():
     """Back up raw logs and index exact searchable chunks."""
@@ -1613,7 +1691,7 @@ def backup_schema():
 
 
 @backup_group.command("plan")
-@click.option("--home", default=str(Path.home()), show_default=True)
+@click.option("--home", default=lambda: str(Path.home()), show_default="yours")
 @click.option("--db", default=str(DEFAULT_DB), show_default=True)
 @click.option("--shared", default=str(DEFAULT_SHARED), show_default=True)
 @click.option("--include-codex-db/--no-codex-db", default=True, show_default=True)
@@ -1625,13 +1703,17 @@ def backup_plan(home, db, shared, include_codex_db, limit, json_output):
     """Show the raw local log files that would be backed up."""
     from .backup import format_bytes, plan_backup, plan_to_dict
 
-    plan = plan_backup(
-        home=Path(home),
-        db_path=Path(db),
-        shared_dir=Path(shared),
-        include_codex_db=include_codex_db,
-        limit=limit,
-    )
+    try:
+        plan = plan_backup(
+            home=Path(home),
+            db_path=Path(db),
+            shared_dir=Path(shared),
+            include_codex_db=include_codex_db,
+            limit=limit,
+        )
+    except (RuntimeError, ValueError) as exc:
+        click.echo(str(exc), err=True)
+        raise SystemExit(1)
     if json_output:
         click.echo(json.dumps(plan_to_dict(plan)))
         return
@@ -1644,7 +1726,7 @@ def backup_plan(home, db, shared, include_codex_db, limit, json_output):
 
 
 @backup_group.command("push")
-@click.option("--home", default=str(Path.home()), show_default=True)
+@click.option("--home", default=lambda: str(Path.home()), show_default="yours")
 @click.option("--db", default=str(DEFAULT_DB), show_default=True)
 @click.option("--shared", default=str(DEFAULT_SHARED), show_default=True)
 @click.option(
@@ -1687,6 +1769,11 @@ def backup_plan(home, db, shared, include_codex_db, limit, json_output):
     is_flag=True,
     help="Skip creating the FTS index until a later backup search-index run.",
 )
+@click.option(
+    "--readable",
+    is_flag=True,
+    help="Owner: yes, upload transcripts as readable text.",
+)
 @click.option("--limit", default=None, type=int, help="Only process the first N files.")
 @click.option(
     "--dry-run", is_flag=True, help="Plan only; do not connect to cloud services."
@@ -1709,12 +1796,14 @@ def backup_push(
     index_text,
     missing_only,
     defer_search_index,
+    readable,
     limit,
     dry_run,
     json_output,
 ):
-    """Upload immutable raw logs and index exact text chunks."""
+    """Upload immutable raw logs as readable text and index exact text chunks."""
     from .backup import (
+        check_readable_upload,
         format_bytes,
         plan_backup,
         plan_to_dict,
@@ -1722,14 +1811,22 @@ def backup_push(
         r2_config_from_env,
     )
 
+    try:
+        if not dry_run:
+            check_readable_upload(readable, Path(home), Path(db))
+        else:
+            plan = plan_backup(
+                home=Path(home),
+                db_path=Path(db),
+                shared_dir=Path(shared),
+                include_codex_db=include_codex_db,
+                limit=limit,
+            )
+    except (RuntimeError, ValueError) as exc:
+        click.echo(str(exc), err=True)
+        raise SystemExit(1)
+
     if dry_run:
-        plan = plan_backup(
-            home=Path(home),
-            db_path=Path(db),
-            shared_dir=Path(shared),
-            include_codex_db=include_codex_db,
-            limit=limit,
-        )
         payload = {
             "plan": plan_to_dict(plan),
             "uploaded": 0,
@@ -1768,6 +1865,7 @@ def backup_push(
             index_text=index_text,
             missing_only=missing_only,
             create_search_index=not defer_search_index,
+            readable=readable,
         )
     except (RuntimeError, ValueError) as exc:
         click.echo(str(exc), err=True)
