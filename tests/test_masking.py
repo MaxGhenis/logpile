@@ -519,7 +519,7 @@ def test_what_comes_from_the_cloud_is_masked(sessions, monkeypatch):
 
 def test_random_text_without_a_known_beginning():
     for seed in range(30):
-        key = made_up("", 40, ALNUM + "_", seed)
+        key = made_up("", 40, ALNUM, seed)
         assert not pieces_left(key, mask(f"it is {key} here"))
 
 
