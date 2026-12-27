@@ -696,6 +696,20 @@ stops if the setting is gone. Write `none` into it to sync without rules again.
 
 Or add `# logpile:private` (or `# agentus:private`, `# ccshare:private`) anywhere in the first user message of a session to mark it private at sync time.
 
+### Keys and passwords are masked
+
+`search`, `search --raw` and `show` print the keys and passwords they recognize as
+`[MASKED]`, always. They mask the whole text before they cut an excerpt from it,
+and print nothing if masking fails. Whoever reads a raw session log directly can
+pipe it through the same function first: `rg PATTERN FILE | logpile mask`.
+
+Recognized are the usual shapes of keys and what stands next to a word such as
+`password` or `api_key`. A key without a typical shape in the middle of text, a
+password made of plain words and a key whose beginning was cut off get through,
+and a search that finds something still says that the text is there. Only
+replacing a key makes it safe. The files, the database and the web pages aren't
+changed by this; the publish review has its own check.
+
 ### Hide single sessions from every search and page
 
 `logpile.db.hidden`, beside the database, lists sessions that Logpile must not
