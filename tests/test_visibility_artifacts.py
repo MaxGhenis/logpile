@@ -853,6 +853,39 @@ class VisibilityArtifactTests(unittest.TestCase):
             ):
                 plan(clones=True, free=size - 1)
 
+    def test_refused_clone_must_leave_room_for_the_snapshot_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, db, path = self._paths(Path(td))
+            _write_session(path, "one byte too large")
+            floor = 10_000
+            usage = namedtuple("usage", "free")(floor + path.stat().st_size - 1)
+            real = diskguard.check_disk_space
+            with (
+                mock.patch("logpile.sync.apfs.clone_available", return_value=True),
+                mock.patch(
+                    "logpile.sync._clone_to_temporary_sibling", return_value=None
+                ) as clone,
+                mock.patch("logpile.sync.shutil.disk_usage", return_value=usage),
+                mock.patch("logpile.sync.list_local_snapshots", return_value=("snap",)),
+                mock.patch(
+                    "logpile.sync.check_disk_space",
+                    side_effect=lambda *a, **kw: real(
+                        *a, **kw, disk_usage=lambda _: usage
+                    ),
+                ),
+            ):
+                result = sync_sessions(
+                    shared_dir=shared,
+                    db_path=db,
+                    username="alice",
+                    machine="local",
+                    home=home,
+                    limits=sync.SyncLimits(disk=diskguard.DiskGuardPolicy(1, floor)),
+                )
+            clone.assert_called_once()
+            self.assertEqual(result.status, sync.SyncStatus.PARTIAL)
+            self.assertEqual(list(shared.rglob("*.jsonl")), [])
+
     def test_a_sync_whose_clones_fail_ends_at_the_floor(self) -> None:
         """It looks at the disk after each full copy, however fast they come."""
         with tempfile.TemporaryDirectory() as td:

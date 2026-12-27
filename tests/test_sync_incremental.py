@@ -6,13 +6,14 @@ in the same logical state as one full sync of the final bytes into a fresh
 database.
 """
 
+import io
 import json
 import os
 import signal
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -434,6 +435,139 @@ class IncrementalSyncDifferentialTests(unittest.TestCase):
                 result = harness.sync()
             spy.assert_not_called()
             self.assertEqual(tuple(result), (0, 0, 1))
+            self.assertEqual(harness.snapshot(), before)
+
+
+class RetentionTests(unittest.TestCase):
+    def test_sync_refuses_non_appends_before_writing(self):
+        from logpile.db import get_db, set_session_visibility
+
+        with tempfile.TemporaryDirectory() as td:
+            harness = SyncHarness(Path(td), "keep")
+            original = _lines(_session_records(3))
+            other = original.replace(b"please", b"kindly", 1)
+            changes = {
+                "short": _lines(_session_records(1)),
+                "first": other + _lines(_session_records(1, start=3)),
+                "same": other,
+                "private": _lines(_session_records(1)),
+                "empty": b"",
+                "moved": other,
+            }
+            for key in changes:
+                _append(_claude_path(harness.home, key), original)
+            agent = _claude_path(harness.home, "other-name")
+            records = _session_records(3)
+            records[0].update(agentId="worker", isSidechain=True)
+            _append(agent, _lines(records))
+            rollout = _codex_path(harness.home, "rollout-demo")
+            meta = {"type": "session_meta", "payload": {"cwd": "/made/up"}}
+            ask = {"type": "message", "role": "user", "content": "hello"}
+            _append(rollout, _lines([meta, {"type": "response_item", "payload": ask}]))
+            harness.sync()
+            with get_db(harness.db) as conn:
+                set_session_visibility(
+                    conn, "private", "private", shared_dir=harness.shared
+                )
+                conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+                copies = [
+                    Path(row[0])
+                    for row in conn.execute("SELECT shared_path FROM sessions")
+                ]
+            self.assertEqual(len(copies), 8)
+            saved = [path.read_bytes() for path in copies]
+
+            def state():
+                with closing(sqlite3.connect(harness.db)) as conn:
+                    return (
+                        harness.snapshot(),
+                        _rows(conn, "SELECT * FROM transcript_checkpoints"),
+                        _rows(conn, "SELECT * FROM session_search_state"),
+                    )
+
+            before = state()
+            for key, data in changes.items():
+                path = _claude_path(harness.home, key)
+                if key == "moved":
+                    target = path.parent.parent / "elsewhere" / path.name
+                    target.parent.mkdir()
+                    path = path.rename(target)
+                path.write_bytes(data)
+                os.utime(path, (path.stat().st_mtime + 1,) * 2)
+            rollout.write_bytes(_lines([meta]))
+            agent.write_bytes(_lines(records[:3]))
+            scan = sync_module._scan_for_sync
+
+            def grow_after_scan(conn, path, *args, **kwargs):
+                result = scan(conn, path, *args, **kwargs)
+                if path.stem == "short":
+                    _append(path, original[len(changes["short"]) :])
+                return result
+
+            with (
+                redirect_stderr(io.StringIO()) as messages,
+                mock.patch.object(sync_module, "_scan_for_sync", grow_after_scan),
+            ):
+                result = harness.sync()
+            self.assertEqual(result.updated, 0)
+            self.assertEqual(state(), before)
+            self.assertEqual([path.read_bytes() for path in copies], saved)
+            self.assertEqual(
+                [
+                    line
+                    for line in messages.getvalue().splitlines()
+                    if line.startswith("Kept")
+                ],
+                [
+                    "Kept stored data for 8 session(s) with shorter or different transcripts."
+                ],
+            )
+
+    def test_backfills_leave_short_copies_and_search_state_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            harness = SyncHarness(Path(td), "keep")
+            for key in ("tokens", "search"):
+                _append(_claude_path(harness.home, key), _lines(_session_records(3)))
+            harness.sync()
+            with closing(sqlite3.connect(harness.db)) as conn, conn:
+                conn.execute(
+                    "UPDATE sessions SET token_version = 0 WHERE session_id = 'tokens'"
+                )
+                # Only the search checkpoint still knows how much was read.
+                conn.execute(
+                    "UPDATE sessions SET file_size = NULL WHERE session_id = 'search'"
+                )
+                conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+                for source, copy in conn.execute(
+                    "SELECT source_path, shared_path FROM sessions"
+                ):
+                    Path(source).unlink()
+                    Path(copy).write_bytes(_lines(_session_records(1)))
+            before = harness.snapshot()
+            with redirect_stderr(io.StringIO()) as messages:
+                harness.sync()
+            self.assertEqual(harness.snapshot(), before)
+            with closing(sqlite3.connect(harness.db)) as conn:
+                self.assertEqual(
+                    _rows(conn, "SELECT last_error FROM session_search_state"),
+                    [("retry",), ("retry",)],
+                )
+            self.assertIn("Kept stored data for 2 session(s)", messages.getvalue())
+
+    def test_legacy_workflow_journal_row_stays_indexed(self):
+        with tempfile.TemporaryDirectory() as td:
+            harness = SyncHarness(Path(td), "journal")
+            source = _claude_path(harness.home, "journal")
+            _append(source, _lines(_session_records(2)))
+            harness.sync()
+            journal = source.parent / "root/subagents/workflows/example/journal.jsonl"
+            journal.parent.mkdir(parents=True)
+            source.rename(journal)
+            with closing(sqlite3.connect(harness.db)) as conn, conn:
+                conn.execute("UPDATE sessions SET source_path = ?", (str(journal),))
+            before = harness.snapshot()
+            self.assertTrue(before["claims"])
+            harness.sync()
             self.assertEqual(harness.snapshot(), before)
 
 

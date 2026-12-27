@@ -3756,6 +3756,7 @@ def drain_native_refresh(
     deadline: float | None = None,
     chunk_size: int = 500,
     should_stop=None,
+    excluded: set[str] | None = None,
 ) -> int:
     """Refresh queued sessions chunk by chunk; return how many remain queued.
 
@@ -3769,13 +3770,17 @@ def drain_native_refresh(
     if chunk_size < 1:
         raise ValueError("chunk_size must be at least 1")
     _adopt_legacy_native_refresh_flag(conn)
+    pending = "FROM native_refresh_queue"
+    if excluded:
+        conn.create_function("refresh_excluded", 1, excluded.__contains__)
+        pending += " WHERE NOT refresh_excluded(session_id)"
     while deadline is None or time.monotonic() < deadline:
         if should_stop is not None and should_stop():
             break
         chunk = [
             row[0]
             for row in conn.execute(
-                "SELECT session_id FROM native_refresh_queue ORDER BY session_id LIMIT ?",
+                f"SELECT session_id {pending} ORDER BY session_id LIMIT ?",
                 (chunk_size,),
             )
         ]
@@ -3783,7 +3788,7 @@ def drain_native_refresh(
             break
         refresh_native_usage(conn, chunk)
         conn.commit()
-    return int(conn.execute("SELECT COUNT(*) FROM native_refresh_queue").fetchone()[0])
+    return int(conn.execute(f"SELECT COUNT(*) {pending}").fetchone()[0])
 
 
 def get_meta(conn, key: str) -> str | None:

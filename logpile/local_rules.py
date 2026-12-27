@@ -240,6 +240,9 @@ class Gate:
     ) -> None:
         self.rules = rules
         self.closed_files: set[str] = set()
+        self.listed: Callable[..., int] | None = None
+        self.hidden: set[str] = set()
+        self.refused: set[str] = set()
         self._conn = conn if remember else None
         self._roots_of = roots_of
         self._copies: set[str] = set()
@@ -301,9 +304,16 @@ class Gate:
             if not self.rules.allow(self._names(path, rows.get(path.stem)))
         }
 
+    def is_hidden(self, path: Path) -> bool:
+        if self.listed and self.listed(path):
+            self.hidden.add(path.stem)
+        return path.stem in self.hidden
+
     def may_count(self, path: Path) -> bool:
         """Whether this may be the file that counts of a session's several."""
 
+        if self.is_hidden(path):
+            return False
         return path.stem not in self._copies and not self.steps_aside(path)
 
     def steps_aside(self, path: Path) -> bool:
@@ -328,6 +338,8 @@ class Gate:
     def allows(self, path: Path, row: Any) -> bool:
         """Whether this transcript may be looked at, as far as is known."""
 
+        if self.is_hidden(path) or path.stem in self.refused:
+            return False
         if not self.rules.in_use:
             return True
         allowed = (

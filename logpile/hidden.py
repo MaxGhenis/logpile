@@ -82,8 +82,12 @@ def _list_paths(db_path: Path | str) -> list[str]:
 def read_list(db_path: Path | str) -> frozenset[str]:
     hashes: set[str] = set()
     for path in _list_paths(db_path):
-        if not os.path.lexists(path):
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise HiddenListError("The list of hidden sessions can't be read.") from exc
         problem = "can't be read"
         try:
             with open(path, encoding="utf-8") as handle:
@@ -136,6 +140,14 @@ def matcher(hashes: frozenset[str]):
         return 0
 
     return is_hidden
+
+
+def hidden_sessions(conn: sqlite3.Connection, listed) -> set[str]:
+    """Use hide's ancestry test without installing read-only views on a writer."""
+    conn.create_function("logpile_hidden", 6, listed, deterministic=True)
+    sql = f"SELECT session_id, source_path FROM main.sessions own WHERE NOT ({SHOWN})"
+    # A Claude agent's id need not be the stem of its file.
+    return {name for key, path in conn.execute(sql) for name in (key, Path(path).stem)}
 
 
 def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:

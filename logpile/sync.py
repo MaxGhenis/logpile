@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 
-from . import apfs
+from . import apfs, hidden
 from .db import (
     SEARCH_INDEX_VERSION,
     apply_message_claims,
@@ -257,6 +257,7 @@ class _SyncControl:
         self._next_disk_check = self.started + limits.disk_recheck_seconds
         self._next_snapshot_check = self.started + limits.snapshot_recheck_seconds
         self._snapshots: tuple[str, ...] | None = None
+        self.hidden_hashes: frozenset[str] = frozenset()
 
     def note_progress(self) -> None:
         self.progress += 1
@@ -367,6 +368,25 @@ class StorageSafetyError(RuntimeError):
     """A storage transition could not preserve the only durable transcript."""
 
 
+def _contains_copy(path: Path, stored: Path, limit: int | None = None) -> bool:
+    """Compare the stored bytes with the installed file or the scanned prefix."""
+    try:
+        old = stored.lstat()
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISREG(old.st_mode) or (limit is not None and old.st_size > limit):
+        return False
+    if limit is None and not stat.S_ISREG(path.lstat().st_mode):
+        return False
+    if not old.st_size:
+        return True
+    with stored.open("rb") as before, path.open("rb", buffering=0) as after:
+        while chunk := before.read(1024 * 1024):
+            if before.tell() > old.st_size or after.read(len(chunk)) != chunk:
+                return False
+        return before.tell() == old.st_size
+
+
 @dataclass
 class PrivateStorageTransition:
     """Filesystem changes that can be finalized or reversed around a DB update."""
@@ -426,7 +446,7 @@ class PrivateStorageTransition:
             return
         for path in self.commit_unlinks:
             try:
-                path.unlink(missing_ok=True)
+                _remove_shared_copy(path, self.archive_path)
             except OSError:
                 # Quarantine files are already private and outside the shared
                 # tree. A later cleanup is preferable to rolling visibility
@@ -930,6 +950,22 @@ def _clone_to_temporary_sibling(
 _AFTER_FULL_COPY: ContextVar[Callable[[], None]] = ContextVar(
     "after_full_copy", default=lambda: None
 )
+_CONTROL: ContextVar[_SyncControl | None] = ContextVar("control", default=None)
+
+
+class _CopyDeferred(Exception):
+    """Unwind the current storage transition and stop at this session."""
+
+
+def _install_copy(staged: Path, dst: Path) -> None:
+    # Direct copies also need reversible replacement, without a gap at dst.
+    transition = PrivateStorageTransition(dst)
+    if _lexists(dst) and stat.S_ISREG(dst.lstat().st_mode):
+        saved = _temporary_sibling(dst, "preserved")
+        os.link(dst, saved, follow_symlinks=False)
+        transition.commit_unlinks.append(saved)
+    os.replace(staged, dst)
+    transition.commit()
 
 
 def _secure_copy_file(
@@ -959,11 +995,22 @@ def _secure_copy_file(
     clone = _clone_to_temporary_sibling(src, dst, size_limit=size_limit)
     if clone is not None:
         try:
-            os.replace(clone, dst)
+            _install_copy(clone, dst)
         except BaseException:
             _discard_temporary(clone)
             raise
         return
+    control = _CONTROL.get()
+    if control and control.limits.disk.enabled:
+        policy = control.limits.disk
+        floor = policy.min_free_bytes
+        if control._snapshots:
+            floor = max(floor, policy.min_free_with_snapshot_bytes)
+        size = size_limit if size_limit is not None else src.stat().st_size
+        if shutil.disk_usage(dst.parent).free < size + floor:
+            control.stop_reason = "full copy would drop below the free-space floor"
+            control._hard_stop = True
+            raise _CopyDeferred
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{dst.name}.", suffix=_CLONE_TEMP_SUFFIX, dir=dst.parent
     )
@@ -985,7 +1032,7 @@ def _secure_copy_file(
             target_file.flush()
             os.fsync(target_file.fileno())
         os.chmod(tmp, 0o600)
-        os.replace(tmp, dst)
+        _install_copy(tmp, dst)
         _AFTER_FULL_COPY.get()()
     except BaseException:
         if fd >= 0:
@@ -1400,10 +1447,10 @@ def prepare_shared_session_storage(
     )
 
 
-def _remove_shared_copy(path: Path | None) -> bool:
-    if path is None:
+def _remove_shared_copy(path: Path | None, archive_path: Path | None = None) -> bool:
+    if path is None or archive_path is None or path == archive_path:
         return False
-    if not path.exists() and not path.is_symlink():
+    if not _lexists(path) or not _contains_copy(archive_path, path):
         return False
     path.unlink()
     return True
@@ -1686,14 +1733,15 @@ def _preflight_shared_copy_volume(
             and _is_claude_workflow_journal(discovered.path)
         )
     ]
+    if gate.listed:
+        transcripts = [item for item in transcripts if not gate.is_hidden(item.path)]
     if gate.rules.in_use:
         gate.learn_copies((found.path for found in transcripts), existing)
-        # These are read although their files haven't changed.
+        # Even an unchanged row opens its copy to repair permissions.
         gate.learn(
             (found.path, row)
             for found in transcripts
             if (row := existing.get(found.path.stem)) is not None
-            and (row["visibility"] == "public" or _needs_structure_backfill(row))
         )
     for discovered in transcripts:
         jsonl_path = discovered.path
@@ -1702,10 +1750,10 @@ def _preflight_shared_copy_volume(
             continue
         seen_session_ids.add(session_key)
         row = existing.get(jsonl_path.stem)
+        if row is not None and not gate.allows(jsonl_path, row):
+            continue
         preflight_source = None
         if row is not None and row["visibility"] == "public":
-            if not gate.allows(jsonl_path, row):
-                continue
             try:
                 source_stat = jsonl_path.stat()
                 if not gate.looks_open(jsonl_path, source_stat.st_size, row=row):
@@ -2307,9 +2355,10 @@ def _backfill_tokens_from_shared(
     """
     rows = conn.execute(
         """
-        SELECT session_id, source, source_path, shared_path,
+        SELECT session_id, source, source_path, shared_path, file_size, transcript_offset,
                workspace_root, worktree_root, repo_root
         FROM sessions
+        LEFT JOIN session_search_state USING (session_id)
         WHERE (
                 COALESCE(token_version, 0) < ?
                 OR COALESCE(identity_version, 0) < ?
@@ -2320,6 +2369,9 @@ def _backfill_tokens_from_shared(
     ).fetchall()
     backfilled = 0
     affected: set[str] = set()
+    if gate is not None:
+        excluded = gate.hidden | gate.refused
+        rows = [row for row in rows if row["session_id"] not in excluded]
     closed = gate.closed_rows(rows) if gate is not None else set()
     for row in rows:
         if control is not None and control.should_stop():
@@ -2338,6 +2390,10 @@ def _backfill_tokens_from_shared(
         )
         try:
             size = shared_file.stat().st_size
+            if size < max(row["file_size"] or 0, row["transcript_offset"] or 0):
+                if gate is not None:
+                    gate.refused.add(row["session_id"])
+                continue
             if gate is not None and not gate.looks_open(shared_file, size, row=row):
                 continue
             info = parser(shared_file)
@@ -2436,7 +2492,7 @@ def _backfill_tokens_from_shared(
     return backfilled, affected
 
 
-def _resolve_canonical_parents(conn) -> None:
+def _resolve_canonical_parents(conn, excluded=frozenset()) -> None:
     """Resolve raw thread parentage to exact, same-owner session keys.
 
     Codex stores a thread UUID in transcript metadata while the ledger uses
@@ -2446,6 +2502,7 @@ def _resolve_canonical_parents(conn) -> None:
     even when no canonical parent exists; ``parent_session_id`` is NULL unless
     it joins an actual same-user, same-source row and never points to itself.
     """
+    conn.create_function("sync_excluded", 1, excluded.__contains__)
     # Guarded: an UPDATE that rewrites an indexed column with its current
     # value still rewrites the index entry, so only changed rows are touched.
     conn.execute(
@@ -2476,6 +2533,7 @@ def _resolve_canonical_parents(conn) -> None:
         FROM resolved
         WHERE sessions.session_id = resolved.session_id
           AND sessions.parent_session_id IS NOT resolved.parent_session_id
+          AND NOT sync_excluded(sessions.session_id)
         """
     )
     # A current Codex row without raw parent evidence is a root. Older raw UUID
@@ -2487,6 +2545,7 @@ def _resolve_canonical_parents(conn) -> None:
         WHERE source = 'codex'
           AND (parent_thread_id IS NULL OR parent_thread_id = '')
           AND parent_session_id IS NOT NULL
+          AND NOT sync_excluded(session_id)
         """
     )
     # Claude parents are already canonical session ids, but validate them with
@@ -2496,6 +2555,7 @@ def _resolve_canonical_parents(conn) -> None:
         UPDATE sessions AS child
         SET parent_session_id = NULL
         WHERE child.parent_session_id IS NOT NULL
+          AND NOT sync_excluded(child.session_id)
           AND (
             child.parent_session_id = child.session_id
             OR NOT EXISTS (
@@ -2918,12 +2978,15 @@ class _ParseSlot:
             parsed.close()
 
 
-def _collect_parse_states(conn, state_dir: Path, limits: SyncLimits) -> None:
+def _collect_parse_states(conn, state_dir: Path, limits: SyncLimits, skip=()) -> None:
     """Drop parse states for idle transcripts and files no row points at."""
     keep: set[str] = set()
     stale: list[tuple[str, str]] = []
     now = time.time()
     for source_path, state_file, file_mtime in iter_transcript_checkpoints(conn):
+        if skip and Path(source_path).stem in skip:
+            keep.add(state_file)
+            continue
         if (
             file_mtime is None
             or now - file_mtime > limits.parse_state_max_idle_seconds
@@ -2972,6 +3035,7 @@ def sync_sessions(
     boundary and returns SyncPartial.
     """
     limits = SyncLimits.from_env() if limits is None else limits
+    hashes = hidden.read_list(db_path)
     with sync_lock(db_path) as acquired:
         if not acquired:
             # Always audible: a silent (0, 0, 0) reads as "synced, all quiet"
@@ -2979,11 +3043,13 @@ def sync_sessions(
             print("Skipped: another logpile sync holds the lock.", file=sys.stderr)
             return SyncLockContended(0, 0, 0)
         control = _SyncControl(limits, [Path(db_path), Path(shared_dir)])
+        control.hidden_hashes = hashes
         deferral = control.check_disk()
         if deferral is not None:
             print(f"Deferred: {deferral}; sync did not start.", file=sys.stderr)
             return SyncDiskDeferred(deferral)
         token = _AFTER_FULL_COPY.set(control.look_at_disk_next)
+        copy_token = _CONTROL.set(control)
         try:
             with _graceful_termination(control):
                 return _sync_sessions(
@@ -2991,6 +3057,7 @@ def sync_sessions(
                 )
         finally:
             _AFTER_FULL_COPY.reset(token)
+            _CONTROL.reset(copy_token)
 
 
 def sync_lock_path(db_path: Path) -> Path:
@@ -3123,6 +3190,9 @@ def _sync_sessions(
             )
         }
         gate = Gate(load_local_rules(home, conn), conn, repository_roots())
+        if hashes := control.hidden_hashes:
+            gate.listed = hidden.matcher(hashes)
+            gate.hidden = hidden.hidden_sessions(conn, gate.listed)
         _planned_bytes, _planned_files, preflight_source_hashes = (
             _preflight_shared_copy_volume(
                 home=home,
@@ -3180,6 +3250,13 @@ def _sync_sessions(
                 conn.commit()
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
+        def loses_copy(row, path: Path, scan: TranscriptScan) -> bool:
+            stored = row and row["shared_path"]
+            if stored and not _contains_copy(path, Path(stored), scan.size):
+                gate.refused.add(row["session_id"])
+                return True
+            return False
+
         def run_claude_pass() -> None:
             nonlocal new_count, updated_count, skipped_count, affected_native
             # ── Claude Code sessions ───────────────────────────────────────────────
@@ -3202,52 +3279,7 @@ def _sync_sessions(
                     session_id = jsonl_path.stem
                     existing_row = existing.get(session_id)
                     if _is_claude_workflow_journal(jsonl_path):
-                        # Remove the one legacy stem-keyed progress row when this
-                        # exact journal created it. Full agent transcripts remain
-                        # indexed under agent-{agentId}; other journals with the
-                        # same filename cannot accidentally delete that row.
-                        if existing_row and existing_row["source_path"] == str(
-                            jsonl_path
-                        ):
-                            claim_keys = [
-                                row[0]
-                                for row in conn.execute(
-                                    "SELECT claim_key FROM message_claims "
-                                    "WHERE session_id = ?",
-                                    (session_id,),
-                                )
-                            ]
-                            for chunk in (
-                                claim_keys[start : start + 500]
-                                for start in range(0, len(claim_keys), 500)
-                            ):
-                                placeholders = ",".join("?" * len(chunk))
-                                affected_native.update(
-                                    row[0]
-                                    for row in conn.execute(
-                                        f"SELECT DISTINCT session_id FROM message_claims "
-                                        f"WHERE claim_key IN ({placeholders})",
-                                        chunk,
-                                    )
-                                )
-                            for table in (
-                                "message_claims",
-                                "tool_calls",
-                                "session_paths",
-                                "session_daily_usage",
-                            ):
-                                conn.execute(
-                                    f"DELETE FROM {table} WHERE session_id = ?",
-                                    (session_id,),
-                                )
-                            conn.execute(
-                                "DELETE FROM sessions WHERE session_id = ?",
-                                (session_id,),
-                            )
-                            updated_count += 1
-                            flush_if_needed()
-                        else:
-                            skipped_count += 1
+                        skipped_count += 1
                         continue
                     if canonical.get(session_id, jsonl_path) != jsonl_path:
                         # Another copy of this session id is the one synced.
@@ -3263,6 +3295,7 @@ def _sync_sessions(
                     if (
                         existing_row
                         and not needs_structure_backfill
+                        and gate.allows(jsonl_path, existing_row)
                         and _unchanged_on_disk(
                             existing_row,
                             jsonl_path,
@@ -3293,6 +3326,9 @@ def _sync_sessions(
                         looks_open = gate.looks_open(
                             jsonl_path, scan.size, scan.sha256, existing_row
                         )
+                        if looks_open and loses_copy(existing_row, jsonl_path, scan):
+                            skipped_count += 1
+                            continue
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3422,6 +3458,15 @@ def _sync_sessions(
                             skipped_count += 1
                         continue
 
+                    if info.session_id != session_id:
+                        existing_row = existing.get(info.session_id)
+                        if (
+                            info.session_id in gate.hidden
+                            or not gate.allows(jsonl_path, existing_row)
+                            or loses_copy(existing_row, jsonl_path, scan)
+                        ):
+                            skipped_count += 1
+                            continue
                     project = project_from_claude_path(jsonl_path)
                     workspace_root = _normalize_workspace_root(
                         info.workspace_root
@@ -3630,6 +3675,7 @@ def _sync_sessions(
                     if (
                         existing_row
                         and not needs_structure_backfill
+                        and gate.allows(jsonl_path, existing_row)
                         and _unchanged_on_disk(
                             existing_row,
                             jsonl_path,
@@ -3659,6 +3705,9 @@ def _sync_sessions(
                         looks_open = gate.looks_open(
                             jsonl_path, scan.size, scan.sha256, existing_row
                         )
+                        if looks_open and loses_copy(existing_row, jsonl_path, scan):
+                            skipped_count += 1
+                            continue
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3997,6 +4046,8 @@ def _sync_sessions(
                 if control.stop_reason is not None:
                     interrupted_pass = pass_name
                     break
+        except _CopyDeferred:
+            interrupted_pass = pass_name
         finally:
             parse_slot.release()
         next_first = "codex" if interrupted_pass == "claudecode" else "claudecode"
@@ -4010,11 +4061,12 @@ def _sync_sessions(
         affected_native |= backfill_affected
         queue_native_refresh(conn, backfill_affected)
 
-        _resolve_canonical_parents(conn)
+        excluded = gate.hidden | gate.refused
+        _resolve_canonical_parents(conn, excluded)
         # This run's own refreshes are proportional to the work it did, so
         # they always run: stats read right after a partial sync are current
         # for every session it touched.
-        refresh_native_usage(conn, affected_native)
+        refresh_native_usage(conn, affected_native - excluded)
 
         # Run committing batches only after all ordinary sync work and this
         # run's native refresh have succeeded. This preserves the existing
@@ -4023,7 +4075,10 @@ def _sync_sessions(
         # them early. Refreshes owed by earlier, interrupted runs drain here
         # within the budget.
         native_backlog = drain_native_refresh(
-            conn, deadline=control.deadline, should_stop=control.stop_requested
+            conn,
+            deadline=control.deadline,
+            should_stop=control.stop_requested,
+            excluded=excluded,
         )
         search_backfill = backfill_search_index(
             conn,
@@ -4077,8 +4132,13 @@ def _sync_sessions(
         set_meta(conn, "search_backfill_last_sessions", str(search_backfill.indexed))
         set_meta(conn, "search_backfill_last_bytes", str(search_backfill.indexed_bytes))
         conn.commit()
-        _collect_parse_states(conn, state_dir, control.limits)
+        _collect_parse_states(conn, state_dir, limits, gate.hidden | gate.refused)
 
+    if gate.refused:
+        print(
+            f"Kept stored data for {len(gate.refused)} session(s) with shorter or different transcripts.",
+            file=sys.stderr,
+        )
     stop_reason = control.stop_reason
     if stop_reason is None and (native_backlog or search_backfill.deferred):
         stop_reason = "wall-clock budget exhausted during end-of-run passes"

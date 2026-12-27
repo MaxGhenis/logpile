@@ -7,11 +7,13 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
+from logpile import apfs
 from logpile.backup import discover_raw_paths
 from logpile.cli import cli
 from logpile.db import init_db
@@ -266,6 +268,125 @@ def test_no_page_shows_a_hidden_session(place):
     assert after.keys() == before.keys()
     for url, (code, _, hidden) in after.items():
         assert code == (404 if hidden else 200), url
+
+
+@contextlib.contextmanager
+def unopened(paths, monkeypatch):
+    watched = {str(path) for path in paths}
+    opened = []
+    clone = apfs.clonefile
+
+    def audit(event, args):
+        if watched and event == "open" and args[0] in watched:
+            opened.append(args[0])
+
+    def cloning(src, dst):
+        if str(src) in watched:
+            opened.append(str(src))
+        return clone(src, dst)
+
+    sys.addaudithook(audit)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(apfs, "clonefile", cloning)
+            yield
+    finally:
+        watched.clear()
+    assert not opened
+
+
+def test_hidden_paths_and_descendants_stay_unopened(tmp_path, monkeypatch):
+    db = build(tmp_path)
+    close(db)
+    home = tmp_path / "home"
+    late = home / ".claude/projects/-made-up" / CLOSED / "subagents/agent-a6.jsonl"
+    late.write_text(transcript("agent-a6", SECRET))
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        pairs = conn.execute(
+            "SELECT session_id, source_path, shared_path FROM sessions"
+        )
+        watched = [p for key, *paths in pairs if key in HIDDEN for p in paths]
+        conn.execute("UPDATE sessions SET token_version = 0")
+        conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+        conn.execute("INSERT INTO native_refresh_queue VALUES (?)", (CODEX[3],))
+    # This descendant is known only by ancestry. Its copy needs both backfills.
+    next(home.rglob(f"{CODEX[3]}.jsonl")).unlink()
+    with unopened([*watched, late], monkeypatch):
+        sync_sessions(
+            shared_dir=db.parent / "shared",
+            db_path=db,
+            username="trial",
+            machine="x",
+            home=home,
+            limits=SyncLimits.unlimited(),
+        )
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert {
+            i for (i,) in conn.execute("SELECT session_id FROM sessions")
+        } == HIDDEN | SHOWN
+        assert conn.execute(
+            "SELECT session_id FROM native_refresh_queue"
+        ).fetchall() == [(CODEX[3],)]
+        assert conn.execute(
+            "SELECT last_error FROM session_search_state WHERE session_id = ?",
+            (CODEX[3],),
+        ).fetchone() == ("retry",)
+
+
+def test_unreadable_list_stops_sync_before_any_transcript(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    path = home / ".claude/projects/demo/trial.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(transcript("trial", "question"))
+    db = tmp_path / "trial.db"
+    Path(f"{db}.hidden").mkdir()
+    with unopened([path], monkeypatch), pytest.raises(HiddenListError):
+        sync_sessions(
+            shared_dir=tmp_path / "shared",
+            db_path=db,
+            username="trial",
+            machine="x",
+            home=home,
+            limits=SyncLimits.unlimited(),
+        )
+    assert not db.exists()
+    assert not Path(f"{db}.sync.lock").exists()
+
+
+def test_local_rules_precede_even_permission_repairs(tmp_path, monkeypatch):
+    from logpile.db import get_db, set_session_visibility
+
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    path = home / ".claude/projects/demo/trial.jsonl"
+    other = home / ".codex/sessions" / f"{CODEX[0]}.jsonl"
+    path.parent.mkdir(parents=True)
+    other.parent.mkdir(parents=True)
+    path.write_text(transcript("trial", "question"))
+    other.write_text(rollout(CODEX[0], "question"))
+
+    def sync():
+        sync_sessions(
+            shared_dir=shared,
+            db_path=db,
+            username="trial",
+            machine="x",
+            home=home,
+            limits=SyncLimits.unlimited(),
+        )
+
+    sync()
+    with get_db(db) as conn:
+        set_session_visibility(conn, "trial", "private", shared_dir=shared)
+        copies = [p for (p,) in conn.execute("SELECT shared_path FROM sessions")]
+    assert len(copies) == 2
+    rules = tmp_path / "rules.py"
+    rules.write_text(f"def closed(paths):\n    return set(paths) & {set(copies)!r}\n")
+    (home / ".logpile-rules").write_text(str(rules))
+    for copy in copies:
+        Path(copy).chmod(0o644)
+    with unopened([path, other, *copies], monkeypatch):
+        sync()
+    assert all(Path(p).stat().st_mode & 0o777 == 0o644 for p in copies)
 
 
 def test_nothing_is_deleted_and_a_sync_goes_on(tmp_path):

@@ -3,6 +3,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -409,6 +410,31 @@ class SyncTests(unittest.TestCase):
                     )
                 ]
             self.assertEqual(session_ids, ["zzz-valid"])
+
+    def test_visibility_and_reconciliation_keep_displaced_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            source = self._write_claude_session(home)
+            sync_sessions(shared, db, "alice", "machine", home)
+            original = source.read_bytes()
+            source.write_bytes(original.splitlines(keepends=True)[0])
+            private = _sync_module._private_archive_root(shared)
+            with get_db(db) as conn:
+                set_session_visibility(conn, "session-1", "private", shared_dir=shared)
+            self.assertIn(
+                original, [p.read_bytes() for p in private.rglob("*") if p.is_file()]
+            )
+            self.assertFalse(list(shared.rglob("*.jsonl")))
+            with get_db(db) as conn:
+                archive = Path(
+                    conn.execute("SELECT shared_path FROM sessions").fetchone()[0]
+                )
+                archive.write_bytes(b"another revision")
+                _sync_module.reconcile_session_storage(conn, shared_dir=shared)
+            kept = [p.read_bytes() for p in private.rglob("*") if p.is_file()]
+            self.assertIn(b"another revision", kept)
+            self.assertIn(original, kept)
 
     def test_manual_private_reconciles_shared_copy_even_if_file_is_unchanged(
         self,
@@ -2146,6 +2172,81 @@ class CopySessionAtomicityTests(unittest.TestCase):
         self.assertTrue(_copy_session(self.src, self.dst))
         self.assertEqual(self.dst.read_text(), self.src.read_text())
         self.assertEqual(self._tmp_leftovers(), [])
+
+    def test_direct_replacement_keeps_a_different_copy(self) -> None:
+        self.dst.write_bytes(b"earlier")
+        _copy_session(self.src, self.dst)
+        self.assertIn(b"earlier", [p.read_bytes() for p in self.dst.parent.iterdir()])
+        self.assertFalse(_sync_module._remove_shared_copy(self.dst))
+        self.assertEqual(self.dst.read_bytes(), self.src.read_bytes())
+
+    def test_kill_after_each_replacement_operation_preserves_old_bytes(self) -> None:
+        # Kill after each change to a file or its name. A normal return means
+        # the previous run already reached the last operation.
+        script = """
+import os, stat, sys
+from pathlib import Path
+from logpile import sync
+
+root, step = Path(sys.argv[1]), int(sys.argv[2])
+def watched(operation):
+    def run(*args, **kwargs):
+        global step
+        result = operation(*args, **kwargs)
+        step -= 1
+        if not step:
+            os._exit(41)
+        return result
+    return run
+
+os.replace, os.link, os.unlink = map(watched, (os.replace, os.link, os.unlink))
+os.fsync = watched(os.fsync)
+sync.tempfile.mkstemp = watched(sync.tempfile.mkstemp)
+sync.shutil.copyfileobj = watched(sync.shutil.copyfileobj)
+chmod, fchmod = os.chmod, os.fchmod
+def change_mode(path, mode, **kwargs):
+    if isinstance(path, int):
+        change = fchmod if stat.S_ISDIR(os.fstat(path).st_mode) else watched(fchmod)
+    else:
+        change = chmod if Path(path).is_dir() else watched(chmod)
+    return change(path, mode, **kwargs)
+os.chmod = os.fchmod = change_mode
+sync._clone_to_temporary_sibling = lambda *a, **kw: None
+shared = root / "shared"
+move = sync._prepare_shared_storage(
+    src=root / "source", shared_dir=shared, username="alice", source="codex",
+    project="demo", filename="test.jsonl", existing_shared_path=None,
+)
+move.commit()
+"""
+        for replacement in (b"first\nsecond\nthird\n", b"first\n"):
+            for step in range(1, 20):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    old = root / "shared/alice/codex/demo/test.jsonl"
+                    old.parent.mkdir(parents=True)
+                    old.write_bytes(b"first\nsecond\n")
+                    (root / "source").write_bytes(replacement)
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c", script, td, str(step)],
+                        env={**os.environ, "HOME": td, "TMPDIR": td},
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertTrue(
+                        any(
+                            p.read_bytes().startswith(b"first\nsecond\n")
+                            for folder in (root / "shared", root / ".shared-private")
+                            for p in folder.rglob("*")
+                            if p.is_file()
+                        )
+                    )
+                    if result.returncode == 0:
+                        self.assertGreaterEqual(step, 7)
+                        break
+                    self.assertEqual(result.returncode, 41)
+            else:
+                self.fail("replacement never finished")
 
     def test_upgrades_enospc_symlink_to_real_copy(self) -> None:
         self.dst.symlink_to(self.src)

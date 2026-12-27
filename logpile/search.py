@@ -1676,6 +1676,8 @@ class _BackfillRun:
         gate: Gate | None = None,
     ) -> None:
         self.conn = conn
+        self.refused = gate.refused if gate is not None else set()
+        self.excluded = gate.hidden | gate.refused if gate is not None else set()
         self.gate = gate if gate is not None and gate.rules.in_use else None
         self.closed: set[str] = set()
         self.shared_dir = shared_dir
@@ -1727,9 +1729,13 @@ class _BackfillRun:
         """
         if self.gate is not None:
             self.closed |= self.gate.closed_rows(
-                row for row in rows if not _state_is_current(row)
+                row
+                for row in rows
+                if row["session_id"] not in self.excluded and not _state_is_current(row)
             )
         for position, row in enumerate(rows):
+            if row["session_id"] in self.excluded:
+                continue
             if row["session_id"] in self.attempted:
                 continue
             self.scanned += 1
@@ -1781,6 +1787,17 @@ class _BackfillRun:
             set_meta(self.conn, _WAITING_CURSOR_KEY, rows[last]["session_id"])
             self.conn.commit()
 
+    def _too_short(self, row: Any, path: Path) -> bool:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return False
+        if size >= max(row["file_size"] or 0, row["indexed_transcript_offset"] or 0):
+            return False
+        self.refused.add(row["session_id"])
+        self.skipped += 1
+        return True
+
     def _index_row(self, row: Any) -> None:
         conn = self.conn
         # Python's sqlite3 does not open a transaction for SAVEPOINT, so an
@@ -1790,6 +1807,9 @@ class _BackfillRun:
         if not conn.in_transaction:
             conn.execute("BEGIN")
 
+        copy = row["reviewed_artifact_path"] if row["visibility"] == "public" else None
+        if copy and self._too_short(row, Path(copy)):
+            return
         if row["session_id"] in self.closed or not self._copy_looks_open(row):
             self.closed.add(row["session_id"])
             self._keep_without_reading(row, _CLOSED)
@@ -1826,6 +1846,8 @@ class _BackfillRun:
         failure: Exception | None = None
         for path in paths:
             try:
+                if self._too_short(row, path):
+                    return
                 indexed = _index_backfill_transcript(conn, row, path, self.gate)
             except _ClosedTranscript:
                 self.closed.add(row["session_id"])
@@ -2008,7 +2030,7 @@ def backfill_search_index(
         errors=run.errors,
         indexed_bytes=run.indexed_bytes,
         elapsed_seconds=time.monotonic() - started,
-        deferred=len(run.left - run.attempted),
+        deferred=len(run.left - run.attempted - run.excluded),
         unconfirmed=unconfirmed,
         closed=len(run.closed),
     )
