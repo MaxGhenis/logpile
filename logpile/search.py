@@ -7,12 +7,14 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Any, TextIO
 
 from .db import SEARCH_INDEX_VERSION, _ensure_column, get_meta, set_meta
+from .masking import MASK, mask
 from .parsers import (
     SearchTranscriptReadError,
     clean_search_text,
@@ -1443,6 +1445,27 @@ def _fts_tier_candidates(
         cap = min(total_matches, cap * 8)
 
 
+def _masked_excerpt(phrase: str, *columns: str | None) -> str:
+    """The excerpt that FTS5 makes, from the text without its keys.
+
+    An excerpt of the original could hold half a key, or brackets inside one, and
+    no rule would know it any more. So the whole text is masked first, and a table
+    in memory like ``session_search_fts`` cuts the excerpt from the result.
+    """
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute(
+            "CREATE VIRTUAL TABLE t USING fts5(structured_text, transcript_text, "
+            "tokenize='unicode61 remove_diacritics 2')"
+        )
+        conn.execute("INSERT INTO t VALUES (?, ?)", [mask(c or "") for c in columns])
+        row = conn.execute(
+            "SELECT snippet(t, -1, '[', ']', ' … ', 28) FROM t WHERE t MATCH ?",
+            (phrase,),
+        ).fetchone()
+    # What was searched for can itself be a key.
+    return row[0] if row else MASK
+
+
 def search_sessions(
     conn: sqlite3.Connection,
     query: str,
@@ -1533,9 +1556,8 @@ def search_sessions(
                 f"""
                 SELECT
                     session_search_fts.rowid AS document_id,
-                    snippet(
-                        session_search_fts, -1, '[', ']', ' … ', 28
-                    ) AS excerpt
+                    d.structured_text,
+                    d.transcript_text
                 FROM session_search_fts
                 JOIN session_search_documents AS d
                   ON d.id = session_search_fts.rowid
@@ -1555,7 +1577,9 @@ def search_sessions(
                 ),
             ).fetchall()
             for row in excerpt_rows:
-                excerpts[row["document_id"]] = row["excerpt"]
+                excerpts[row["document_id"]] = _masked_excerpt(
+                    phrase, row["structured_text"], row["transcript_text"]
+                )
     except sqlite3.OperationalError as exc:
         if "session_search" in str(exc).lower() or "fts5" in str(exc).lower():
             raise SearchIndexUnavailable(
@@ -1578,8 +1602,8 @@ def search_sessions(
                     row["field_label"].replace("_", " "),
                 ),
                 "excerpt": (excerpts.get(order_key[2]) or "").strip(),
-                "repo_name": row["repo_name"],
-                "project": row["project"],
+                "repo_name": mask(row["repo_name"]),
+                "project": mask(row["project"]),
                 # bm25 statistics span the whole mixed-visibility corpus, so
                 # numeric scores are a side channel on private data; public
                 # mode never exposes them.

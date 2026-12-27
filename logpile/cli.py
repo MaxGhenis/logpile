@@ -5,6 +5,7 @@ import json
 import math
 import os
 import socket
+import sys
 from contextlib import closing
 from datetime import UTC
 from pathlib import Path
@@ -163,6 +164,7 @@ def _local_raw_search(
     public_mode: bool = False,
 ) -> list[dict]:
     """Legacy raw JSONL grep retained only for explicit forensic use."""
+    from .masking import mask
 
     conn = _open_to_show(db_path)
     pattern = f"%{query}%"
@@ -214,7 +216,7 @@ def _local_raw_search(
                 "relative_path": row["shared_path"] or row["source_path"],
                 "event_index": None,
                 "role": "metadata",
-                "excerpt": _excerpt(text, query),
+                "excerpt": _excerpt(mask(text), query),
             }
         )
         seen.add(row["session_id"])
@@ -258,7 +260,7 @@ def _local_raw_search(
                                 "relative_path": str(path),
                                 "event_index": line_number,
                                 "role": "raw",
-                                "excerpt": _excerpt(line, query),
+                                "excerpt": _excerpt(mask(line), query),
                             }
                         )
                         seen.add(row["session_id"])
@@ -449,7 +451,13 @@ def status_command(backend, db, db_url, json_output):
     "--json", "json_output", is_flag=True, help="Emit structured JSON output."
 )
 def search_command(query, backend, db, db_url, limit, public_mode, raw, json_output):
-    """Search extracted session prose (or raw records with --raw)."""
+    """Search extracted session prose (or raw records with --raw).
+
+    Keys and passwords that Logpile recognizes are shown as [MASKED]. That a
+    search finds something still says that the text is there.
+    """
+    from .masking import mask_values
+
     db_path = Path(db)
     db_url = _cloud_db_url(db_url)
     try:
@@ -465,7 +473,7 @@ def search_command(query, backend, db, db_url, limit, public_mode, raw, json_out
                 from .hidden import refuse_beside_list
 
                 refuse_beside_list(db_path, DEFAULT_DB)
-                rows = SupabaseArchive(db_url).search(query, limit=limit)
+                rows = mask_values(SupabaseArchive(db_url).search(query, limit=limit))
             else:
                 rows = _local_raw_search(
                     db_path,
@@ -529,6 +537,12 @@ def search_command(query, backend, db, db_url, limit, public_mode, raw, json_out
         click.echo("")
 
 
+def _cut_result(turn: dict) -> dict:
+    if turn.get("type") == "tool_result":
+        return {**turn, "content": turn["content"][:5000]}
+    return turn
+
+
 def _print_turn(turn: dict, *, index: int) -> None:
     timestamp = turn.get("timestamp") or ""
     kind = turn.get("type") or "record"
@@ -552,6 +566,28 @@ def _print_turn(turn: dict, *, index: int) -> None:
         content = turn.get("content") or turn.get("text") or ""
         click.echo(str(content).strip())
     click.echo("")
+
+
+@cli.command(name="mask")
+def mask_command():
+    """Copy piped text and replace the keys and passwords in it.
+
+    \b
+    rg PATTERN FILE | logpile mask
+
+    Use it before you read a raw session log yourself. It knows the usual shapes
+    of keys, and what follows words like "password" or "api_key". It misses keys
+    without a typical shape in the middle of text (Attio's and Cloudflare's older
+    ones, say), passwords made of plain words, and a key whose beginning was cut
+    off. Nothing is printed until all of the text has arrived.
+    """
+    from .masking import MaskingError, mask
+
+    try:
+        text = sys.stdin.buffer.read().decode("utf-8", "replace")
+        click.echo(mask(text), nl=False)
+    except MaskingError as exc:
+        raise click.ClickException(str(exc)) from None
 
 
 @cli.command(name="show")
@@ -584,7 +620,12 @@ def _print_turn(turn: dict, *, index: int) -> None:
     "--json", "json_output", is_flag=True, help="Emit structured JSON output."
 )
 def show_command(session_id, backend, db, db_url, limit, json_output):
-    """Show a session transcript from local files or cloud-indexed raw chunks."""
+    """Show a session transcript from local files or cloud-indexed raw chunks.
+
+    Keys and passwords that Logpile recognizes are shown as [MASKED].
+    """
+    from .masking import mask_values
+
     db_path = Path(db)
     db_url = _cloud_db_url(db_url)
     try:
@@ -594,7 +635,9 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
             from .hidden import refuse_beside_list
 
             refuse_beside_list(db_path, DEFAULT_DB)
-            chunks = SupabaseArchive(db_url).session_chunks(session_id, limit=limit)
+            chunks = mask_values(
+                SupabaseArchive(db_url).session_chunks(session_id, limit=limit)
+            )
             if not chunks:
                 raise click.ClickException(
                     f"No cloud chunks found for session '{session_id}'."
@@ -655,10 +698,12 @@ def show_command(session_id, backend, db, db_url, limit, json_output):
                 f"Local transcript file is missing for session '{row['session_id']}'."
             )
         turns = (
-            render_codex_transcript(path)
+            render_codex_transcript(path, max_result_chars=None)
             if row["source"] == "codex"
-            else render_claudecode_transcript(path)
+            else render_claudecode_transcript(path, max_result_chars=None)
         )[:limit]
+        # Masked first and cut afterwards, or half a key could stay.
+        turns = [_cut_result(turn) for turn in mask_values(turns)]
         payload = {
             "backend": "local",
             "session_id": row["session_id"],
@@ -1009,7 +1054,6 @@ def serve(shared, db, host, port, public, unsafe_network, dev, flask):
     import shutil
     import signal
     import subprocess
-    import sys
 
     # Source-only web tree, validated before any database or runtime checks.
     web_dir = source_root / "web"
