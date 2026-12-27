@@ -704,8 +704,9 @@ as `search` prints it. The name of a folder works too, such as a workflow run's.
 Everything below the name that the index can trace to it is hidden too: what lies
 in its folder, and sub-agents and Codex forks at any depth, also those that a
 later sync brings in. These need a line of their own: a branch or a resumed copy
-that Claude Code makes of the session, and what lies below a session that isn't
-indexed itself. To change the list, write a new file and move it
+that Claude Code makes of the session, what a listed Claude sub-agent or an agent
+of a listed workflow run starts itself, and what lies below a session that isn't
+indexed. To change the list, write a new file and move it
 over the old one, so that nobody reads half of it.
 
 - `search` (also `--raw`), `show`, `status`, the publish commands and both web

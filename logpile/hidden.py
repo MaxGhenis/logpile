@@ -8,7 +8,8 @@ session's id or of a folder's name (a workflow run, say)::
 A name hides its session, all that lies in a folder of that name, and every
 session below it that the index can trace to it: sub-agents and Codex forks at
 any depth. A copy that Claude Code makes of a session (a branch, say) doesn't
-name its original there, so it needs a line of its own. The list holds hashes so
+name its original there, and a Claude sub-agent names only its root session, not
+the sub-agent that started it; both need a line of their own. The list holds hashes so
 that it doesn't point to what it hides. Nothing is deleted.
 
 Every connection that shows sessions calls ``hide``. It puts filtered views in
