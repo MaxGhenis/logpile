@@ -47,12 +47,12 @@ _WORD = re.compile(
 )
 # In code: accessToken, with humps of three letters or more, but not aQxZrTyU.
 _CAMEL = re.compile(
-    r"[A-Z]?[a-z]{2,20}(?:[A-Z][a-z]{2,20}|[A-Z]{2,5}\b)+[0-9]{0,2}|[A-Z]{2,5}[a-z]{3,20}"
+    r"[A-Z]?[a-z]{1,20}(?:[A-Z][a-z]{2,20}|[A-Z]{2,5}\b)+[0-9]{0,2}|[A-Z]{2,5}[a-z]{3,20}"
 )
 _HEX = re.compile(r"[0-9a-f]{4,64}|[0-9]{2}T[0-9]{2}")
 _SEPARATORS = re.compile(r"[^A-Za-z0-9]+")
 _NUMBER = re.compile(
-    r"[-+]?[0-9][0-9_.,]*(?:[eE][-+]?[0-9]+)?|true|false|null|None"
+    r"[-+]?[0-9][0-9_.,]*(?:[eE][-+]?[0-9]+)?[kKMGTB%]{0,3}|true|false|null|None"
     r"|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9:.]+(?:Z|[-+][0-9:]+)?)?"
 )
 
@@ -79,10 +79,10 @@ _PREFIXED = re.compile(
     r"|hf_(?:oauth_)?|api_org_|sb_secret_|sbp_|cf(?:at|ut|k|oat)_|xox[a-z]-|xapp-"
     r"|AKIA|ASIA|AIza|ya29\.|GOCSPX-|npm_|pypi-|ntn_|lin_api_|gsk_|xai-|pplx-|SG\."
     r"|do[por]_v1_|shp(?:at|ca|pa|ss)_|dapi(?=[0-9a-f])|sntry[su]_|lsv2_(?:pt|sk)_"
-    r"|napi_|(?:fc|key)-(?=[0-9a-f]{12})|pat(?=[A-Za-z0-9]{14}\.)|(?=eyJ)"
+    r"|napi_|npg_|a[ks]-(?=[A-Za-z0-9]{20})|SK(?=[0-9a-f]{32})|sq0(?:atp|csp)-|EAAA|(?:fc|key)-(?=[0-9a-f]{12})|pat(?=[A-Za-z0-9]{14}\.)|(?=eyJ)"
     r"|(?=[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27}))"
     # Telegram; its address has "bot" right in front.
-    r"|(?<![0-9])[0-9]{8,10}:(?=AA)"
+    r"|(?<![0-9])[0-9]{8,10}(?::|%3[Aa])(?=AA)"
     r"|\bhooks\.slack\.com/services/(?:[A-Z0-9]+/){0,2}"
     r"|\bdiscord(?:app)?\.com/api/webhooks/[0-9]+/)"
     rf"(?P<body>(?:{_BODY})?)"
@@ -90,22 +90,27 @@ _PREFIXED = re.compile(
 # A narrow window or an editor wraps a key; the search index makes a space of that.
 # In front of the next line may stand a line number or the sign of a quote or diff.
 _WRAPPED = re.compile(
-    r"(?:(?:[ \t]*[\\|]?[ \t]*\r?\n[ \t]*){1,2}"
-    r"(?:[>|+#*-][ \t]*|[0-9]{1,6}(?:→|\t|[:|][ \t]?|[ \t]+))?|[ \t]{1,4})"
+    r"(?:(?:[ \t]*[\\|│┃]?[ \t]*\r?\n[ \t]*){1,2}"
+    r"(?:[>|│┃+#*-][ \t]*|[0-9]{1,6}(?:→|\t|[:|][ \t]?|[ \t]+))?|[ \t]{1,4})"
     rf"(?P<body>{_BODY})"
 )
 
 
 def _prefixed(text: str) -> Iterator[Range]:
+    done = 0
     for match in _PREFIXED.finditer(text):
-        body, end = match["body"], match.end()
+        if match.start() < done:
+            continue  # Part of the last one, whose lines it would follow again.
+        body, end = [match["body"]], match.end()
         # The next line may just as well be ordinary text.
         while (more := _WRAPPED.match(text, end)) and not _plain(
             more["body"], code=False
         ):
-            body, end = body + more["body"], more.end()
-        if len(body) >= 8 and (
-            re.search(r"[A-Za-z0-9]{20}", body) or not _plain(body, code=False)
+            body.append(more["body"])
+            end = done = more.end()
+        key = "".join(body)
+        if len(key) >= 8 and (
+            re.search(r"[A-Za-z0-9]{20}", key) or not _plain(key, code=False)
         ):
             yield match.start(), end
 
@@ -115,10 +120,15 @@ def _prefixed(text: str) -> Iterator[Range]:
 _KEY_BEGINS = re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY(?: BLOCK)?-----")
 _KEY_ENDS = re.compile(r"-----END [A-Z0-9 ]{0,64}(?:-----)?")
 _KEY_LENGTH = 64 * 1024
-_ROW_START = r"\s*(?:[>|+#*-][ \t]*|[0-9]{1,6}(?:→|\t|[:|][ \t]?|[ \t]+))?"
+_ROW_START = (
+    r"\s*(?:[\w./-]{1,200}:[0-9]{1,6}[:-])?"
+    r"(?:[>|│┃+#*\"'-][ \t]*|[0-9]{1,6}(?:→|\t|[:|][ \t]?|[ \t]+))?"
+)
+_ROW_END = r"(?:\\n)?[ \t]*[|│┃\"',]{0,2}"
+_KEY_HEADER = rf"(?:{_ROW_START}[A-Za-z-]{{1,40}}: [^\n]{{0,200}}(?=\n)){{0,8}}"
+_KEY_ROW = rf"{_ROW_START}[A-Za-z0-9+/]{{12,}}={{0,2}}{_ROW_END}"
 _KEY_ROWS = re.compile(
-    rf"(?:{_ROW_START}[A-Za-z-]{{1,40}}: [^\n]{{0,200}}(?=\n)){{0,8}}"
-    rf"(?:{_ROW_START}[A-Za-z0-9+/]{{16,}}={{0,2}})*(?:\s*[A-Za-z0-9+/]+={{0,2}}\s*\Z)?"
+    rf"{_ROW_END}{_KEY_HEADER}(?P<rows>(?:{_KEY_ROW})+(?:\s*[A-Za-z0-9+/]+={{0,2}}\s*\Z)?)"
 )
 
 
@@ -127,16 +137,19 @@ def _private_keys(text: str) -> Iterator[Range]:
     for match in _KEY_BEGINS.finditer(text):
         if match.start() < done:
             continue
-        end = _KEY_ENDS.search(text, match.end(), match.end() + _KEY_LENGTH)
-        # Without its end, the rows that still look like one.
         rows = _KEY_ROWS.match(text, match.end())
+        # A mere mention has no rows. Without its end, the rows are what is left.
+        end = rows and _KEY_ENDS.search(text, rows.end(), match.end() + _KEY_LENGTH)
         done = end.end() if end else rows.end() if rows else match.end()
         yield match.start(), done
 
 
 # --- What stands next to a telling word ---
 
-_PASSWORD = r"passw(?:or)?ds?|passphrases?|passcodes?|pwd|(?<![A-Za-z])pass(?![A-Za-z])"
+_PASSWORD = (
+    r"passw(?:or)?ds?|passphrases?|passcodes?|pwd|(?<=[_-])pass(?![A-Za-z])"
+    r"|(?<![A-Za-z])pass(?=[\"']?=)"
+)
 _SECRET_WORD = (
     rf"(?:{_PASSWORD}|tokens?|secrets?|credentials?|webhook[ _-]?url|authorization|cookies?|(?<![A-Za-z])auth(?![A-Za-z])"
     r"|(?:api|access|private|secret|auth|account|service|signing|encryption|app)"
@@ -152,7 +165,9 @@ _NAME = (
     rf"(?P<name>{_SECRET_WORD}[0-9]{{0,3}}(?![A-Za-z])"
     rf"(?:[_-](?!{_NOT_A_SECRET}(?![A-Za-z0-9]))[A-Za-z0-9]{{1,32}}){{0,3}})"
 )
-_SECRET_NAME = re.compile(rf"(?i)[\w .:/-]{{0,80}}?{_NAME}")
+_SECRET_NAME = re.compile(rf"(?i)[\w .:/-]{{0,80}}?{_NAME}|pass")
+# In a list: an option, or the name alone.
+_LIST_NAME = re.compile(rf"(?i)[\w.-]{{0,80}}?{_NAME}:?|pass")
 _QUOTED = r"(?P<quote>[\"'`])(?P<quoted>(?:(?!(?P=quote))[^\\\n]|\\.){1,8192}+)"
 _ASSIGNED = re.compile(
     rf"(?i){_NAME}[\"'`*]{{0,3}}\]?(?:[ \t]{{0,8}}\[[^\]\n]{{0,40}}\])?"
@@ -175,13 +190,13 @@ _PAIRS = (
     ),
     # .pgpass: host:port:database:user:password
     re.compile(
-        r"(?m)^[ \t]*[\w.*-]{1,128}:(?:[0-9]{2,5}|\*):[^:\s]{1,64}:[^:\s]{1,64}(?P<name>:)"
+        r"(?m)^[ \t]*(?=[^\s:]*[A-Za-z*])(?![0-9-]+T)[\w.*-]{1,128}:(?:[0-9]{2,5}|\*):[^:\s]{1,64}:[^:\s]{1,64}(?P<name>:)"
         r"(?P<bare>\S{4,}+)[ \t]*$"
     ),
     # `API_KEY` / token `...` / password for me: ... / the password is ...
     re.compile(
         rf"(?i){_NAME}[`*]{{0,3}}\s(?:`(?P<quoted>[^`\n]{{4,4096}})`"
-        r"|(?:for [^\s:]{1,64}:|is|was|to)\s{1,8}[\"'`]?(?P<bare>[^\s\"'`]{6,}+))"
+        r"|(?:for [^\s:]{1,64}:|(?P<later>is|was))\s{1,8}[\"'`]?(?P<bare>[^\s\"'`]{6,}+))"
     ),
     # <key>Password</key><string>...</string> and key="ApiKey" value="..."
     re.compile(
@@ -229,24 +244,41 @@ _OPTIONS = (
         r"[\"']?[^\s:\"']{0,128}:(?P<bare>[^\s\"']{3,}+)"
     ),
 )
-_COMMAND_PASSWORD = frozenset({":", "p", "P", "w", "k", "u", "user", "a"})
+_COMMAND_PASSWORD = frozenset({"p", "P", "w", "k", "u", "user", "a"})
+# Whole values that only stand for a secret, and the beginnings of such in code.
 _PLACEHOLDER = re.compile(
-    r"\$|<|\{\{?[A-Za-z_]|%[A-Za-z_(]|\[MASKED|\*{3}|\.{3}|[xX]{4,}\Z|[A-Z][A-Z_]*\Z"
-    r"|(?i:your[ _-])"
+    r"\$\{?[A-Za-z_]\w*\}?|\$[({].*|\{\{.*|\{[A-Za-z_][\w.]*\}?|%[A-Za-z_]\w*%|%\(\w+\)s|%s"
+    r"|:[a-z_]+|<[A-Za-z][\w -]*>?|\[MASKED\]?.*|\*{3,}|\.{3,}|[xX]{4,}|[A-Z][A-Z_]*"
+    r"|(?i:none|null|undefined|true|false|string|str|text|bool|required|optional)"
+    r"|(?i:your[ _-].*)|https?://.*",
+    re.DOTALL,
 )
-_CALL = re.compile(r"[A-Za-z_][\w.]*[(\[]")
+_OPENS = re.compile(r"\$[({]|\{\{|\[MASKED|https?://")
+_CODE = re.compile(r"[A-Za-z_][\w]*[.(\[]")
 
 
-def _secret(name: str, value: str, *, near: bool = True) -> bool:
-    """Is this value a secret, next to this telling name?"""
-    value = value.strip()
-    if len(value) < 4 or _PLACEHOLDER.match(value) or _CALL.match(value):
+def _secret(name: str, value: str, *, near: bool = True, code: bool = False) -> bool:
+    """Is this value a secret, next to this telling name?
+
+    ``near``: right beside it, where a password may be any word. ``code``: without
+    quotes, where it may be a variable or a call.
+    """
+    value = value.strip().rstrip(";,")
+    if len(value) < 4:
         return False
-    password = name in _COMMAND_PASSWORD or _IS_PASSWORD.search(name)
-    if password and near:
-        # Any word may be a password, but config.password is code.
-        return not ("." in value and _plain(value))
-    return not (_NUMBER.fullmatch(value) or _plain(value))
+    plain = _plain(value)
+    if _PLACEHOLDER.fullmatch(value) and (plain or _OPENS.match(value)):
+        return False
+    if near and (name in _COMMAND_PASSWORD or _IS_PASSWORD.search(name)):
+        # password=password and config.password are code.
+        return not (
+            plain and (_IS_PASSWORD.search(value) or (code and _CODE.match(value)))
+        )
+    return not (plain or _NUMBER.fullmatch(value))
+
+
+# A quote that closes, in JSON, and not one that opens.
+_AFTER_QUOTE = re.compile(r"[,:]\s*[\"'{\[]|[,:]\s|[}\]](?:[,}\]\s]|\Z)|\s")
 
 
 def _next_to_words(text: str) -> Iterator[Range]:
@@ -254,8 +286,7 @@ def _next_to_words(text: str) -> Iterator[Range]:
         for match in regex.finditer(text):
             groups = match.groupdict()
             if quoted := groups.get("quoted"):
-                # A closing quote, not an opening one.
-                if quoted[0] not in ",:}] \t" and _secret(match["name"], quoted):
+                if not _AFTER_QUOTE.match(quoted) and _secret(match["name"], quoted):
                     yield match.span("quoted")
                 continue
             start, end = match.span("bare")
@@ -263,14 +294,12 @@ def _next_to_words(text: str) -> Iterator[Range]:
                 end -= 1
             gap = groups.get("gap") or ""
             value = text[start:end]
-            in_json = text[match.end("name") : match.end("name") + 1] in "\"'"
+            in_json = text[match.end("name") : match.end("name") + 1] in ('"', "'")
             if in_json and _NUMBER.fullmatch(value):
                 continue
-            if not _secret(
-                match["name"],
-                value,
-                near=(gap.strip(" \t") and "\n" not in gap) or not gap,
-            ):
+            beside = not gap or (bool(gap.strip(" \t")) and "\n" not in gap)
+            beside = beside and not groups.get("later")
+            if not _secret(match["name"], value, near=beside, code=True):
                 continue
             # The rest of a long key may stand alone in the next line.
             while (
@@ -316,9 +345,11 @@ _SECRET_RULES = tuple(
 _NEXT_TO_WORDS = (_CREDENTIAL_ASSIGNMENT_RULE, _REGISTRY_ASSIGNMENT_RULE, _BEARER_RULE)
 # Ids that open nothing, and documents' ids in addresses.
 _KNOWN_ID = re.compile(
-    r"(?:dpl|prj|team|chatcmpl|cmpl|msg|toolu|call|resp|req|run|file|asst|thread|rs|fc)"
-    r"[_-]"
+    r"(?:dpl|prj|team|chatcmpl|cmpl|msg|toolu|call|resp|req|run|file|asst|thread|rs|fc|session)"
+    r"[_-]|sha[0-9]{3}-"
 )
+# "integrity": "sha512-..." and go.sum's h1:
+_CHECKSUM = re.compile(r"(?:\bsha[0-9]{3}-|\bh1:)[A-Za-z0-9+/=]*\Z")
 _REST_OF_KEY = re.compile(r"[A-Za-z0-9_+/=.-]*+")
 
 
@@ -335,6 +366,7 @@ def _found(text: str) -> Iterator[Range]:
                 _plain(value, hexadecimal=True)
                 or _KNOWN_ID.match(value)
                 or text.endswith(("/d/", "/folders/"), 0, start)
+                or _CHECKSUM.search(text, max(0, start - 128), start)
             ):
                 continue
             # The publish rules stop at a length; the rest is still the key.
@@ -347,8 +379,13 @@ def _found(text: str) -> Iterator[Range]:
     yield from _next_to_words(text)
 
 
+# What a terminal takes as colour, cursor or title, with ESC itself or written out.
+_TERMINAL = (
+    r"(?:\[[0-?]{0,32}[ -/]{0,4}[@-~]|[()][A-Z0-9]|[=>78]"
+    r"|\][^\x07\x1b\\]{0,500}(?:\x07|\x1b\\|\\{1,4}(?:u0007|x07|a)))"
+)
 _ESCAPE = re.compile(
-    r"\x1b\[[0-9;]*[A-Za-z]|\\+(?:(?:u001[bB]|x1[bB]|033|e)\[[0-9;]*[A-Za-z]"
+    rf"\x1b{_TERMINAL}|\\+(?:(?:u001[bB]|x1[bB]|033|e){_TERMINAL}"
     r"|u(?P<code>[0-9A-Fa-f]{4})|(?P<one>.)|\Z)",
     re.DOTALL,
 )
@@ -439,33 +476,56 @@ def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return found
 
 
+def _finite(text: str) -> float:
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError  # It would be written as Infinity, which isn't JSON.
+    return value
+
+
 def _as_json(text: str) -> str | None:
     """JSON with its values masked, or None if this isn't JSON."""
-    inner = text.strip()
+    inner = text.strip("\ufeff \t\r\n")
     if inner[:1] + inner[-1:] not in ("{}", "[]", '""'):
         return None
     try:
-        before = json.loads(inner, object_pairs_hook=_once)
+        before = json.loads(inner, object_pairs_hook=_once, parse_float=_finite)
         after = _mask_values(before)
     except (ValueError, RecursionError):
         return None  # Not JSON, or nested too deeply: masked as text.
     if after == before:
         return text
-    start = text.index(inner)
     put = json.dumps(after, ensure_ascii=inner.isascii())
+    if not put.isascii() and any("\ud800" <= sign <= "\udfff" for sign in put):
+        put = json.dumps(after)  # Half an emoji can only be written escaped.
+    start = text.index(inner)
     return text[:start] + put + text[start + len(inner) :]
+
+
+_LINES = re.compile(r"[^\n]*\n|[^\n]+")
+# rg and grep put the file and the line in front.
+_IN_FRONT = re.compile(r"[^{\[\"\s]{1,1024}:[ \t]*(?=[{\[])")
+
+
+def _json_line(line: str) -> str | None:
+    if (done := _as_json(line)) is not None:
+        return done
+    front = _IN_FRONT.match(line)
+    if front is None or (done := _as_json(line[front.end() :])) is None:
+        return None
+    return _replace(front[0], _ranges(front[0])) + done
 
 
 def _mask(text: str) -> str:
     if (whole := _as_json(text)) is not None:
         return whole
-    if "\n" not in text or not ("{" in text or "[" in text):
+    if not ("{" in text or "[" in text):
         return _replace(text, _ranges(text))
     # JSON lines one by one; what lies between them together, for wrapped keys.
     pieces: list[str] = []
     between: list[str] = []
-    for line in text.splitlines(keepends=True):
-        if (done := _as_json(line)) is None:
+    for line in _LINES.findall(text):
+        if (done := _json_line(line)) is None:
             between.append(line)
             continue
         rest = "".join(between)
@@ -475,14 +535,24 @@ def _mask(text: str) -> str:
     return "".join([*pieces, _replace(rest, _ranges(rest))])
 
 
-def _under_name(name: str, value: Any) -> Any:
+def _under_name(name: str, value: Any, *, near: bool = True) -> Any:
     """What stands under a telling name, at any depth."""
     if isinstance(value, str):
-        return MASK if _secret(name, value) else _mask(value)
+        # A description of a password isn't one.
+        if not near and " " in value.strip():
+            return _mask(value)
+        return MASK if _secret(name, value, near=near) else _mask(value)
     if isinstance(value, dict):
-        return _named({key: _under_name(name, item) for key, item in value.items()})
+        return _named(
+            {
+                key: _under_name(
+                    key if _telling(key) else name, item, near=_telling(key)
+                )
+                for key, item in value.items()
+            }
+        )
     if isinstance(value, list | tuple):
-        return [_under_name(name, item) for item in value]
+        return [_under_name(name, item, near=near) for item in value]
     return value
 
 
@@ -493,9 +563,9 @@ def _telling(name: Any) -> bool:
 def _named(values: dict[Any, Any]) -> dict[Any, Any]:
     """The same object with masked names, each still its own."""
     result: dict[Any, Any] = {}
+    number = 1
     for key, item in values.items():
         name = shown = _mask(key) if isinstance(key, str) else key
-        number = 1
         while name in result:
             number += 1
             name = f"{shown} {number}"
@@ -529,8 +599,14 @@ def _mask_list(values: list[Any]) -> list[Any]:
     """In an argument list, an option and its value stand in different entries."""
     masked = [_mask_values(value) for value in values]
     for index, name in enumerate(values[:-1]):
-        if _telling(name) and isinstance(values[index + 1], str):
-            masked[index + 1] = _under_name(name, values[index + 1])
+        after = values[index + 1]
+        if (
+            isinstance(name, str)
+            and isinstance(after, str)
+            and _LIST_NAME.fullmatch(name)
+            and _secret(name, after, near=name.startswith("-"))
+        ):
+            masked[index + 1] = MASK
     if len(values) < 2 or not any(
         isinstance(value, str) and value.startswith("-") for value in values
     ):

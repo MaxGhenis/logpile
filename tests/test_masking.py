@@ -208,6 +208,20 @@ def test_a_private_key_with_and_without_its_end():
         "chatcmpl-Abc1dEf2gHi3jKl4mNo5pQr6sTu7vW",
         "The token is authentication-related. The password is misunderstanding.",
         "token_file=../../../../../../../../src/TokenHandler.ts",
+        "test\tpass\t2m10s\thttps://github.com/o/r/actions/runs/123/job/456",
+        "| pass | 12/14 tests | and pass: 1243 tests",
+        "connect(user=user, password=password); password=None; password: string,",
+        "SELECT x FROM t WHERE password = :password",
+        "The password is stored in the keychain; it was changed yesterday, too",
+        "The password was changed yesterday. Use the password to unlock it",
+        "2026-12-26T10:30:45:INFO:started",
+        "00:11:22:33:44:55",
+        "app.py:12:34:foo:bar_baz",
+        "Token: https://example.org/a1b2c3/x",
+        "total tokens | 156.2M",
+        "2026-12-26-MeetingNotes-Quarterly-Review-v2.pdf",
+        "-Users-someone-Documents-GitHub-MyApp",
+        "It begins with -----BEGIN CERTIFICATE----- or so",
         "from huggingface_hub import hf_hub_download, hf_token_check",
         "https://localhost:8080/some/page?email=me@example.org",
         "cache_tokens = creation_5m_tokens, input_tokens=cache_creation_1h",
@@ -223,6 +237,62 @@ def test_a_private_key_with_and_without_its_end():
 )
 def test_ordinary_text_stays(text):
     assert mask(text) == text
+
+
+def test_an_odd_sign_in_a_password_changes_nothing():
+    for sign in "!#$%()*+,-./:;=?@[]^_{}~":
+        for at in range(18):
+            secret = SECRET[:at] + sign + SECRET[at + 1 :]
+            for shown in (
+                json.dumps(mask_values({"password": secret})),
+                mask(json.dumps({"password": secret})),
+                mask(f"DB_PASSWORD='{secret}'"),
+            ):
+                assert not pieces_left(secret, shown), secret
+            if sign not in ";":
+                assert not pieces_left(secret, mask(f"DB_PASSWORD={secret}")), secret
+
+
+def test_signs_for_the_terminal_in_front_of_a_key():
+    for kind, key in KEYS:
+        for sign in ("\x1b(B\x1b[m", "\x1b[?25h", "\x1b]0;title\x07", "\x1b[1;32m"):
+            for text in (sign + key, json.dumps(sign + key), repr(sign + key)):
+                assert not pieces_left(key, mask(f"x {text} y")), (kind, sign)
+
+
+def test_structures_without_secrets_stay():
+    for structure in (
+        {"required": ["password", "username", "email"]},
+        {"todos": ["Change the password", "Update the docs"]},
+        {"password": {"type": "string", "description": "Hashed with SHA256, 2x."}},
+        {"pass": "true", "results": {"pass": "12 of 14"}},
+        ["pass", "failed"],
+        {"tokens": [{"text": "use", "type": "ident"}]},
+    ):
+        assert mask_values(structure) == structure
+
+
+def test_a_mention_of_a_private_key_is_no_key():
+    begins, ends = (
+        "-----BEGIN RSA PRIVATE" + " KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+    )
+    text = f"It looks for {begins} first.\n" + "ordinary words\n" * 40 + ends
+    assert mask(text).count("ordinary words") == 40
+
+
+def test_json_with_odd_contents():
+    for line in (
+        '{"password": "%s", "n": 1e999}',
+        '{"password": "%s", "e": "é \\ud83d x"}',
+        '{"passwords": ["%s"], "e": "a\u2028b"}',
+        '\ufeff{"passwords": ["%s"]}',
+        'folder/x.jsonl:12:{"passwords": ["%s"]}',
+    ):
+        shown = CliRunner().invoke(cli, ["mask"], input=(line % SECRET).encode())
+        assert shown.exit_code == 0 and MASK in shown.output
+        assert not pieces_left(SECRET, shown.output)
+        json.loads(shown.output[shown.output.index("{") :])
 
 
 def test_nothing_takes_forever():
@@ -241,6 +311,9 @@ def test_nothing_takes_forever():
         "\\" * 100000,
         "[" * 20000 + "]" * 20000,
         "password" + " " * 100000,
+        "eyJ-a " * 20000,
+        f"{KEYS[0][1]}\n" * 3000,
+        json.dumps({f"{KEYS[0][1]}{n}": 1 for n in range(8000)}),
     ):
         mask(text)
     assert time.process_time() - start < 20
@@ -370,7 +443,7 @@ def sessions(tmp_path, monkeypatch):
                     "type": "tool_result",
                     "tool_use_id": "t1",
                     # The cut after 5000 characters falls between password and @.
-                    "content": f"otter {LONG} ".ljust(4960, "y")
+                    "content": f"otter {LONG} ".ljust(4965, "y")
                     + f" postgresql://me:{SECRET}@db.example.org",
                 }
             ],
@@ -417,6 +490,49 @@ def test_the_commands_show_no_key(sessions):
     # The index drops very long words by itself, but not a password.
     shown = run(sessions, "search", "lemur").output
     assert sid in shown and f"giraffe password: {MASK} [lemur]" in shown
+
+
+def test_what_comes_from_the_cloud_is_masked(sessions, monkeypatch):
+    from logpile import backup
+
+    class Cloud:
+        def __init__(self, url):
+            pass
+
+        def search(self, query, limit):
+            return [{"session_id": "s", "excerpt": f"walrus {LONG}", "event_index": 1}]
+
+        def session_chunks(self, session_id, limit):
+            return [{"session_id": "s", "content": f"walrus {LONG}", "role": "user"}]
+
+    monkeypatch.setattr(backup, "SupabaseArchive", Cloud)
+    for words in (("search", "--raw", "walrus"), ("show", "s")):
+        for form in ((), ("--json",)):
+            shown = CliRunner().invoke(
+                cli,
+                [*words, *form, "--backend", "cloud", "--db-url", "x"]
+                + ["--db", str(sessions[1])],
+            )
+            assert shown.exit_code == 0 and f"walrus {MASK}" in shown.output
+            assert not pieces_left(LONG, shown.output)
+
+
+def test_random_text_without_a_known_beginning():
+    for seed in range(30):
+        key = made_up("", 40, ALNUM + "_", seed)
+        assert not pieces_left(key, mask(f"it is {key} here"))
+
+
+def test_a_repository_called_like_a_key_is_masked(sessions):
+    import sqlite3
+
+    key = KEYS[0][1]
+    with sqlite3.connect(sessions[1]) as conn:
+        conn.execute("UPDATE sessions SET repo_name = ?, project = ?", (key, key))
+    for form in ((), ("--json",)):
+        shown = run(sessions, "search", "penguin", *form)
+        assert shown.exit_code == 0 and MASK in shown.output
+        assert not pieces_left(key, shown.output)
 
 
 def test_a_search_for_a_key_doesnt_print_it(sessions):
