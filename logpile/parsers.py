@@ -3151,7 +3151,9 @@ def file_hash(path: Path) -> str:
     return h.hexdigest()
 
 
-def render_claudecode_transcript(path: Path | TextIO) -> list:
+def render_claudecode_transcript(
+    path: Path | TextIO, *, max_result_chars: int | None = 5000
+) -> list:
     """Return list of turn dicts for transcript display."""
     turns = []
     seen_msg_ids = set()
@@ -3185,7 +3187,7 @@ def render_claudecode_transcript(path: Path | TextIO) -> list:
                             {
                                 "type": "tool_result",
                                 "tool_use_id": block.get("tool_use_id", ""),
-                                "content": str(result_content)[:5000],
+                                "content": str(result_content)[:max_result_chars],
                                 "is_error": block.get("is_error", False),
                                 "timestamp": ts,
                             }
@@ -3256,7 +3258,9 @@ def render_claudecode_transcript(path: Path | TextIO) -> list:
     return [] if load_stats.io_errors else turns
 
 
-def render_codex_transcript(path: Path | TextIO) -> list:
+def render_codex_transcript(
+    path: Path | TextIO, *, max_result_chars: int | None = 5000
+) -> list:
     """Return list of turn dicts for Codex transcript display."""
     turns = []
     load_stats = JsonlLoadStats()
@@ -3324,7 +3328,7 @@ def render_codex_transcript(path: Path | TextIO) -> list:
                 {
                     "type": "tool_result",
                     "tool_use_id": payload.get("call_id", ""),
-                    "content": str(display)[:5000],
+                    "content": str(display)[:max_result_chars],
                     "is_error": is_error,
                     "timestamp": timestamp,
                 }
