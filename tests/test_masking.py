@@ -550,11 +550,18 @@ def test_random_text_without_a_known_beginning():
 
 
 def test_a_repository_called_like_a_key_is_masked(sessions):
-    import sqlite3
+    from pathlib import Path
 
+    from logpile.db import get_db
+    from logpile.search import replace_session_search_index
+
+    sid, db = sessions
     key = KEYS[0][1]
-    with sqlite3.connect(sessions[1]) as conn:
+    with get_db(db) as conn:
         conn.execute("UPDATE sessions SET repo_name = ?, project = ?", (key, key))
+        # A changed session leaves the search until it is indexed again.
+        (path,) = conn.execute("SELECT source_path FROM sessions").fetchone()
+        replace_session_search_index(conn, sid, transcript_path=Path(path))
     for form in ((), ("--json",)):
         shown = run(sessions, "search", "penguin", *form)
         assert shown.exit_code == 0 and MASK in shown.output
