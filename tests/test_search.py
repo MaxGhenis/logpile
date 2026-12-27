@@ -1219,6 +1219,8 @@ class SearchIndexTests(unittest.TestCase):
                     }
                 ],
             )
+            # Only without a stored copy may a file with other bytes take over.
+            next(shared.rglob("search-session.jsonl")).unlink()
             sync_sessions(shared, db_path, "alice", "machine-1", home)
             with get_db(db_path) as conn:
                 self.assertEqual(search_sessions(conn, "old incremental needle"), [])
@@ -1850,6 +1852,10 @@ class SearchIndexTests(unittest.TestCase):
                     }
                 ],
             )
+            # Only without a stored copy may a file with other bytes take over.
+            with get_db(db_path) as conn:
+                (stored,) = conn.execute("SELECT shared_path FROM sessions").fetchone()
+            Path(stored).unlink()
             with mock.patch(
                 "logpile.search.iter_session_search_text",
                 side_effect=SearchTranscriptReadError("forced refresh failure"),

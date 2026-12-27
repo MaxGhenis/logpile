@@ -677,7 +677,9 @@ class VisibilityArtifactTests(unittest.TestCase):
                     "SELECT file_hash, file_mtime FROM sessions WHERE session_id = 'session-1'"
                 ).fetchone()
 
+            revision = source.read_bytes()
             _write_session(source, "new revision")
+            source.write_bytes(revision + source.read_bytes())
 
             def corrupt_copy(_src, dst, **_kwargs):
                 Path(dst).write_bytes(b"corrupt archival copy")
@@ -931,8 +933,8 @@ class VisibilityArtifactTests(unittest.TestCase):
             result, copies = run(floor=10_000, room=3 * size - 1)
             self.assertEqual(result.status, sync.SyncStatus.PARTIAL)
             self.assertIn("below", result.reason)
-            # The third copy passes the floor by one byte, and is the last.
-            self.assertEqual(copies, 3)
+            # The third copy would pass the floor by one byte, so it isn't made.
+            self.assertEqual(copies, 2)
             # With a floor of 0 nothing would end a sync, so its plan has to fit.
             with self.assertRaises(StorageSafetyError):
                 run(floor=0, room=5 * size)

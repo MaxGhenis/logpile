@@ -523,7 +523,7 @@ class RetentionTests(unittest.TestCase):
                 ],
             )
 
-    def test_backfills_leave_short_copies_and_search_state_alone(self):
+    def test_backfills_leave_short_copies_and_search_text_alone(self):
         with tempfile.TemporaryDirectory() as td:
             harness = SyncHarness(Path(td), "keep")
             for key in ("tokens", "search"):
@@ -538,6 +538,11 @@ class RetentionTests(unittest.TestCase):
                     "UPDATE sessions SET file_size = NULL WHERE session_id = 'search'"
                 )
                 conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+                query = (
+                    "SELECT session_id, field_label, chunk_index, structured_text, "
+                    "transcript_text FROM session_search_documents ORDER BY 1, 2, 3"
+                )
+                texts = _rows(conn, query)
                 for source, copy in conn.execute(
                     "SELECT source_path, shared_path FROM sessions"
                 ):
@@ -548,11 +553,8 @@ class RetentionTests(unittest.TestCase):
                 harness.sync()
             self.assertEqual(harness.snapshot(), before)
             with closing(sqlite3.connect(harness.db)) as conn:
-                self.assertEqual(
-                    _rows(conn, "SELECT last_error FROM session_search_state"),
-                    [("retry",), ("retry",)],
-                )
-            self.assertIn("Kept stored data for 2 session(s)", messages.getvalue())
+                self.assertEqual(_rows(conn, query), texts)
+            self.assertIn("Kept stored data for 1 session(s)", messages.getvalue())
 
     def test_legacy_workflow_journal_row_stays_indexed(self):
         with tempfile.TemporaryDirectory() as td:
@@ -688,14 +690,11 @@ class DuplicateSessionCopyTests(unittest.TestCase):
             self.assertEqual((result.new, result.updated), (0, 0))
             self.assertEqual(harness.snapshot(), before)
 
-            # The copy written most recently is the one synced.
+            # The copy written most recently has other bytes, so it replaces
+            # neither the row nor the stored copy.
             _append(older, _lines(_session_records(1, start=3)))
             harness.sync()
-            with closing(sqlite3.connect(harness.db)) as conn:
-                (source_path,) = conn.execute(
-                    "SELECT source_path FROM sessions WHERE session_id = 'shared-id'"
-                ).fetchone()
-            self.assertEqual(source_path, str(older))
+            self.assertEqual(harness.snapshot(), before)
 
 
 class DuplicateCopyMarkerTests(unittest.TestCase):
@@ -743,14 +742,18 @@ class DuplicateCopyMarkerTests(unittest.TestCase):
             newer = projects / "-Users-alice-demo-worktree" / "shared-id.jsonl"
             _append(newer, _lines(_session_records(3, start=50)))
             harness.sync()
-            marked, _ = self._copies(harness)
+            (stored,) = harness.shared.rglob("*.jsonl")
+            kept = stored.read_bytes()
+            self._copies(harness)
             harness.sync()
             with closing(sqlite3.connect(harness.db)) as conn:
-                visibility, source_path = conn.execute(
-                    "SELECT visibility, source_path FROM sessions"
+                visibility, source_path, shared_path = conn.execute(
+                    "SELECT visibility, source_path, shared_path FROM sessions"
                 ).fetchone()
             self.assertEqual(visibility, "private")
-            self.assertEqual(source_path, str(marked))
+            # The marker holds, but the text stored before stays.
+            self.assertEqual(source_path, str(newer))
+            self.assertEqual(Path(shared_path).read_bytes(), kept)
             # The newer copy published by the first sync left the shared tree.
             self.assertEqual(list(harness.shared.rglob("*.jsonl")), [])
 

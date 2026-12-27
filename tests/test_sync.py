@@ -353,7 +353,7 @@ class SyncTests(unittest.TestCase):
 
             result = sync_sessions(shared, db_path, "alice", "machine-1", home)
 
-            self.assertEqual(result.updated, 1)
+            self.assertEqual(result.updated, 0)
             with open_sqlite(db_path) as conn:
                 after = conn.execute(
                     """
@@ -364,7 +364,7 @@ class SyncTests(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(after["visibility"], "unlisted")
             self.assertEqual(after["publication_state"], "source_drift")
-            self.assertNotEqual(after["file_hash"], before["file_hash"])
+            self.assertEqual(after["file_hash"], before["file_hash"])
             self.assertEqual(
                 Path(after["reviewed_artifact_path"]).read_bytes(),
                 reviewed_bytes,
@@ -2658,8 +2658,7 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                     ).fetchone()
                 )
 
-                # Simulate the one stem-keyed zero-usage row written by older
-                # syncs. The exact journal path is enough to retire it safely.
+                # The one stem-keyed zero-usage row written by older syncs stays.
                 conn.execute(
                     """
                     INSERT INTO sessions (
@@ -2672,10 +2671,9 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                 conn.commit()
 
             second = sync_sessions(shared, db_path, "alice", "m1", home)
-            self.assertEqual(second.new, 0)
-            self.assertGreaterEqual(second.updated, 1)
+            self.assertEqual((second.new, second.updated), (0, 0))
             with open_sqlite(db_path) as conn:
-                self.assertIsNone(
+                self.assertIsNotNone(
                     conn.execute(
                         "SELECT 1 FROM sessions WHERE session_id = 'journal'"
                     ).fetchone()

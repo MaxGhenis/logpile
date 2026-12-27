@@ -409,8 +409,8 @@ def test_nothing_is_deleted_and_a_sync_goes_on(tmp_path):
             "SELECT transcript_text FROM session_search_documents "
             "WHERE session_id = 'agent-a6' AND field_label = 'transcript_user'"
         ).fetchall()
-    assert kept == HIDDEN | SHOWN | {"agent-a6"}
-    assert text == [(f"question {SECRET}",)]
+    assert kept == HIDDEN | SHOWN  # The new one below a hidden session stays shut.
+    assert text == []
     found = run("search", SECRET, "--json", "--backend", "local", "--db", place)
     assert json.loads(found.output)["results"] == []
 

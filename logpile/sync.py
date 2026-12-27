@@ -2978,6 +2978,49 @@ class _ParseSlot:
             parsed.close()
 
 
+def _restrict_kept_session(conn, row, source: Path, shared_dir: Path) -> None:
+    """Let a file whose text isn't taken still make its session less visible."""
+    key = row["session_id"]
+    marker = None if row["visibility"] == "private" else find_private_marker(source)
+    if marker:
+        kept = {**dict(row), "source_path": row["shared_path"]}
+        transition = prepare_private_session_storage(kept, shared_dir=shared_dir)
+        try:
+            transition_session_visibility(
+                conn,
+                key,
+                "private",
+                shared_dir=shared_dir,
+                transition_source="marker",
+                reason=f"inline {marker}",
+                manage_storage=False,
+                storage_transition=transition,
+            )
+        except BaseException:
+            if transition.active:
+                transition.rollback()
+            raise
+    elif row["visibility"] == "public":
+        reason = "source changed; publication revoked and requeued"
+        transition_session_visibility(
+            conn,
+            key,
+            "unlisted",
+            shared_dir=None,
+            transition_source="drift",
+            reason=reason,
+            manage_storage=False,
+        )
+        conn.execute(
+            "UPDATE sessions SET publication_state = 'source_drift' "
+            "WHERE session_id = ?",
+            (key,),
+        )
+    else:
+        return
+    conn.commit()
+
+
 def _collect_parse_states(conn, state_dir: Path, limits: SyncLimits, skip=()) -> None:
     """Drop parse states for idle transcripts and files no row points at."""
     keep: set[str] = set()
@@ -3254,6 +3297,7 @@ def _sync_sessions(
             stored = row and row["shared_path"]
             if stored and not _contains_copy(path, Path(stored), scan.size):
                 gate.refused.add(row["session_id"])
+                _restrict_kept_session(conn, row, path, shared_dir)
                 return True
             return False
 
