@@ -43,7 +43,7 @@ class _SnippetCountingConnection(sqlite3.Connection):
         self.snippet_queries = 0
 
     def execute(self, sql, *args):
-        if "snippet(" in str(sql):
+        if "session_search_fts.rowid IN (" in str(sql):
             self.snippet_queries += 1
         return super().execute(sql, *args)
 
