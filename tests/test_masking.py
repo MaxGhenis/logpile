@@ -162,6 +162,46 @@ def test_what_stands_next_to_a_telling_word(text, secret):
         assert MASK in shown and not pieces_left(secret, shown, 8)
 
 
+def test_a_private_key_whose_lines_begin_with_anything():
+    rows = [made_up("", 64, ALNUM + "+/", seed) for seed in range(9)]
+    name, block = "RSA PRIVATE" + " KEY", "PGP PRIVATE" + " KEY BLOCK"
+    for title, head in (
+        (name, ""),
+        (
+            name,
+            f"Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,{made_up('', 32, HEX)}\n\n",
+        ),
+        (block, "Version: GnuPG v2\n\n"),
+    ):
+        lines = [f"-----BEGIN {title}-----", *head.splitlines(), *rows]
+        lines.append(f"-----END {title}-----")
+        for form in (
+            '  "{1}\\n" +',
+            "// {1}",
+            "2026-12-26T10:00:00Z {1}",
+            "{0:4} + {1}",
+        ) + ("{0:6}\t{1}", "{0:6}→{1}", "> {1}", "+{1}", "{1}"):
+            text = "\n".join(form.format(n, x) for n, x in enumerate(lines, 1))
+            for shown in (mask(text), json.dumps(mask_values({"content": text}))):
+                assert not any(pieces_left(row, shown) for row in rows), form
+
+
+def test_pass_as_a_name():
+    app = made_up("", 16, string.ascii_lowercase)
+    for text, secret in (
+        ("auth: {{ user: 'me@example.org', pass: '{}' }}", SECRET),
+        ("auth: {{ user: 'me@example.org', pass: '{}' }}", app),
+        ("  user: me\n  pass: {}\n", SECRET),
+        ("{{'pass': '{}'}}", SECRET),
+        ("SMTP_PASS={}", app),
+        ("DB_PASS={}", app),
+        ("tool --pass {}", app),
+        ("I changed the password to {} now", SECRET),
+        ("webhook_url: https://example.org/{}", SECRET),
+    ):
+        assert not pieces_left(secret, mask(text.format(secret))), text
+
+
 def test_masked_json_is_still_json():
     texts = [key for _, key in KEYS] + [t.format(s) for t, s in STATEMENTS]
     for text in texts:
@@ -210,6 +250,10 @@ def test_a_private_key_with_and_without_its_end():
         "The token is authentication-related. The password is misunderstanding.",
         "token_file=../../../../../../../../src/TokenHandler.ts",
         "test\tpass\t2m10s\thttps://github.com/o/r/actions/runs/123/job/456",
+        "PASS: test_foo, pass: true, status = 'pass', if x: pass",
+        '("username", "password", "email")',
+        "open http://[::1]:8080/",
+        "mysql -u root -p base",
         "| pass | 12/14 tests | and pass: 1243 tests",
         "connect(user=user, password=password); password=None; password: string,",
         "SELECT x FROM t WHERE password = :password",

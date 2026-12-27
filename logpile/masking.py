@@ -120,6 +120,7 @@ def _prefixed(text: str) -> Iterator[Range]:
 _KEY_BEGINS = re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY(?: BLOCK)?-----")
 _KEY_ENDS = re.compile(r"-----END [A-Z0-9 ]{0,64}(?:-----)?")
 _KEY_LENGTH = 64 * 1024
+_KEY_PART = re.compile(r"[A-Za-z0-9+/]{40}")
 _ROW_START = (
     r"\s*(?:[\w./-]{1,200}:[0-9]{1,6}[:-])?"
     r"(?:[>|│┃+#*\"'-][ \t]*|[0-9]{1,6}(?:→|\t|[:|][ \t]?|[ \t]+))?"
@@ -138,8 +139,11 @@ def _private_keys(text: str) -> Iterator[Range]:
         if match.start() < done:
             continue
         rows = _KEY_ROWS.match(text, match.end())
-        # A mere mention has no rows. Without its end, the rows are what is left.
-        end = rows and _KEY_ENDS.search(text, rows.end(), match.end() + _KEY_LENGTH)
+        end = _KEY_ENDS.search(text, match.end(), match.end() + _KEY_LENGTH)
+        # The lines may begin with anything, but a mere mention has no key in between.
+        if end and not rows and not _KEY_PART.search(text, match.end(), end.start()):
+            end = None
+        # Without its end, the rows are what is left.
         done = end.end() if end else rows.end() if rows else match.end()
         yield match.start(), done
 
@@ -155,7 +159,7 @@ _SECRET_WORD = (
     r"|(?:api|access|private|secret|auth|account|service|signing|encryption|app)"
     r"[ _-]?keys?)"
 )
-_IS_PASSWORD = re.compile(rf"(?i){_PASSWORD}")
+_IS_PASSWORD = re.compile(rf"(?i){_PASSWORD}|\Apass")
 _NOT_A_SECRET = (
     r"(?:count|type|name|file|path|dir|id|ids|url|uri|length|limit|budget|usage|index"
     r"|expir\w*|ttl|policy|manager|store|error|class|field|prompt|hint|reset|required)"
@@ -182,7 +186,12 @@ _LINE = re.compile(
 )
 _PAIRS = (
     # get("API_KEY", "...") and setenv("API_KEY", "...")
-    re.compile(rf"(?i){_NAME}[\"']\s{{0,16}},\s{{0,16}}{_QUOTED}"),
+    re.compile(rf"(?i){_NAME}(?P<later>[\"'])\s{{0,16}},\s{{0,16}}{_QUOTED}"),
+    # pass: "..." and, alone on a line, pass: ...; but not "pass: 1243 tests"
+    re.compile(rf"(?i)(?<![A-Za-z])(?P<name>pass)[\"']?\s{{0,8}}:\s{{0,8}}{_QUOTED}"),
+    re.compile(
+        r"(?im)^[ \t]*(?P<name>pass)(?P<later>:)[ \t]+(?P<bare>[^\s\"'`]{6,}+)[ \t]*$"
+    ),
     # name: API_KEY / value: ...
     re.compile(
         rf"(?i)\bname[\"']?:[ \t]*[\"']?[\w.-]{{0,64}}?{_NAME}[\"']?,?\s{{1,64}}"
@@ -196,7 +205,7 @@ _PAIRS = (
     # `API_KEY` / token `...` / password for me: ... / the password is ...
     re.compile(
         rf"(?i){_NAME}[`*]{{0,3}}\s(?:`(?P<quoted>[^`\n]{{4,4096}})`"
-        r"|(?:for [^\s:]{1,64}:|(?P<later>is|was))\s{1,8}[\"'`]?(?P<bare>[^\s\"'`]{6,}+))"
+        r"|(?:for [^\s:]{1,64}:|(?P<later>is|was|to))\s{1,8}[\"'`]?(?P<bare>[^\s\"'`]{6,}+))"
     ),
     # <key>Password</key><string>...</string> and key="ApiKey" value="..."
     re.compile(
@@ -228,7 +237,12 @@ _OPTIONS = (
         rf"\bsshpass\s+-(?P<name>p)[ \t]{{0,8}}(?:{_QUOTED}|(?P<bare>[^\s\"'`]{{4,}}+))"
     ),
     re.compile(
-        rf"\b(?:docker\s+login|mysql\w*|mariadb[\w-]*)\b(?=\s){_REST}\s-(?P<name>p)[ \t]?"
+        rf"\bdocker\s+login\b(?=\s){_REST}\s-(?P<name>p)[ \t]{{1,8}}"
+        rf"(?:{_QUOTED}|(?P<bare>[^\s\"'`;|&<>-][^\s\"'`;|&<>]{{3,}}+))"
+    ),
+    # mysql takes the word after "-p " as the database.
+    re.compile(
+        rf"\b(?:mysql\w*|mariadb[\w-]*)\b(?=\s){_REST}\s-(?P<name>p)"
         rf"(?:{_QUOTED}|(?P<bare>[^\s\"'`;|&<>-][^\s\"'`;|&<>]{{3,}}+))"
     ),
     re.compile(
@@ -266,6 +280,10 @@ def _secret(name: str, value: str, *, near: bool = True, code: bool = False) -> 
     value = value.strip().rstrip(";,")
     if len(value) < 4:
         return False
+    if name.lower() == "pass" and " " in value:
+        return False  # "pass": "12 of 14"
+    if value.startswith("http") and name.lower().startswith("webhook"):
+        return not _plain(value)
     plain = _plain(value)
     if _PLACEHOLDER.fullmatch(value) and (plain or _OPENS.match(value)):
         return False
@@ -286,7 +304,9 @@ def _next_to_words(text: str) -> Iterator[Range]:
         for match in regex.finditer(text):
             groups = match.groupdict()
             if quoted := groups.get("quoted"):
-                if not _AFTER_QUOTE.match(quoted) and _secret(match["name"], quoted):
+                if not _AFTER_QUOTE.match(quoted) and _secret(
+                    match["name"], quoted, near=not groups.get("later")
+                ):
                     yield match.span("quoted")
                 continue
             start, end = match.span("bare")
@@ -320,7 +340,7 @@ _ADDRESS = re.compile(
 )
 # Its end was cut off before the host.
 _CUT_ADDRESS = re.compile(
-    r"\b[A-Za-z][A-Za-z0-9+.-]{1,31}://[^\s:/@\"'<>]{0,128}:"
+    r"\b[A-Za-z][A-Za-z0-9+.-]{1,31}://[^\s:/@\"'<>\[]{0,128}:"
     r"(?P<secret>[^\s\"'<>@]{3,4096})\Z"
 )
 _PORT = re.compile(r"[0-9]{1,5}(?:[/?#]|\Z)")
