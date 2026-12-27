@@ -991,6 +991,9 @@ def serve(shared, db, host, port, public, unsafe_network, dev, flask):
     if not db_path.exists():
         click.echo("Database not found. Run 'logpile sync' first.", err=True)
         raise SystemExit(1)
+    from .hidden import read_list
+
+    read_list(db_path)  # A broken list stops here, with the reason.
 
     if flask:
         # Legacy Flask path
@@ -1047,7 +1050,7 @@ def serve(shared, db, host, port, public, unsafe_network, dev, flask):
             check=True,
             env={
                 **os.environ,
-                "LOGPILE_DB_PATH": str(db_path.resolve()),
+                "LOGPILE_DB_PATH": os.path.abspath(db_path),
                 "LOGPILE_SHARED_DIR": str(Path(shared).resolve()),
                 "LOGPILE_PUBLIC_MODE": "true" if public else "false",
                 "LOGPILE_PYTHON_BIN": sys.executable,
@@ -1061,7 +1064,7 @@ def serve(shared, db, host, port, public, unsafe_network, dev, flask):
 
     env = {
         **os.environ,
-        "LOGPILE_DB_PATH": str(db_path.resolve()),
+        "LOGPILE_DB_PATH": os.path.abspath(db_path),
         "LOGPILE_SHARED_DIR": str(Path(shared).resolve()),
         "LOGPILE_PUBLIC_MODE": "true" if public else "false",
         "LOGPILE_PYTHON_BIN": sys.executable,

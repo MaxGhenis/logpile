@@ -527,8 +527,11 @@ Or add `# logpile:private` (or `# agentus:private`, `# ccshare:private`) anywher
 `logpile.db.hidden`, beside the database, lists sessions that Logpile must not
 show, one SHA-256 per line: `printf %s SESSION_ID | shasum -a 256`, with the id
 as `search` prints it. The name of a folder works too, such as a workflow run's.
-Everything below the name is hidden with it, sub-agents and forks included, also
-what a later sync brings in. To change the list, write a new file and move it
+Everything below the name that the index can trace to it is hidden too: what lies
+in its folder, and sub-agents and Codex forks at any depth, also those that a
+later sync brings in. These need a line of their own: a branch or a resumed copy
+that Claude Code makes of the session, and what lies below a session that isn't
+indexed itself. To change the list, write a new file and move it
 over the old one, so that nobody reads half of it.
 
 - `search` (also `--raw`), `show`, `status`, the publish commands and both web
