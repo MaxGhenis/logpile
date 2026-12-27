@@ -496,12 +496,13 @@ def search_command(query, backend, db, db_url, limit, public_mode, raw, json_out
                 limit=limit,
                 public_mode=public_mode,
             )
+        shown_query = mask_values(query)
     except (RuntimeError, click.ClickException) as exc:
         raise click.ClickException(str(exc))
 
     payload = {
         "backend": selected,
-        "query": query,
+        "query": shown_query,
         "raw": raw,
         "public": public_mode,
         "results": rows,

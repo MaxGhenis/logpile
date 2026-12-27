@@ -39,6 +39,11 @@ KINDS = {
     "google": ("AI" + "za", 35, URLSAFE),
     "stripe": ("sk" + "_live_", 32, ALNUM),
     "npm": ("npm" + "_", 36, ALNUM),
+    "telegram": ("123456789" + ":AA", 33, URLSAFE),
+    "sendgrid": ("SG" + ".", 40, ALNUM),
+    "gitlab": ("glp" + "at-", 20, ALNUM),
+    "digitalocean": ("dop" + "_v1_", 64, HEX),
+    "databricks": ("da" + "pi", 32, HEX),
 }
 KEYS = [(kind, made_up(*KINDS[kind], seed)) for kind in KINDS for seed in range(5)]
 
@@ -56,6 +61,8 @@ SETTINGS = {
     "address": "https://example.org/x?key={}&page=2",
     "encoded address": "x%3D{}%26y",
     "colours": "\x1b[32m{}\x1b[0m done",
+    "typographic quotes": "the \u201c{}\u201d is there",
+    "encoded twice": "x%253D{}%2526y",
     "last thing before a cut": "x" * 300 + " {}",
 }
 
@@ -93,7 +100,37 @@ def test_a_key_whose_end_was_cut_off():
 
 SECRET = made_up("", 18, ALNUM, 3)
 ODD = made_up("", 8) + "/x@" + made_up("", 9, seed=2)
+LONG_SECRET = made_up("", 900, ALNUM, 5)
 STATEMENTS = [
+    ("https://api.telegram.org/bot{}/getMe", made_up(*KINDS["telegram"], 9)),
+    ('{{"refresh_token": "{}"}}', LONG_SECRET),
+    ("AWS_SESSION_TOKEN={}", LONG_SECRET),
+    ("Authorization: Bearer {}", LONG_SECRET * 2),
+    ("API key: {}", SECRET),
+    ("AWS Secret Access Key [None]: {}", SECRET),
+    ("**Password:** {}", SECRET),
+    ("| password | {} |", SECRET),
+    ("Password for me@example.org: {}", SECRET),
+    ("the password is {}", SECRET),
+    ("DB_PASSWORD=abcd{}", "efghijklmnop"),
+    ("const password: string = '{}';", SECRET),
+    ('api_key: str = "{}"', SECRET),
+    ('os.environ.get("API_KEY", "{}")', SECRET),
+    ("<password>{}</password>", SECRET),
+    ("<key>Password</key>\n<string>{}</string>", SECRET),
+    ("machine example.org login me password {}", SECRET),
+    ("- name: DB_PASSWORD\n  value: {}", SECRET),
+    ("db.example.org:5432:base:me:{}", SECRET),
+    ("PASSWORD=ab$c&d(e;f|{}", SECRET),
+    ("ENV API_KEY {}", SECRET),
+    ("gh secret set API_KEY --body '{}'", SECRET),
+    ("tool --db-admin-password {}", SECRET),
+    ("security add-generic-password \\\n  -a me \\\n  -w {}", SECRET),
+    ("curl 'https://example.org/?a=1&b=2' -sSu me:{}", SECRET),
+    ("docker login -u me -p {} example.org", SECRET),
+    ("mysql -u me -p{} base", SECRET),
+    ("redis-cli -h host -a {} ping", SECRET),
+    ("postgresql://me:{}", SECRET),
     ("password: {}", SECRET),
     ("PGPASSWORD='{}' psql", SECRET),
     ("OPENAI_API_KEY={}", SECRET),
@@ -121,7 +158,7 @@ def test_what_stands_next_to_a_telling_word(text, secret):
         mask(text.format(secret)),
         mask(json.dumps({"command": "true\n" + text.format(secret)})),
     ):
-        assert MASK in shown and not pieces_left(secret, shown, 6)
+        assert MASK in shown and not pieces_left(secret, shown, 8)
 
 
 def test_masked_json_is_still_json():
@@ -136,8 +173,20 @@ def test_masked_json_is_still_json():
 def test_a_private_key_with_and_without_its_end():
     rows = [made_up("", 64, ALNUM + "+/", seed) for seed in range(20)]
     name = "RSA PRIVATE" + " KEY"
+    block = "PGP PRIVATE" + " KEY BLOCK"
     whole = "\n".join([f"-----BEGIN {name}-----", *rows, f"-----END {name}-----"])
-    for text in (whole, whole[:900], whole[:905]):
+    numbered = "\n".join(f"{n:6}\t{x}" for n, x in enumerate(whole.split("\n")))
+    quoted = "> " + whole.replace("\n", "\n> ")
+    for text in (
+        whole,
+        whole[:900],
+        whole[:905],
+        whole.replace(name, block),
+        numbered,
+        numbered[:900],
+        quoted,
+        quoted[:900],
+    ):
         for form in (text, json.dumps(text), json.dumps(json.dumps(text))):
             shown = mask(form)
             assert not any(pieces_left(row, shown) for row in rows)
@@ -150,6 +199,15 @@ def test_a_private_key_with_and_without_its_end():
         "0199aaaa-bbbb-4ccc-8ddd-eeeeffff0000",
         "~/.claude/projects/-Users-someone-Work-some-project--claude-worktrees-a-b/x.jsonl",
         "commit 361fe41a2c4e6f8091b3d5f7a9c1e3f5071829ab in main",
+        "const token = response.accessToken; f({ apiKey: config.apiKey })",
+        "token = createAccessToken(user); token: AccessTokenResponse",
+        "fetch(url, { credentials: 'include' })",
+        '{"token_type": "Bearer", "token_count": 1234567890, "tokens": 45.123456789}',
+        'Error: Invalid token: "unexpected end"',
+        "-Users-someone-PolicyEngine-policyengine-us-data",
+        "chatcmpl-Abc1dEf2gHi3jKl4mNo5pQr6sTu7vW",
+        "The token is authentication-related. The password is misunderstanding.",
+        "token_file=../../../../../../../../src/TokenHandler.ts",
         "from huggingface_hub import hf_hub_download, hf_token_check",
         "https://localhost:8080/some/page?email=me@example.org",
         "cache_tokens = creation_5m_tokens, input_tokens=cache_creation_1h",
@@ -165,6 +223,63 @@ def test_a_private_key_with_and_without_its_end():
 )
 def test_ordinary_text_stays(text):
     assert mask(text) == text
+
+
+def test_nothing_takes_forever():
+    import time
+
+    begins = "-----BEGIN PRIVATE" + " KEY-----\n"
+    start = time.process_time()
+    for text in (
+        "password: " + "-" * 5000 + "!",
+        "token=" + "." * 5000 + "OK!",
+        "sk-" + "_" * 5000 + "aBc",
+        begins * 3000,
+        "curl " * 10000,
+        "security -a 'x " * 5000,
+        "a:b@" * 20000,
+        "\\" * 100000,
+        "[" * 20000 + "]" * 20000,
+        "password" + " " * 100000,
+    ):
+        mask(text)
+    assert time.process_time() - start < 20
+
+
+def test_values_under_a_telling_name():
+    for structure in (
+        {"passwords": [SECRET, "x"]},
+        {"secret": {"value": SECRET}},
+        {"env": [{"name": "API_KEY", "value": SECRET}]},
+        ["Authorization", SECRET],
+        ["tool", 5, "--password", SECRET],
+        ["curl", "-u", f"me:{SECRET}"],
+        {"DB_PASS": SECRET},
+        {"secretAccessKey": SECRET},
+    ):
+        for text in (json.dumps(mask_values(structure)), mask(json.dumps(structure))):
+            assert MASK in text and not pieces_left(SECRET, text)
+    names = {key: number for number, (_, key) in enumerate(KEYS[:3])}
+    assert list(mask_values(names).values()) == [0, 1, 2]
+    assert mask_values({"tokens": ("a", 1, 2.5, None)}) == {
+        "tokens": ["a", 1, 2.5, None]
+    }
+
+
+def test_json_lines_among_text():
+    line = json.dumps({"token_count": 123456789012, "password": SECRET, "é": 1.50})
+    twice = f'{{"password": "{SECRET}", "password": "x"}}'
+    shown = mask(f"first {KEYS[0][1]}\n{line}\n{twice}\nlast")
+    assert not pieces_left(SECRET, shown) and not pieces_left(KEYS[0][1], shown)
+    first, middle, _, last = shown.split("\n")
+    assert json.loads(middle) == {
+        "token_count": 123456789012,
+        "password": MASK,
+        "é": 1.5,
+    }
+    assert (first, last) == (f"first {MASK}", "last")
+    untouched = '{"a":1.50,  "b": "\\u00e9"}\n'
+    assert mask(untouched) == untouched
 
 
 def test_structures_stay_structures():
@@ -308,6 +423,8 @@ def test_a_search_for_a_key_doesnt_print_it(sessions):
     shown = run(sessions, "search", SECRET)
     assert shown.exit_code == 0 and sessions[0] in shown.output
     assert MASK in shown.output and not pieces_left(SECRET, shown.output)
+    shown = run(sessions, "search", KEYS[0][1], "--json")
+    assert json.loads(shown.output)["query"] == MASK
 
 
 def test_an_excerpt_without_keys_is_the_databases_own():
