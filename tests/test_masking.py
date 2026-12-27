@@ -131,6 +131,7 @@ STATEMENTS = [
     ("mysql -u me -p{} base", SECRET),
     ("redis-cli -h host -a {} ping", SECRET),
     ("postgresql://me:{}", SECRET),
+    ("https://me:{}", SECRET),
     ("password: {}", SECRET),
     ("PGPASSWORD='{}' psql", SECRET),
     ("OPENAI_API_KEY={}", SECRET),
@@ -224,6 +225,7 @@ def test_a_private_key_with_and_without_its_end():
         "It begins with -----BEGIN CERTIFICATE----- or so",
         "from huggingface_hub import hf_hub_download, hf_token_check",
         "https://localhost:8080/some/page?email=me@example.org",
+        "https://localhost:8080",
         "cache_tokens = creation_5m_tokens, input_tokens=cache_creation_1h",
         "max_tokens=4096, tokenizer='unicode61', token_count: 123",
         'api_key = os.environ["SOME_API_KEY"]',
@@ -515,6 +517,30 @@ def test_what_comes_from_the_cloud_is_masked(sessions, monkeypatch):
             )
             assert shown.exit_code == 0 and f"walrus {MASK}" in shown.output
             assert not pieces_left(LONG, shown.output)
+
+
+def test_the_cloud_search_cuts_after_masking(monkeypatch):
+    from contextlib import nullcontext
+
+    from logpile.backup import SupabaseArchive
+
+    # The cut after 600 characters falls between password and @.
+    head = " postgresql://me:"
+    content = "x" * (600 - len(head) - len(SECRET)) + f"{head}{SECRET}@db.example.org"
+
+    class Connection:
+        def execute(self, sql, values):
+            assert "left(" not in sql
+            return self
+
+        def fetchall(self):
+            return [{"session_id": "s", "excerpt": content}]
+
+    monkeypatch.setattr(
+        SupabaseArchive, "connect", lambda self: nullcontext(Connection())
+    )
+    (row,) = SupabaseArchive("x").search("word")
+    assert len(row["excerpt"]) <= 600 and not pieces_left(SECRET, row["excerpt"])
 
 
 def test_random_text_without_a_known_beginning():
