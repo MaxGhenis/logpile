@@ -336,10 +336,8 @@ class VisibilityArtifactTests(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(republished["visibility"], "public")
             self.assertEqual(republished["publication_state"], "reviewed")
-            self.assertNotEqual(
-                Path(republished["reviewed_artifact_path"]),
-                reviewed_path,
-            )
+            # The stored copy is what gets published again, not the changed file.
+            self.assertEqual(Path(republished["reviewed_artifact_path"]), reviewed_path)
             self.assertEqual(reviewed_path.read_bytes(), reviewed_bytes)
             response = (
                 create_app(db_path, shared, public_mode=True)
@@ -347,7 +345,7 @@ class VisibilityArtifactTests(unittest.TestCase):
                 .get("/sessions/session-1")
             )
             self.assertEqual(response.status_code, 200)
-            self.assertIn(b"DRIFT-METADATA-SENTINEL", response.data)
+            self.assertNotIn(b"DRIFT-METADATA-SENTINEL", response.data)
 
     def test_rotated_only_parser_backfill_revokes_stale_public_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as td:
