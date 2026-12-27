@@ -577,8 +577,8 @@ def mask_command():
 
     Use it before you read a raw session log yourself. It knows the usual shapes
     of keys, and what follows words like "password" or "api_key". It misses keys
-    without a typical shape in the middle of text (Attio's and Cloudflare's older
-    ones, say), passwords made of plain words, and a key whose beginning was cut
+    without a typical shape in the middle of text (some services still issue plain
+    ones), passwords made of plain words, and a key whose beginning was cut
     off. Nothing is printed until all of the text has arrived.
     """
     from .masking import MaskingError, mask
