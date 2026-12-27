@@ -1138,6 +1138,8 @@ class SupabaseArchive:
         return inserted
 
     def search(self, query: str, *, limit: int = 20) -> list[dict]:
+        from .masking import mask
+
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -1155,7 +1157,7 @@ class SupabaseArchive:
                     c.role,
                     c.tool_name,
                     c.timestamp_text,
-                    left(c.content, 600) AS excerpt,
+                    c.content AS excerpt,
                     ts_rank_cd(to_tsvector('english', c.content), q.query) AS rank
                 FROM logpile_raw_chunks c
                 JOIN logpile_raw_files f ON f.file_id = c.file_id
@@ -1184,7 +1186,7 @@ class SupabaseArchive:
                         c.role,
                         c.tool_name,
                         c.timestamp_text,
-                        left(c.content, 600) AS excerpt,
+                        c.content AS excerpt,
                         0.0 AS rank
                     FROM logpile_raw_chunks c
                     JOIN logpile_raw_files f ON f.file_id = c.file_id
@@ -1195,7 +1197,10 @@ class SupabaseArchive:
                     """,
                     (query, limit),
                 ).fetchall()
-        return [dict(row) for row in rows]
+        # Cut only after masking, or half a password could stay.
+        return [
+            {**dict(row), "excerpt": (mask(row["excerpt"] or ""))[:600]} for row in rows
+        ]
 
     def object_sha256s(self) -> set[str]:
         with self.connect() as conn:

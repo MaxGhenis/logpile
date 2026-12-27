@@ -320,8 +320,8 @@ _ADDRESS = re.compile(
 )
 # Its end was cut off before the host.
 _CUT_ADDRESS = re.compile(
-    r"\b(?:postgres|mysql|maria|mongo|redis|amqp|mssql|sqlserver)[A-Za-z0-9+.-]{0,24}"
-    r"://[^\s:/@\"'<>]{0,128}:(?P<secret>[^\s\"'<>@]{3,4096})\Z"
+    r"\b[A-Za-z][A-Za-z0-9+.-]{1,31}://[^\s:/@\"'<>]{0,128}:"
+    r"(?P<secret>[^\s\"'<>@]{3,4096})\Z"
 )
 _PORT = re.compile(r"[0-9]{1,5}(?:[/?#]|\Z)")
 
