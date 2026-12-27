@@ -5,9 +5,11 @@ session's id or of a folder's name (a workflow run, say)::
 
     printf %s SESSION_ID | shasum -a 256
 
-A name hides its session and everything below it: sub-agents and forks at any
-depth, and all that lies in a folder of that name. The list holds hashes so that
-it doesn't point to what it hides. Nothing is deleted.
+A name hides its session, all that lies in a folder of that name, and every
+session below it that the index can trace to it: sub-agents and Codex forks at
+any depth. A copy that Claude Code makes of a session (a branch, say) doesn't
+name its original there, so it needs a line of its own. The list holds hashes so
+that it doesn't point to what it hides. Nothing is deleted.
 
 Every connection that shows sessions calls ``hide``. It puts filtered views in
 front of ``sessions`` and ``session_catalog``, for that connection only. A copy
@@ -47,7 +49,7 @@ SHOWN = """
             FROM line
             JOIN main.sessions AS below ON below.session_id = line.id
             JOIN main.sessions AS above
-              ON above.session_id = below.parent_session_id
+              ON above.session_id IN (below.parent_session_id, below.parent_thread_id)
               OR (
                   above.source = below.source
                   AND above.username = below.username

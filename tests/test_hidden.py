@@ -14,6 +14,7 @@ from click.testing import CliRunner
 
 from logpile.backup import discover_raw_paths
 from logpile.cli import cli
+from logpile.db import init_db
 from logpile.hidden import HiddenListError, hide, matcher, read_list
 from logpile.sync import SyncLimits, sync_sessions
 from logpile.web.app import create_app
@@ -329,6 +330,59 @@ def test_the_list_is_found_beside_a_link_and_beside_the_real_file(place, tmp_pat
     assert read_list(link) == {digest(name) for name in (*LISTED, "x")}
 
 
+@pytest.mark.parametrize("link", ["parent_session_id", "thread_id"])
+def test_each_link_to_the_session_above_is_enough(tmp_path, link):
+    """Usually the index has both, but a sync can stop before it has set them."""
+
+    db = tmp_path / "made-up.db"
+    init_db(db)
+    rows = [(CODEX[0], "t1", None, None), ("kid", "t2", None, None)]
+    rows += [("agent-kid", None, None, "kid"), ("other", "t4", None, None)]
+    if link == "parent_session_id":
+        rows[1] = ("kid", "t2", CODEX[0], None)
+    else:
+        rows[1] = ("kid", "t2", None, "t1")
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO sessions (session_id, thread_id, parent_session_id, "
+            "parent_thread_id, source, username, source_path, shared_path) "
+            "VALUES (?, ?, ?, ?, 'codex', 'trial', '/h/x.jsonl', '')",
+            rows,
+        )
+    close(db)
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        hide(conn, db)
+        for view in ("sessions", "session_catalog"):
+            shown = conn.execute(f"SELECT session_id FROM {view}").fetchall()
+            assert shown == [("other",)]
+
+
+def test_the_page_gets_the_database_by_the_name_it_was_given(
+    place, tmp_path, monkeypatch
+):
+    """Otherwise a list beside a link would hide sessions in searches only."""
+
+    seen = []
+
+    def start(command, **options):
+        if "build" in command or "start" in command:
+            seen.append(options["env"]["LOGPILE_DB_PATH"])
+        if "start" in command:
+            raise SystemExit(0)
+
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    monkeypatch.setattr("subprocess.run", start)
+    monkeypatch.setattr("subprocess.Popen", start)
+    link = tmp_path / "link.db"
+    link.symlink_to(place)
+    close(link)
+    assert run("serve", "--db", link).exit_code == 0
+    assert seen == [str(link)] * 2
+    Path(f"{link}.hidden").write_text("not a hash\n")
+    assert "Nothing is shown, because the list" in run("serve", "--db", link).output
+    assert len(seen) == 2
+
+
 def test_an_older_index_shows_nothing_beside_a_list(tmp_path):
     db = tmp_path / "old.db"
     with contextlib.closing(sqlite3.connect(db)) as conn:
@@ -427,6 +481,8 @@ def test_uploads_and_cloud_searches_do_not_run_beside_a_list(
     elsewhere = tmp_path / "other.db"
     commands += [
         ("sync", "--backend", "cloud", "--db", place, *url),
+        ("sync", "--backend", "cloud", "--db", elsewhere, *url),
+        ("backup", "plan", "--db", elsewhere),
         ("search", "x", "--raw", "--backend", "cloud", "--db", elsewhere, *url),
         ("show", BELOW, "--backend", "cloud", "--db", elsewhere, *url),
         ("backup", "push", "--db", elsewhere, *url),
@@ -454,10 +510,18 @@ registerHooks({
     return next(/^\\.\\/[\\w-]+$/.test(name) ? name + ".ts" : name, context);
   },
 });
-const { lib, ids, secret, cases, hashes } = JSON.parse(process.env.ASKED);
-const { hiddenMatcher } = await import(lib + "/hidden.ts");
+const { lib, ids, secret, cases, hashes, lists } = JSON.parse(process.env.ASKED);
+const { hiddenMatcher, readHiddenList } = await import(lib + "/hidden.ts");
+if (lists) {
+  const read = (path) => {
+    try { return [...readHiddenList(path)].sort(); } catch { return "refused"; }
+  };
+  console.log(JSON.stringify(lists.map(read)));
+  process.exit();
+}
 const page = await import(lib + "/db.ts");
 const hidden = hiddenMatcher(new Set(hashes));
+try { page.getDashboardStats(); } catch { page.getDashboardStats(); }
 const asked = [[], ["trial"], [{}], [{ q: secret, query: secret, limit: 50 }]];
 const answers = {};
 let failed = 0;
@@ -479,30 +543,66 @@ console.log(JSON.stringify({
 """
 
 
-def test_the_web_page_hides_the_same_sessions(place):
+def ask_page(place, **asked):
     node = shutil.which("node")
     if node is None:
         pytest.skip("no Node here")
     lib = Path(__file__).parent.parent / "web" / "src" / "lib"
-    asked = {
-        "lib": lib.as_uri(),
-        "ids": sorted(HIDDEN),
-        "secret": SECRET,
-        "cases": CASES,
-        "hashes": [digest(name) for name in LISTED],
-    }
+    asked = json.dumps({"lib": lib.as_uri(), **asked})
+    result = subprocess.run(
+        [node, "--experimental-strip-types", "--input-type=module", "-e", PAGE],
+        env={**os.environ, "ASKED": asked, "LOGPILE_DB_PATH": str(place)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if any(w in result.stderr for w in ("bad option", "registerHooks", "node:sqlite")):
+        pytest.skip("this Node is too old")
+    return result
 
+
+def test_the_web_page_reads_every_list_as_the_commands_do(tmp_path):
+    one, two = digest("one"), digest("two")
+    contents = [
+        f"{one}\n{two}\n",
+        f"# note\r{one}\r\n  {two.upper()}  -\n\n",
+        f"{one}\n{two[:40]}",
+        f"{one} {two}\n",
+        "",
+        "# note\n",
+    ]
+    places = []
+    for number, content in enumerate(contents):
+        places.append(tmp_path / f"{number}.db")
+        Path(f"{places[-1]}.hidden").write_bytes(content.encode())
+    none, dangling, link = (tmp_path / f"{n}.db" for n in ("none", "gone", "link"))
+    Path(f"{dangling}.hidden").symlink_to("nowhere")
+    link.symlink_to(places[0])
+    places += [none, dangling, link]
+    for place in places:
+        place.touch()
+
+    def read(place):
+        try:
+            return sorted(read_list(place))
+        except HiddenListError:
+            return "refused"
+
+    both = sorted([one, two])
+    wanted = [both, both, *["refused"] * 4, [], "refused", both]
+    assert [read(place) for place in places] == wanted
+    result = ask_page(tmp_path, lists=[str(place) for place in places])
+    assert json.loads(result.stdout) == wanted, result.stderr
+
+
+def test_the_web_page_hides_the_same_sessions(place):
     def ask():
-        return subprocess.run(
-            [node, "--experimental-strip-types", "--input-type=module", "-e", PAGE],
-            env={
-                **os.environ,
-                "ASKED": json.dumps(asked),
-                "LOGPILE_DB_PATH": str(place),
-            },
-            capture_output=True,
-            text=True,
-            check=False,
+        return ask_page(
+            place,
+            ids=sorted(HIDDEN),
+            secret=SECRET,
+            cases=CASES,
+            hashes=[digest(name) for name in LISTED],
         )
 
     def leaking(result):
@@ -511,10 +611,6 @@ def test_the_web_page_hides_the_same_sessions(place):
         return {name for name, answer in answers.items() if leaks(json.dumps(answer))}
 
     open_page = ask()
-    if any(
-        w in open_page.stderr for w in ("bad option", "registerHooks", "node:sqlite")
-    ):
-        pytest.skip("this Node is too old")
     # Sessions, tool calls, commands and the publish queue: without a list all leak.
     assert len(leaking(open_page)) >= 6, open_page.stdout
     close(place)

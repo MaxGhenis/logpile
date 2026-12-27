@@ -19,7 +19,7 @@ const SHOWN = `
       FROM line
       JOIN main.sessions AS below ON below.session_id = line.id
       JOIN main.sessions AS above
-        ON above.session_id = below.parent_session_id
+        ON above.session_id IN (below.parent_session_id, below.parent_thread_id)
         OR (
           above.source = below.source
           AND above.username = below.username
