@@ -13,10 +13,10 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from logpile import apfs
+from logpile import apfs, sync
 from logpile.backup import discover_raw_paths
 from logpile.cli import cli
-from logpile.db import get_db, init_db
+from logpile.db import get_db, init_db, set_session_visibility
 from logpile.hidden import HiddenListError, hide, matcher, read_list
 from logpile.search import backfill_search_index
 from logpile.sync import SyncLimits, reconcile_session_storage, sync_sessions
@@ -448,6 +448,78 @@ def test_listed_codex_stem_links_the_whole_family_without_reading_it(
         assert row["visibility"] == "unlisted"
         assert Path(row["shared_path"]).read_bytes() == parent.read_bytes()
         assert SECRET in row["first_user_message"]
+
+
+def test_listed_codex_rows_follow_moves_users_and_the_list(tmp_path, monkeypatch):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    live, archive = home / ".codex/sessions", home / ".codex/archived_sessions"
+    live.mkdir(parents=True)
+    archive.mkdir()
+    parent, child = [live / f"{name}.jsonl" for name in CODEX[:2]]
+    marked = live / f"{CODEX[4]}.jsonl"
+    parent.write_text(rollout(parent.stem, "parent"))
+    child.write_text(rollout(child.stem, SECRET, fork=parent.stem))
+    listing = Path(f"{db}.hidden")
+
+    def shown():
+        with get_db(db) as conn:
+            hide(conn, db)
+            return {row[0] for row in conn.execute("SELECT session_id FROM sessions")}
+
+    sync_sessions(shared, db, "trial", "x", home)
+    assert shown() == {parent.stem, child.stem}
+
+    # The listed name is that of the folder the parent moves to.
+    listing.write_text(digest(archive.name))
+    moved = parent.rename(archive / parent.name)
+    with unopened([moved], monkeypatch):
+        sync_sessions(shared, db, "trial", "x", home)
+        assert shown() == set()
+
+    # Another user name, a new fork and a parent that was never read.
+    fork = live / f"{CODEX[2]}.jsonl"
+    listing.write_text(digest(parent.stem) + "\n" + digest(marked.stem))
+    marked.write_text(rollout(marked.stem, "logpile:private " + SECRET))
+    fork.write_text(rollout(fork.stem, SECRET, fork=parent.stem))
+    with unopened([moved, marked], monkeypatch):
+        sync_sessions(shared, db, "another", "x", home)
+        assert shown() == set()
+        # A listed file that is gone still hides what came from it.
+        marked.rename(tmp_path / "away")
+        sync_sessions(shared, db, "another", "x", home)
+        with get_db(db) as conn:
+            ids = {row[0] for row in conn.execute("SELECT session_id FROM sessions")}
+        assert marked.stem in ids
+
+    # Off the list, a session that a sync wouldn't take leaves no row behind.
+    (tmp_path / "away").rename(marked)
+    listing.unlink()
+    sync_sessions(shared, db, "another", "x", home)
+    assert shown() == {parent.stem, child.stem, fork.stem}
+
+
+def test_private_need_not_wait_for_the_scan_beside_a_list(tmp_path, monkeypatch):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    day = home / ".codex/sessions"
+    day.mkdir(parents=True)
+    parent, other = [day / f"{name}.jsonl" for name in (CODEX[0], CODEX[4])]
+    for path in (parent, other):
+        path.write_text(rollout(path.stem, "text"))
+    sync_sessions(shared, db, "trial", "x", home)
+    Path(f"{db}.hidden").write_text(digest(parent.stem))
+    find = sync.hidden.hidden_sessions
+
+    def meanwhile(conn, listed):
+        assert not conn.in_transaction
+        with get_db(db) as second, pytest.warns(RuntimeWarning, match="again"):
+            set_session_visibility(second, other.stem, "private", shared_dir=shared)
+        return find(conn, listed)
+
+    monkeypatch.setattr(sync.hidden, "hidden_sessions", meanwhile)
+    sync_sessions(shared, db, "trial", "x", home)
+    with get_db(db) as conn:
+        query = "SELECT visibility FROM sessions WHERE session_id = ?"
+        assert conn.execute(query, (other.stem,)).fetchone()[0] == "private"
 
 
 def test_fork_indexed_before_listed_parent_is_filtered_as_soon_as_it_arrives(

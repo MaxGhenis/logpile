@@ -1763,8 +1763,9 @@ def _preflight_shared_copy_volume(
             and _is_claude_workflow_journal(discovered.path)
         )
     ]
-    if gate.listed:
+    if conn is not None:
         hidden.remember_codex_parents(conn, gate.listed, username, transcripts)
+    if gate.listed:
         gate.hidden = hidden.hidden_sessions(conn, gate.listed)
         transcripts = [item for item in transcripts if not gate.is_hidden(item.path)]
     if gate.rules.in_use:

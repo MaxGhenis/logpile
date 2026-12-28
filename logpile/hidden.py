@@ -143,17 +143,30 @@ def matcher(hashes: frozenset[str]):
 
 
 def remember_codex_parents(conn, listed, username, transcripts) -> None:
-    """A fork names its parent's thread, even when only the stem is listed."""
+    """A fork names its parent's thread, even when only the stem is listed.
+
+    Rows whose names left the list go again: the next look reads those files.
+    """
+    from .db import BARE_CODEX
+
+    rows = []
     for item in transcripts:
-        if item.source.startswith("codex") and listed(item.path):
+        if listed and item.source.startswith("codex") and listed(item.path):
             stem = item.path.stem
             thread = stem[-36:] if _UUID.fullmatch(stem[-36:].lower()) else None
-            conn.execute(
-                """INSERT INTO sessions
-                   (session_id, source, source_path, username, thread_id, shared_path, is_private)
-                   VALUES (?, 'codex', ?, ?, ?, '', 1) ON CONFLICT(session_id) DO NOTHING""",
-                (stem, str(item.path), username, thread),
-            )
+            rows.append((stem, str(item.path), username, thread))
+    bare = f"SELECT session_id, source_path FROM sessions s WHERE {BARE_CODEX}"
+    gone = [(k,) for k, p in conn.execute(bare) if not (listed and listed(k, p))]
+    conn.executemany("DELETE FROM sessions WHERE session_id = ?", gone)
+    conn.executemany(
+        """INSERT INTO sessions
+           (session_id, source, source_path, username, thread_id, shared_path, is_private)
+           VALUES (?, 'codex', ?, ?, ?, '', 1) ON CONFLICT(session_id) DO UPDATE
+           SET source_path = excluded.source_path, username = excluded.username""",
+        rows,
+    )
+    # The corpus scan comes next, and nobody should wait for it.
+    conn.commit()
 
 
 def hidden_sessions(conn: sqlite3.Connection, listed) -> set[str]:
