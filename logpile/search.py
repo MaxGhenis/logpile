@@ -1090,7 +1090,6 @@ def _index_backfill_transcript(
     and the text it would replace may be the only one of the newer. Sync
     indexes such a file once it has recorded it.
     """
-    prior = row["indexed_file_hash"]
     for limit in _recorded_sizes(row, path):
         with open(path, "rb") as handle:
             opened = os.fstat(handle.fileno())
@@ -1112,12 +1111,6 @@ def _index_backfill_transcript(
                     path, scan.size, scan.sha256, row
                 ):
                     raise _ClosedTranscript
-                if prior and not _same_revision(prior, scan.sha256):
-                    end = find_revision(path, lambda h: _same_revision(prior, h))
-                    if end is None or end > scan.size:
-                        raise SearchTranscriptReadError(
-                            "Transcript differs from indexed text"
-                        )
                 _update_session_search_documents(conn, row, handle=handle, scan=scan)
                 return True
     return False

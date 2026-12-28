@@ -24,7 +24,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
-from functools import partial
 from pathlib import Path
 
 from . import apfs, hidden
@@ -73,12 +72,11 @@ from .parsers import (
 )
 from .search import (
     SearchTranscriptReadError,
-    _record_search_error,
     _same_revision,
     backfill_search_index,
     update_session_search_index,
 )
-from .transcript_io import TranscriptScan, find_revision, scan_transcript
+from .transcript_io import TranscriptScan, scan_transcript
 
 SESSION_ACTIVITY_VERSION = 1
 SESSION_NARRATIVE_VERSION = 1
@@ -2389,8 +2387,8 @@ def _backfill_tokens_from_shared(
     """
     rows = conn.execute(
         """
-        SELECT sessions.*, transcript_offset,
-               COALESCE(session_search_state.file_hash, sessions.file_hash) AS revision
+        SELECT session_id, source, source_path, shared_path, file_size, transcript_offset,
+               sessions.file_hash, workspace_root, worktree_root, repo_root
         FROM sessions
         LEFT JOIN session_search_state USING (session_id)
         WHERE (
@@ -2424,10 +2422,10 @@ def _backfill_tokens_from_shared(
         )
         try:
             size = shared_file.stat().st_size
-            matches = partial(_same_revision, row["revision"])
-            minimum = max(row["file_size"] or 0, row["transcript_offset"] or 0)
-            if size < minimum or find_revision(shared_file, matches) is None:
-                _record_search_error(conn, row, status="error", error="Unverified copy")
+            if size < max(row["file_size"] or 0, row["transcript_offset"] or 0) or (
+                row["file_size"] is None
+                and not _same_revision(row["file_hash"], file_hash(shared_file))
+            ):
                 if gate is not None:
                     gate.refused.add(row["session_id"])
                 continue

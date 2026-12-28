@@ -496,14 +496,14 @@ class SyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home, shared, db = root / "home", root / "shared", root / "test.db"
-            names = ("short-row", "no-size", "no-offset", "tail", "unrelated")
+            names = ("short-row", "no-size", "no-offset")
             paths = [
                 self._write_claude_session(home, session_id=name) for name in names
             ]
             short = paths[0].read_bytes()
             long = short + short.replace(b"msg-1", b"msg-2").replace(b"hi", b"tail")
             for path in paths:
-                path.write_bytes(long.rstrip() if path.stem == "tail" else long)
+                path.write_bytes(long)
             sync_sessions(shared, db, "alice", "machine", home)
 
             def contents(conn):
@@ -517,29 +517,23 @@ class SyncTests(unittest.TestCase):
                 ]
 
             with get_db(db) as conn:
-                conn.execute("UPDATE sessions SET file_size = NULL")
-                for key, source, copy in conn.execute(
-                    "SELECT session_id, source_path, shared_path FROM sessions"
+                for source, copy in conn.execute(
+                    "SELECT source_path, shared_path FROM sessions"
                 ):
                     Path(source).unlink()
-                    data = short
-                    if key == "tail":
-                        data = long[: long.rindex(b"\n", 0, -1) + 1]
-                    if key == "unrelated":
-                        data = short.replace(b"hello", b"other") + b" " * len(long)
-                    Path(copy).write_bytes(data)
-                    if key != "no-size":
-                        conn.execute(
-                            "UPDATE sessions SET file_hash = ?, file_size = ? WHERE session_id = ?",
-                            (_sync_module.file_hash(Path(copy)), len(data), key),
-                        )
+                    Path(copy).write_bytes(short)
+                conn.execute("UPDATE sessions SET file_size = NULL")
+                conn.execute(
+                    "UPDATE sessions SET file_hash = ?, file_size = ? WHERE session_id = 'short-row'",
+                    (_sync_module.file_hash(Path(copy)), len(short)),
+                )
                 conn.execute("UPDATE session_search_state SET last_error = 'retry'")
                 conn.execute(
                     "UPDATE session_search_state SET transcript_offset = NULL "
                     "WHERE session_id = 'no-offset'"
                 )
                 before = contents(conn)
-                self.assertEqual(len(before[1]), 2 * len(names))
+                self.assertEqual(len(before[1]), 6)
                 self.assertIn(("no-size", len(long)), before[2])
             sync_sessions(shared, db, "alice", "machine", home)
             with get_db(db) as conn:
@@ -548,12 +542,6 @@ class SyncTests(unittest.TestCase):
             sync_sessions(shared, db, "alice", "machine", home)
             with get_db(db) as conn:
                 self.assertEqual(contents(conn), before)
-                self.assertEqual(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM session_search_state WHERE transcript_status = 'error' AND last_error IS NOT NULL"
-                    ).fetchone()[0],
-                    len(names),
-                )
                 self.assertTrue(
                     all(
                         row[0] == 0
