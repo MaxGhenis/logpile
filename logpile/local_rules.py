@@ -310,6 +310,8 @@ class Gate:
         }
 
     def is_hidden(self, path: Path) -> bool:
+        if self.key(path) in self.hidden:
+            return True
         if self.listed and (self.listed(path) or self.hidden.intersection(path.parts)):
             self.hidden.add(path.stem)
         if self.listed and path.is_symlink():
@@ -418,7 +420,7 @@ class Gate:
     def closed_rows(self, rows: Iterable[Any]) -> set[str]:
         """The sessions among these rows of the index whose files stay closed."""
 
-        if not self.rules.in_use:
+        if not self.rules.in_use and not self.listed:
             return set()
         rows = list(rows)
         names = {row["session_id"]: self._names(None, row) for row in rows}
@@ -428,6 +430,7 @@ class Gate:
             for row in rows
             if row["session_id"] in self._copies
             or Path(row["source_path"]).is_symlink()
-            or not any(row[column] for column in _FOLDER_COLUMNS)
+            or (row["shared_path"] and Path(row["shared_path"]).is_symlink())
+            or (self.rules.in_use and not any(row[c] for c in _FOLDER_COLUMNS))
             or not self.rules.allow(names[row["session_id"]])
         }

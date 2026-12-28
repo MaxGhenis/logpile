@@ -450,6 +450,18 @@ class IncrementalParseTests(unittest.TestCase):
         )(path)
         self.assertEqual(_plain(FULL_PARSERS[source](path)), _plain(legacy))
 
+    def test_marked_agent_uses_its_id_even_after_an_append(self):
+        user = {"type": "user", "message": {"content": "logpile" + ":private"}}
+        agent = {"type": "assistant", "agentId": "a1", "message": {}}
+        data = _serialize([user, agent], False, None)
+        self._run_appends("claudecode", data, [data.index(b"\n") + 1])
+        path = self.root / "claudecode-session.jsonl"
+        for parser in (
+            FULL_PARSERS["claudecode"],
+            legacy_parsers.parse_claudecode_session,
+        ):
+            self.assertEqual(parser(path).session_id, "agent-a1")
+
     def test_codex_empty_timestamps_match_the_legacy_parser(self):
         path = self._write(
             "empty-ts.jsonl",

@@ -2300,8 +2300,6 @@ def parse_claudecode_session(path: Path) -> SessionInfo | PrivateSessionMarker |
 
     if load_stats.io_errors or not record_count:
         return None
-    if private_marker:
-        return PrivateSessionMarker(path.stem, "claudecode", private_marker)
 
     (
         session_id,
@@ -2315,6 +2313,8 @@ def parse_claudecode_session(path: Path) -> SessionInfo | PrivateSessionMarker |
         agent_id=agent_id,
         sidechain_flag=sidechain_flag,
     )
+    if private_marker:
+        return PrivateSessionMarker(session_id, "claudecode", private_marker)
     if fallback_day is None:
         fallback_day = _fallback_usage_day(path, ())
     workspace_root = project

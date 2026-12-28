@@ -255,6 +255,99 @@ class VisibilityArtifactTests(unittest.TestCase):
             )
             self.assertEqual(visibility, "public")
 
+    def test_appended_marker_moves_the_stored_copy_at_the_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, db, source = self._paths(Path(td))
+            _write_session(source, "initial")
+            sync_sessions(shared, db, "alice", "machine", home)
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "publish",
+                    "approve",
+                    source.stem,
+                    "--db",
+                    str(db),
+                    "--shared",
+                    str(shared),
+                    "--visibility",
+                    "public",
+                    "--force",
+                ],
+            )
+            self.assertEqual(result.exit_code, 0, result.output)
+            old = source.read_bytes()
+            copy = next(shared.rglob(source.name))
+            inode = copy.stat().st_ino
+            source.write_bytes(old + old.replace(b"initial", b"logpile:private"))
+            usage = namedtuple("usage", "total used free")(20_000, 0, 20_000)
+            with (
+                mock.patch.object(sync, "list_local_snapshots", return_value=()),
+                mock.patch.object(
+                    sync, "_clone_to_temporary_sibling", return_value=None
+                ),
+                mock.patch.object(sync.shutil, "disk_usage", return_value=usage),
+            ):
+                sync_sessions(
+                    shared,
+                    db,
+                    "alice",
+                    "machine",
+                    home,
+                    limits=sync.SyncLimits(
+                        disk=diskguard.DiskGuardPolicy(min_free_bytes=19_800)
+                    ),
+                )
+            with _connect(db) as conn:
+                visibility, path, size = conn.execute(
+                    "SELECT visibility, shared_path, file_size FROM sessions"
+                ).fetchone()
+            self.assertEqual(visibility, "private")
+            self.assertEqual(size, len(old))
+            self.assertFalse(copy.exists())
+            self.assertEqual(Path(path).stat().st_ino, inode)
+            self.assertEqual(Path(path).read_bytes(), old)
+            sync_sessions(shared, db, "alice", "machine", home)
+            self.assertEqual(Path(path).read_bytes(), source.read_bytes())
+
+    def test_agent_cannot_take_another_destination_or_a_live_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, db, base = self._paths(Path(td))
+
+            def agent(parent, name, key):
+                path = base.parent / parent / "subagents" / name
+                _write_session(path, key)
+                records = [json.loads(line) for line in path.read_text().splitlines()]
+                records[0]["agentId"] = key
+                path.write_text("".join(json.dumps(r) + "\n" for r in records))
+                return path
+
+            first = agent("p1", "review.jsonl", "first")
+            live = agent("p1", "live.jsonl", "live")
+            sync_sessions(shared, db, "alice", "machine", home)
+            original = first.read_bytes()
+            first.unlink()
+            agent("p2", "review.jsonl", "other-longer")
+            duplicate = agent("p2", "second.jsonl", "live")
+            duplicate.write_bytes(live.read_bytes() * 2)
+            with _connect(db) as conn:
+                conn.execute(
+                    "UPDATE sessions SET token_version=0 WHERE session_id='agent-first'"
+                )
+                before = conn.execute(
+                    "SELECT * FROM sessions ORDER BY session_id"
+                ).fetchall()
+            sync_sessions(shared, db, "alice", "machine", home)
+            with _connect(db) as conn:
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT * FROM sessions ORDER BY session_id"
+                    ).fetchall(),
+                    before,
+                )
+            self.assertEqual(next(shared.rglob(first.name)).read_bytes(), original)
+            self.assertFalse(list(shared.rglob(duplicate.name)))
+
     def test_agent_moves_and_markers_use_the_internal_id(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home, shared, db, source = self._paths(Path(td))

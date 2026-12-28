@@ -147,7 +147,7 @@ def hidden_sessions(conn: sqlite3.Connection, listed) -> set[str]:
     conn.create_function("logpile_hidden", 6, listed, deterministic=True)
     sql = f"SELECT session_id, source_path, thread_id FROM main.sessions own WHERE NOT ({SHOWN})"
     # A Claude agent's id need not be the stem of its file.
-    return {n for key, p, t in conn.execute(sql) for n in (key, Path(p).stem, t) if n}
+    return {n for key, p, t in conn.execute(sql) for n in (key, p, t) if n}
 
 
 def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:

@@ -24,6 +24,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
+from functools import partial
 from pathlib import Path
 
 from . import apfs, hidden
@@ -75,7 +76,7 @@ from .search import (
     backfill_search_index,
     update_session_search_index,
 )
-from .transcript_io import TranscriptScan, scan_transcript
+from .transcript_io import TranscriptScan, find_revision, scan_transcript
 
 SESSION_ACTIVITY_VERSION = 1
 SESSION_NARRATIVE_VERSION = 1
@@ -405,7 +406,14 @@ class PrivateStorageTransition:
     def install(self, src, stored, **options):
         staged = _temporary_sibling(self.archive_path, "staged")
         try:
-            _secure_copy_file(src, staged, **options)
+            try:
+                _secure_copy_file(src, staged, **options)
+            except _CopyDeferred:
+                if not stored or "private_root" not in options or _CONTROL.get():
+                    raise
+                if _lexists(self.archive_path):
+                    raise
+                os.link(stored, staged, follow_symlinks=False)
             if stored and not _contains_copy(staged, stored):
                 raise OSError(errno.EIO, "archival copy hash mismatch")
             _install_copy(staged, self.archive_path, self)
@@ -971,7 +979,7 @@ _AFTER_FULL_COPY: ContextVar[Callable[[], None]] = ContextVar(
 _CONTROL: ContextVar[_SyncControl | None] = ContextVar("control", default=None)
 
 
-class _CopyDeferred(Exception):
+class _CopyDeferred(StorageSafetyError):
     """Unwind the current storage transition and stop at this session."""
 
 
@@ -1045,7 +1053,7 @@ def _secure_copy_file(
         size = size_limit if size_limit is not None else src.stat().st_size
         if shutil.disk_usage(dst.parent).free < size + floor:
             if not control:
-                raise StorageSafetyError("Full copy would breach the free-space floor")
+                raise _CopyDeferred("Full copy would breach the free-space floor")
             control.stop_reason = "full copy would drop below the free-space floor"
             control._hard_stop = True
             raise _CopyDeferred
@@ -1225,6 +1233,13 @@ def _copy_session(src: Path, dst: Path) -> bool:
 
 def _check_storage_paths(*paths):
     control = _CONTROL.get()
+    if control:
+        for path in paths[:-1]:
+            if path != paths[-1] and (owner := control.owners.get(str(path))):
+                control.gate.refused.add(owner)
+                raise PermissionError("Another session owns this destination")
+    if control and control.gate.listed and control.gate.listed(*paths):
+        raise PermissionError("Hidden storage path")
     if control and not control.gate.rules.allow(str(p) for p in paths if p):
         raise PermissionError("Local rules keep this storage path closed")
 
@@ -2403,8 +2418,8 @@ def _backfill_tokens_from_shared(
         try:
             size = shared_file.stat().st_size
             if size < max(row["file_size"] or 0, row["transcript_offset"] or 0) or (
-                row["file_size"] is None
-                and not _same_revision(row["revision"], file_hash(shared_file))
+                find_revision(shared_file, partial(_same_revision, row["revision"]))
+                is None
             ):
                 if gate is not None:
                     gate.refused.add(row["session_id"])
@@ -2607,9 +2622,14 @@ def _tighten_private_marker(
 ) -> None:
     storage_row = dict(existing_row)
     storage_row["source_path"] = str(jsonl_path)
-    transition = prepare_private_session_storage(
-        storage_row, shared_dir=shared_dir, size_limit=file_stat.st_size
-    )
+    try:
+        transition = prepare_private_session_storage(
+            storage_row, shared_dir=shared_dir, size_limit=file_stat.st_size
+        )
+    except _CopyDeferred:
+        if existing_row["shared_path"]:
+            _restrict_kept_session(conn, existing_row, jsonl_path, shared_dir)
+        raise
     try:
         if (
             not _harden_managed_artifact(
@@ -3021,6 +3041,9 @@ def _restrict_kept_session(conn, row, source: Path, shared_dir: Path) -> None:
                 transition.rollback()
             raise
     elif row["visibility"] == "public":
+        sql = "SELECT visibility FROM sessions WHERE session_id = ?"
+        if conn.execute(sql, (key,)).fetchone()[0] != "public":
+            return
         reason = "source changed; publication revoked and requeued"
         transition_session_visibility(
             conn,
@@ -3087,6 +3110,7 @@ def sync_sessions(
     Discover, parse, and copy sessions.
     Returns tuple-compatible counts plus a typed completion status.
 
+    A second hard link to a closed file cannot be recognized.
     Known hidden descendants stay unopened. When only the transcript names
     a hidden parent, sync can read it to learn that, but won't copy or index it.
 
@@ -3214,6 +3238,7 @@ def _sync_sessions(
                 """
                 SELECT
                     session_id,
+                    thread_id,
                     username,
                     file_hash,
                     visibility,
@@ -3257,6 +3282,7 @@ def _sync_sessions(
         gate = Gate(load_local_rules(home, conn), conn, repository_roots())
         control.gate = gate
         gate.aliases = {r["source_path"]: k for k, r in existing.items()}
+        control.owners = {r["shared_path"]: k for k, r in existing.items()}
         if hashes := control.hidden_hashes:
             gate.listed = hidden.matcher(hashes)
             gate.hidden = hidden.hidden_sessions(conn, gate.listed)
@@ -3324,6 +3350,11 @@ def _sync_sessions(
                 ).fetchone()
 
         def loses_copy(row, path: Path, scan: TranscriptScan) -> bool:
+            if row and row["session_id"] != path.stem:
+                old = Path(row["source_path"])
+                if old != path and old.exists():
+                    gate.refused.add(row["session_id"])
+                    return True
             stored = row and row["shared_path"]
             if stored and not _contains_copy(path, Path(stored), scan.size):
                 gate.refused.add(row["session_id"])
@@ -3742,8 +3773,12 @@ def _sync_sessions(
             nonlocal new_count, updated_count, skipped_count, affected_native
             # ── Codex sessions ─────────────────────────────────────────────────────
             seen_codex_stems: set[str] = set()
-            for codex_root in codex_session_roots(home):
-                for jsonl_path in sorted(codex_root.rglob("*.jsonl")):
+            threads = (r["thread_id"] for r in existing.values())
+            parents = dict.fromkeys(threads) if gate.listed else {}
+            deferred = []
+            for codex_root in (*codex_session_roots(home), None):
+                paths = sorted(codex_root.rglob("*.jsonl")) if codex_root else deferred
+                for jsonl_path in paths:
                     parse_slot.release()
                     if control.should_stop():
                         return
@@ -3752,7 +3787,7 @@ def _sync_sessions(
                         continue
 
                     session_id = jsonl_path.stem  # full filename stem as unique ID
-                    if session_id in seen_codex_stems:
+                    if codex_root and session_id in seen_codex_stems:
                         skipped_count += 1
                         continue
                     seen_codex_stems.add(session_id)
@@ -3950,6 +3985,18 @@ def _sync_sessions(
                     if gate.hides_lineage(info):
                         skipped_count += 1
                         continue
+                    if gate.listed and not existing_row:
+                        parent = parents[info.thread_id] = info.parent_thread_id
+                        trail = set()
+                        while parent and parent in parents and parent not in trail:
+                            trail.add(parent)
+                            parent = parents[parent]
+                        if parent in gate.hidden:
+                            skipped_count += 1
+                            continue
+                        if codex_root and parent and parent not in trail:
+                            deferred.append(jsonl_path)
+                            continue
                     # Use leaf of cwd as project name
                     project = (
                         Path(info.project).name

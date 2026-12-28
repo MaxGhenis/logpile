@@ -1207,7 +1207,12 @@ def storage_locked(operation):
                     break
                 time.sleep(0.025)
             else:
-                raise StorageSafetyError("Storage lock busy. Please retry shortly.")
+                level = args[1] if len(args) > 1 else kwargs.get("visibility", "")
+                if level.strip().lower() != "private":
+                    raise StorageSafetyError("A running sync has the storage lock.")
+                kwargs["manage_storage"] = False
+                kwargs["warning"] = "Run this command again after the sync."
+                return operation(conn, *args, **kwargs)
             if isinstance(conn, _StorageTransactionConnection):
                 conn._sync_lock = stack.pop_all()
             return operation(conn, *args, **kwargs)
@@ -1229,6 +1234,7 @@ def transition_session_visibility(
     public_without_review: str = "raise",
     manage_storage: bool = True,
     storage_transition=None,
+    warning: str | None = None,
 ) -> VisibilityTransitionResult:
     """Apply one guarded, audited session-visibility transition.
 
@@ -1269,7 +1275,6 @@ def transition_session_visibility(
         # never let a typo become publishable.
         current = "private"
         invalid_current = True
-    warning: str | None = None
     review = None
     if normalized == "public":
         review = _successful_publication_review(conn, session_id, publication_review_id)
@@ -1296,7 +1301,11 @@ def transition_session_visibility(
         )
 
     transition = storage_transition
-    if manage_storage and transition is None and normalized != current:
+    retry = normalized == "private" and shared_dir
+    if retry:
+        root = Path(shared_dir).absolute()
+        retry = Path(row["shared_path"] or "").is_relative_to(root)
+    if manage_storage and transition is None and (normalized != current or retry):
         if shared_dir is None:
             raise ValueError(
                 "shared_dir is required for a stored visibility transition"

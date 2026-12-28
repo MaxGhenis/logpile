@@ -3019,9 +3019,13 @@ def parse_transcript(
     if prefix_unchanged and checkpoint.generation.startswith(MARKER_GENERATION):
         # The first privacy marker lies in the unchanged prefix, so a full
         # parse returns exactly this marker whatever was appended.
+        key = path.stem
+        if source == "claudecode" and checkpoint.offset != scan.size:
+            with path.open("rb") as raw, open_text_range(raw, 0, scan.size) as text:
+                key = _claude_session_identity(path, _iter_jsonl(text))[0]
         return TranscriptParse(
             info=PrivateSessionMarker(
-                path.stem, source, checkpoint.generation[len(MARKER_GENERATION) :]
+                key, source, checkpoint.generation[len(MARKER_GENERATION) :]
             ),
             checkpoint=checkpoint,
             resumed_from=checkpoint.offset,
@@ -3075,7 +3079,11 @@ def parse_transcript(
                     dev=scan.dev,
                     ino=scan.ino,
                 )
+                if scan.size > scan.line_end and source == "claudecode":
+                    return parse_transcript(source, path, scan)
                 result.info = stream.finish(path)
+                if result.info.session_id != path.stem:
+                    result.checkpoint = None
                 return result
             if spool.persistent:
                 stream.settle()

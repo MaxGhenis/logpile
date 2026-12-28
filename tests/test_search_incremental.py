@@ -1244,13 +1244,15 @@ class SearchBackfillTests(unittest.TestCase):
         self.assertEqual((stats.missing, stats.indexed), (0, 0))
         self.assertEqual(_ids(self.conn, "a"), settled)
 
-        # A transcript that comes back is indexed again.
-        path.write_bytes(_line(_user("charlie returned")))
+        # A transcript that comes back with an append is indexed again.
+        path.write_bytes(
+            _line(_user("alpha needle")) + _line(_user("charlie returned"))
+        )
         _set_revision(self.conn, "a", scan_transcript(path))
         stats = backfill_search_index(self.conn)
         self.assertEqual((stats.missing, stats.indexed), (0, 1))
         self.assertTrue(search_sessions(self.conn, "charlie returned"))
-        self.assertEqual(search_sessions(self.conn, "alpha needle"), [])
+        self.assertTrue(search_sessions(self.conn, "alpha needle"))
         self.assertTrue(_is_current(self.conn, "a"))
 
     def test_text_of_an_older_revision_is_kept_but_not_searchable(self):
@@ -1285,9 +1287,8 @@ class SearchBackfillTests(unittest.TestCase):
         backfill_search_index(self.conn)
         first = path.read_bytes()
         path.write_bytes(_line(_user("bravo second")))
-        second = scan_transcript(path)
-        _set_revision(self.conn, "a", second)
-        backfill_search_index(self.conn)
+        # Seed the later revision directly. Backfill cannot replace an unrelated one.
+        _index(self.conn, "a", path)
         for prepare in (self._reset, lambda: None, self._reset):
             prepare()
             path.write_bytes(first)
@@ -1540,8 +1541,11 @@ class SearchBackfillTests(unittest.TestCase):
         )
         row = search._session_row(self.conn, "a")
         search._record_search_error(self.conn, row, status="error", error="busy")
-        self.assertEqual(_checkpoint(self.conn, "a")[:2], (None, None))
-        scan = scan_transcript(path)
+        offset = path.stat().st_size
+        self.assertEqual(_checkpoint(self.conn, "a")[:2], (offset, None))
+        with path.open("ab") as stream:
+            stream.write(_line(_user("new tail")))
+        scan = scan_transcript(path, prefix_offsets=[offset])
         self.assertIsNone(search._resumable_checkpoint(self.conn, "a", scan))
 
     def test_a_reviewed_copy_of_the_same_bytes_replaces_doubtful_text(self):
@@ -2143,15 +2147,29 @@ class TextRetentionPropertyTests(unittest.TestCase):
 
         def index():
             nonlocal shown
+            prior = (_state(conn, "a") or {}).get("file_hash")
+            own = f"needle revision{revision}"
+            available = path.exists() and own in path.read_text()
             with mock.patch("logpile.publish.open_verified_public_artifact", artifact):
                 stats = backfill_search_index(conn, shared_dir=root)
+            # Each edit in this model rewrites the first line. None extends
+            # the recorded revision, so a backfill must keep the old text.
+            if (
+                not public()
+                and available
+                and prior
+                and prior != hashlib.sha256(_line(_user(own))).hexdigest()
+            ):
+                self.assertEqual(stats.errors, 1)
+                self.assertEqual(_state(conn, "a")["file_hash"], prior)
+                shown = None
+                return
             self.assertEqual(stats.errors, 0)
             if public():
                 shown = redacted(revision)
                 held.setdefault(revision, shown)
                 return
-            own = f"needle revision{revision}"
-            if path.exists() and own in path.read_text():
+            if available:
                 held.clear()
                 held[revision] = own
             shown = held.get(revision)

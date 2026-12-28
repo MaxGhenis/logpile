@@ -1081,7 +1081,7 @@ class _ClosedTranscript(Exception):
 
 def _index_backfill_transcript(
     conn: sqlite3.Connection, row: Any, path: Path, gate: Gate | None = None
-) -> bool:
+) -> bool | None:
     """Index exactly the session's recorded revision from ``path``, if it is there.
 
     A live transcript may have grown since sync recorded it, so only the
@@ -1089,7 +1089,9 @@ def _index_backfill_transcript(
     those are not the recorded ones: a disk can come back with an older copy,
     and the text it would replace may be the only one of the newer. Sync
     indexes such a file once it has recorded it.
+    None refuses the session when that revision would displace unrelated text.
     """
+    prior = row["indexed_file_hash"] or row["file_hash"]
     for limit in _recorded_sizes(row, path):
         with open(path, "rb") as handle:
             opened = os.fstat(handle.fileno())
@@ -1111,6 +1113,10 @@ def _index_backfill_transcript(
                     path, scan.size, scan.sha256, row
                 ):
                     raise _ClosedTranscript
+                if prior and not _same_revision(prior, scan.sha256):
+                    end = find_revision(path, lambda h: _same_revision(prior, h))
+                    if end is None or end > scan.size:
+                        return None
                 _update_session_search_documents(conn, row, handle=handle, scan=scan)
                 return True
     return False
@@ -1678,7 +1684,7 @@ class _BackfillRun:
     ) -> None:
         self.conn = conn
         self.excluded = gate.hidden | gate.refused if gate is not None else set()
-        self.gate = gate if gate is not None and gate.rules.in_use else None
+        self.gate = gate
         self.closed: set[str] = set()
         self.shared_dir = shared_dir
         self.batch_size = max(1, batch_size)
@@ -1840,6 +1846,11 @@ class _BackfillRun:
             except (OSError, SearchTranscriptReadError) as exc:
                 failure = failure or exc
                 continue
+            if indexed is None:
+                if self.gate:
+                    self.gate.refused.add(row["session_id"])
+                self.errors += 1
+                return
             if indexed:
                 self.indexed += 1
                 self.indexed_bytes += max(0, int(row["file_size"] or 0))
