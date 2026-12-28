@@ -16,9 +16,10 @@ from click.testing import CliRunner
 from logpile import apfs
 from logpile.backup import discover_raw_paths
 from logpile.cli import cli
-from logpile.db import init_db
+from logpile.db import get_db, init_db
 from logpile.hidden import HiddenListError, hide, matcher, read_list
-from logpile.sync import SyncLimits, sync_sessions
+from logpile.search import backfill_search_index
+from logpile.sync import SyncLimits, reconcile_session_storage, sync_sessions
 from logpile.web.app import create_app
 
 SECRET = "tamarillo"  # In every session that must not be shown.
@@ -333,7 +334,7 @@ def test_hidden_paths_and_descendants_stay_unopened(tmp_path, monkeypatch):
         ).fetchone() == ("retry",)
 
 
-def test_new_descendants_of_hidden_children_are_not_stored(tmp_path, monkeypatch):
+def test_new_descendants_are_skipped_by_path_or_filtered_by_row(tmp_path, monkeypatch):
     db = build(tmp_path)
     close(db)
     home = tmp_path / "home"
@@ -353,12 +354,128 @@ def test_new_descendants_of_hidden_children_are_not_stored(tmp_path, monkeypatch
     with contextlib.closing(sqlite3.connect(db)) as conn:
         assert {
             r[0] for r in conn.execute("SELECT session_id FROM sessions")
-        } == HIDDEN | SHOWN
-    for path in (late, child, fork):
-        assert not list(shared.rglob(path.name))
+        } == HIDDEN | SHOWN | {child.stem, fork.stem}
+        hide(conn, db)
+        assert {r[0] for r in conn.execute("SELECT session_id FROM sessions")} == SHOWN
+    assert not list(shared.rglob(late.name))
+    with unopened([late, child, fork], monkeypatch):
+        sync_sessions(shared, db, "trial", "x", home)
 
 
-def test_new_codex_forks_before_hidden_parents_wait_once(tmp_path, monkeypatch):
+def test_listed_codex_stem_links_the_whole_family_without_reading_it(
+    tmp_path, monkeypatch
+):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    day = home / ".codex/sessions"
+    day.mkdir(parents=True)
+    parent, child, grandchild = [day / f"{name}.jsonl" for name in CODEX[:3]]
+    parent.write_text(rollout(parent.stem, SECRET))
+    child.write_text(rollout(child.stem, SECRET, fork=parent.stem))
+    grandchild.write_text(rollout(grandchild.stem, SECRET, above=child.stem))
+    listing = Path(f"{db}.hidden")
+    listing.write_text(digest(parent.stem))
+    with unopened([parent], monkeypatch):
+        sync_sessions(shared, db, "trial", "x", home)
+        with get_db(db) as conn:
+            assert conn.execute("SELECT count(*) FROM sessions").fetchone()[0] == 3
+            hide(conn, db)
+            assert not conn.execute("SELECT session_id FROM sessions").fetchall()
+        with unopened([child, grandchild, *shared.rglob("*.jsonl")], monkeypatch):
+            assert tuple(sync_sessions(shared, db, "trial", "x", home)) == (0, 0, 3)
+        with get_db(db) as conn:
+            backfill_search_index(conn, shared_dir=shared)
+            assert (
+                reconcile_session_storage(
+                    conn, shared_dir=shared, session_id=parent.stem
+                )
+                == 0
+            )
+        allow, exclude, policy = [
+            tmp_path / name for name in ("allow", "exclude", "policy")
+        ]
+        allow.write_text("/made/up")
+        exclude.write_text("prefix /elsewhere")
+        policy.write_text(
+            json.dumps({"allow": [str(allow)], "exclude": [str(exclude)]})
+        )
+        for args in (
+            ("rules", "apply", "--shared", shared),
+            ("reclone-shared", "--shared", shared),
+            ("stats",),
+            ("status", "--backend", "local"),
+            ("archive", "plan", "--policy", policy),
+        ):
+            result = run(*args, "--db", db)
+            assert result.exit_code == 0, (args, result.output, result.exception)
+        assert "0 archive objects" in result.output
+        with get_db(db) as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (parent.stem,)
+            ).fetchone()
+            assert (
+                row["username"],
+                row["source"],
+                row["source_path"],
+                row["thread_id"],
+            ) == ("trial", "codex", str(parent), parent.stem[-36:])
+            assert (row["visibility"], row["is_private"], row["shared_path"]) == (
+                "private",
+                1,
+                "",
+            )
+            assert (
+                row["file_hash"]
+                is row["first_user_message"]
+                is row["synced_at"]
+                is None
+            )
+            for table in (
+                "session_search_documents",
+                "session_search_state",
+                "message_claims",
+                "native_refresh_queue",
+            ):
+                assert not conn.execute(
+                    f"SELECT 1 FROM {table} WHERE session_id = ?", (parent.stem,)
+                ).fetchone()
+    assert {p.stem for p in shared.rglob("*.jsonl")} == {child.stem, grandchild.stem}
+    listing.unlink()
+    assert sync_sessions(shared, db, "trial", "x", home).new == 1
+    with get_db(db) as conn:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE session_id = ?", (parent.stem,)
+        ).fetchone()
+        assert row["visibility"] == "unlisted"
+        assert Path(row["shared_path"]).read_bytes() == parent.read_bytes()
+        assert SECRET in row["first_user_message"]
+
+
+def test_fork_indexed_before_listed_parent_is_filtered_as_soon_as_it_arrives(
+    tmp_path, monkeypatch
+):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    day = home / ".codex/sessions"
+    day.mkdir(parents=True)
+    parent, child = [day / f"{name}.jsonl" for name in CODEX[:2]]
+    child.write_text(rollout(child.stem, SECRET, fork=parent.stem))
+    sync_sessions(shared, db, "trial", "x", home)
+    Path(f"{db}.hidden").write_text(digest(parent.stem))
+    parent.write_text(rollout(parent.stem, SECRET))
+    child.write_text(child.read_text() + "\n")
+    with unopened([parent, child, *shared.rglob("*.jsonl")], monkeypatch):
+        sync_sessions(shared, db, "trial", "x", home)
+        with get_db(db) as conn:
+            hide(conn, db)
+            assert not conn.execute("SELECT session_id FROM sessions").fetchall()
+            assert conn.execute(
+                "SELECT 1 FROM session_search_documents WHERE session_id = ?",
+                (child.stem,),
+            ).fetchone()
+
+
+def test_new_codex_forks_before_hidden_parents_survive_interruption(
+    tmp_path, monkeypatch
+):
     home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
     day = home / ".codex/sessions"
     root, child, deeper, fork, orphan = CODEX
@@ -393,13 +510,13 @@ def test_new_codex_forks_before_hidden_parents_wait_once(tmp_path, monkeypatch):
             return parsed
 
         patch.setattr(module, "_parse_for_sync", stop_after_orphan)
-        assert sync().new == 0
+        assert sync().new == 3
     assert sync().new == 1
     sync()
     with contextlib.closing(sqlite3.connect(db)) as conn:
         hide(conn, db)
         assert conn.execute("SELECT session_id FROM sessions").fetchall() == [(orphan,)]
-    assert {p.stem for p in shared.rglob("*.jsonl")} == {root, orphan}
+    assert {p.stem for p in shared.rglob("*.jsonl")} == set(CODEX)
 
 
 def test_closed_destination_and_link_target_stay_unopened(tmp_path, monkeypatch):

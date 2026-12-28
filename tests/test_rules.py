@@ -1,9 +1,12 @@
 import json
+import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 from click.testing import CliRunner
 
@@ -441,6 +444,75 @@ class SessionRuleTests(unittest.TestCase):
             self.assertEqual(row["visibility"], "private")
             self.assertEqual(row["visibility_source"], "rule")
             self._assert_private_archive(row["shared_path"], shared)
+
+    def test_rules_apply_keeps_private_copies_when_growth_cannot_fit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            first = self._write_claude_session(home)
+            second = self._write_claude_session(home, session_id="session-2")
+            original = first.read_bytes()
+            sync_sessions(shared, db, "alice", "machine", home)
+            runner = CliRunner()
+            at = ["--db", str(db), "--shared", str(shared)]
+            result = runner.invoke(
+                cli,
+                [
+                    "publish",
+                    "approve",
+                    first.stem,
+                    "--visibility",
+                    "public",
+                    "--force",
+                    *at,
+                ],
+            )
+            self.assertEqual(result.exit_code, 0, result.output)
+            first.write_bytes(original + original.replace(b"msg-1", b"msg-2"))
+            with open_sqlite(db) as conn:
+                create_visibility_rule(
+                    conn,
+                    "alice",
+                    field="project",
+                    match_mode="equals",
+                    pattern="demo",
+                    visibility="private",
+                )
+                conn.commit()
+            with (
+                mock.patch.dict(os.environ, LOGPILE_SYNC_DISK_GUARD="1"),
+                mock.patch("logpile.sync.list_local_snapshots", return_value=()),
+                mock.patch(
+                    "logpile.sync._clone_to_temporary_sibling", return_value=None
+                ),
+                mock.patch.object(
+                    shutil, "disk_usage", return_value=mock.Mock(free=20_000)
+                ),
+                mock.patch.object(
+                    shutil, "copyfileobj", side_effect=AssertionError("full copy")
+                ),
+            ):
+                result = runner.invoke(cli, ["rules", "apply", "--include-manual", *at])
+            self.assertEqual(result.exit_code, 0, (result.output, result.exception))
+            self.assertRegex(result.output, "1 session.*sync")
+            self.assertFalse(list((shared / "alice").rglob("*.jsonl")))
+            with open_sqlite(db) as conn:
+                rows = conn.execute(
+                    "SELECT visibility, shared_path FROM sessions"
+                ).fetchall()
+                self.assertEqual(len(rows), 2)
+                for level, path in rows:
+                    self.assertEqual(level, "private")
+                    self._assert_private_archive(path, shared)
+                    self.assertEqual(Path(path).read_bytes(), original)
+            sync_sessions(shared, db, "alice", "machine", home)
+            with open_sqlite(db) as conn:
+                for path in (first, second):
+                    row = conn.execute(
+                        "SELECT shared_path FROM sessions WHERE session_id = ?",
+                        (path.stem,),
+                    ).fetchone()
+                    self.assertEqual(Path(row[0]).read_bytes(), path.read_bytes())
 
     def test_rules_apply_with_unknown_user_exits_without_touching_sessions(
         self,

@@ -77,6 +77,7 @@ class VisibilityArtifactTests(unittest.TestCase):
             [
                 "publish",
                 "approve",
+                "--force",  # The temporary folder may itself match a review rule.
                 "session-1",
                 "--db",
                 str(db_path),

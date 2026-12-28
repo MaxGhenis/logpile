@@ -1057,6 +1057,7 @@ class SearchIndexTests(unittest.TestCase):
                 [
                     "publish",
                     "approve",
+                    "--force",  # The temporary folder may itself match a review rule.
                     "public-visible",
                     "--db",
                     str(db_path),
@@ -1139,6 +1140,7 @@ class SearchIndexTests(unittest.TestCase):
                 [
                     "publish",
                     "approve",
+                    "--force",  # The temporary folder may itself match a review rule.
                     "public-search",
                     "--db",
                     str(db_path),
@@ -1435,6 +1437,7 @@ class SearchIndexTests(unittest.TestCase):
                 [
                     "publish",
                     "approve",
+                    "--force",  # The temporary folder may itself match a review rule.
                     "public-shadowed",
                     "--db",
                     str(db_path),
@@ -1875,6 +1878,7 @@ class SearchIndexTests(unittest.TestCase):
                 [
                     "publish",
                     "approve",
+                    "--force",  # The temporary folder may itself match a review rule.
                     "stale-public",
                     "--db",
                     str(db_path),

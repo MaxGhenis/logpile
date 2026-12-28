@@ -312,19 +312,13 @@ class Gate:
     def is_hidden(self, path: Path) -> bool:
         if self.key(path) in self.hidden:
             return True
-        if self.listed and (self.listed(path) or self.hidden.intersection(path.parts)):
+        if self.listed and (
+            self.listed(path)
+            or path.is_symlink()
+            or self.hidden.intersection(path.parts)
+        ):
             self.hidden.add(path.stem)
-        if self.listed and path.is_symlink():
-            self.hidden.add(path.stem)
-        return path.stem in self.hidden or self.key(path) in self.hidden
-
-    def hides_lineage(self, info) -> bool:
-        if self.listed and hasattr(info, "thread_id"):
-            own = (info.session_id, info.thread_id)
-            ids = (*own, info.parent_session_id, info.parent_thread_id)
-            if self.listed(*ids) or not self.hidden.isdisjoint(ids):
-                self.hidden.update(filter(None, own))
-        return info.session_id in self.hidden
+        return path.stem in self.hidden
 
     def key(self, path: Path) -> str:
         return self.aliases.get(str(path), path.stem)
@@ -358,7 +352,7 @@ class Gate:
     def allows(self, path: Path, row: Any) -> bool:
         """Whether this transcript may be looked at, as far as is known."""
 
-        if self.is_hidden(path) or path.stem in self.refused:
+        if self.is_hidden(path) or self.key(path) in self.refused:
             return False
         if not self.rules.in_use:
             return True

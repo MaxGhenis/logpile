@@ -713,15 +713,26 @@ changed by this; the publish review has its own check.
 ### Hide single sessions from every search and page
 
 `logpile.db.hidden`, beside the database, lists sessions that Logpile must not
-show, one SHA-256 per line: `printf %s SESSION_ID | shasum -a 256`, with the id
-as `search` prints it. The name of a folder works too, such as a workflow run's.
-Everything below the name that the index can trace to it is hidden too: what lies
-in its folder, and sub-agents and Codex forks at any depth, also those that a
-later sync brings in. These need a line of their own: a branch or a resumed copy
-that Claude Code makes of the session, what a listed Claude sub-agent or an agent
-of a listed workflow run starts itself, and what lies below a session that isn't
-indexed. To change the list, write a new file and move it
-over the old one, so that nobody reads half of it.
+show. Put one SHA-256 on each line. Run `printf %s SESSION_ID | shasum -a 256`
+with the id as `search` prints it. A folder name, such as a workflow run's,
+works too. To change the list, write a new file and move it over the old one
+so that nobody reads half of it.
+
+Sync leaves listed files, files in listed folders and known hidden descendants
+unopened. It keeps any copies and text already indexed. For a listed Codex
+rollout it hasn't seen before, sync records just enough from the filename
+and path to link its thread to its forks, including forks already indexed.
+Removing the entry lets the next sync import the rollout normally.
+
+The filter follows sub-agents and Codex forks as far as the index can trace
+them. If only a new transcript names its hidden parent, sync reads, copies
+and indexes it once. The filter hides it and later syncs skip it. To keep
+that first sync from reading it, list it separately.
+
+Give a Claude Code branch or resumed copy its own line. Do the same for
+agents started by a listed Claude sub-agent or by an agent in a listed
+workflow, and for descendants whose link to a hidden session is missing
+from the index.
 
 - `search` (also `--raw`), `show`, `status`, the publish commands and both web
   pages act as if these sessions weren't there. If the list is empty or can't be
@@ -730,13 +741,11 @@ over the old one, so that nobody reads half of it.
 - `backup plan`, `backup push` and searches in the cloud don't run while there is
   a list: not all of their files and rows can be traced to a session.
 - The encrypted archive (`logpile archive`) doesn't read this list: it has its own.
-- Nothing is deleted. A sync still reads and indexes these sessions;
-  `~/.logpile-ignore` stops that. Its messages can name their files, and so can
-  `reclone-shared -v`.
-- `stats` still counts them, under their projects' names. A session that quotes
-  a hidden one is still shown.
-- It is a filter, not a lock: whoever opens the database file, a copy of it or
-  the shared folder goes around it. A web server that is already running reads
+- Sync messages and `reclone-shared -v` can name files. `stats` still counts
+  hidden sessions. A session that quotes a hidden one is still shown.
+- Anyone opening the database or shared copies directly bypasses the filter.
+  A second hard link can give a file a name sync doesn't recognize.
+  A web server that is already running reads
   the list only when it starts (`web/`) or with each page (`logpile serve --flask`).
 
 ### Publish queue

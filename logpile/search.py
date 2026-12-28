@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Any, TextIO
 
-from .db import SEARCH_INDEX_VERSION, _ensure_column, get_meta, set_meta
+from .db import BARE_CODEX, SEARCH_INDEX_VERSION, _ensure_column, get_meta, set_meta
 from .local_rules import Gate
 from .masking import MASK, mask
 from .parsers import (
@@ -1081,7 +1081,7 @@ class _ClosedTranscript(Exception):
 
 def _index_backfill_transcript(
     conn: sqlite3.Connection, row: Any, path: Path, gate: Gate | None = None
-) -> bool | None:
+) -> bool:
     """Index exactly the session's recorded revision from ``path``, if it is there.
 
     A live transcript may have grown since sync recorded it, so only the
@@ -1089,9 +1089,8 @@ def _index_backfill_transcript(
     those are not the recorded ones: a disk can come back with an older copy,
     and the text it would replace may be the only one of the newer. Sync
     indexes such a file once it has recorded it.
-    None refuses the session when that revision would displace unrelated text.
     """
-    prior = row["indexed_file_hash"] or row["file_hash"]
+    prior = row["indexed_file_hash"]
     for limit in _recorded_sizes(row, path):
         with open(path, "rb") as handle:
             opened = os.fstat(handle.fileno())
@@ -1116,7 +1115,9 @@ def _index_backfill_transcript(
                 if prior and not _same_revision(prior, scan.sha256):
                     end = find_revision(path, lambda h: _same_revision(prior, h))
                     if end is None or end > scan.size:
-                        return None
+                        raise SearchTranscriptReadError(
+                            "Transcript differs from indexed text"
+                        )
                 _update_session_search_documents(conn, row, handle=handle, scan=scan)
                 return True
     return False
@@ -1297,12 +1298,12 @@ def _stale_candidate_ids(conn: sqlite3.Connection) -> list[str]:
     candidates.update(
         row[0]
         for row in conn.execute(
-            """
+            f"""
             SELECT s.session_id FROM sessions AS s
             WHERE NOT EXISTS (
                 SELECT 1 FROM session_search_state AS st
                 WHERE st.session_id = s.session_id
-            )
+            ) AND NOT {BARE_CODEX}
             """
         )
     )
@@ -1560,7 +1561,7 @@ def _id_range_sql(column: str, after: str | None, through: str | None) -> str:
 def _verification_chunk(conn: sqlite3.Connection, after: str | None) -> list[Any]:
     return conn.execute(
         f"{_BACKFILL_ROWS_SQL} WHERE {_id_range_sql('s.session_id', after, None)} "
-        "ORDER BY s.session_id LIMIT :limit",
+        f"AND NOT {BARE_CODEX} ORDER BY s.session_id LIMIT :limit",
         {"after": after, "limit": _BACKFILL_CHUNK},
     ).fetchall()
 
@@ -1846,11 +1847,6 @@ class _BackfillRun:
             except (OSError, SearchTranscriptReadError) as exc:
                 failure = failure or exc
                 continue
-            if indexed is None:
-                if self.gate:
-                    self.gate.refused.add(row["session_id"])
-                self.errors += 1
-                return
             if indexed:
                 self.indexed += 1
                 self.indexed_bytes += max(0, int(row["file_size"] or 0))

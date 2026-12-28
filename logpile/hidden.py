@@ -142,6 +142,20 @@ def matcher(hashes: frozenset[str]):
     return is_hidden
 
 
+def remember_codex_parents(conn, listed, username, transcripts) -> None:
+    """A fork names its parent's thread, even when only the stem is listed."""
+    for item in transcripts:
+        if item.source.startswith("codex") and listed(item.path):
+            stem = item.path.stem
+            thread = stem[-36:] if _UUID.fullmatch(stem[-36:].lower()) else None
+            conn.execute(
+                """INSERT INTO sessions
+                   (session_id, source, source_path, username, thread_id, shared_path, is_private)
+                   VALUES (?, 'codex', ?, ?, ?, '', 1) ON CONFLICT(session_id) DO NOTHING""",
+                (stem, str(item.path), username, thread),
+            )
+
+
 def hidden_sessions(conn: sqlite3.Connection, listed) -> set[str]:
     """Use hide's ancestry test without installing read-only views on a writer."""
     conn.create_function("logpile_hidden", 6, listed, deterministic=True)

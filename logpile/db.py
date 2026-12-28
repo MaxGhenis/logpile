@@ -16,6 +16,9 @@ from pathlib import Path
 from .origins import SESSION_ORIGINS
 from .parsers import ParseCheckpoint
 
+# A listed rollout's name links its forks before its first real sync.
+BARE_CODEX = """(s.source = 'codex' AND s.shared_path = '' AND s.file_hash IS NULL
+                 AND s.synced_at IS NULL AND s.visibility_source = 'default')"""
 SESSION_VISIBILITIES = ("private", "unlisted", "public")
 PROFILE_VISIBILITIES = ("private", "unlisted", "public")
 VISIBILITY_SOURCES = (
@@ -916,6 +919,12 @@ def _next_available_username(conn: sqlite3.Connection, base_username: str) -> st
     return username
 
 
+def begin_write(conn: sqlite3.Connection) -> None:
+    """Serialize visibility decisions with their writes, including the first read."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def _publication_session_row(conn: sqlite3.Connection, session_id: str):
     """Load a session with every mutable, publicly rendered review field."""
     return conn.execute(
@@ -945,6 +954,7 @@ def refresh_session_publication_metadata(
     """
     from .publish import publication_metadata_sha256
 
+    begin_write(conn)
     row = _publication_session_row(conn, session_id)
     if row is None:
         return False
@@ -1202,18 +1212,13 @@ def storage_locked(operation):
         if not path:
             return operation(conn, *args, **kwargs)
         with ExitStack() as stack:
-            for _ in range(10):
-                if stack.enter_context(sync_lock(Path(path))):
-                    break
-                time.sleep(0.025)
-            else:
+            if not stack.enter_context(sync_lock(Path(path))):
                 level = args[1] if len(args) > 1 else kwargs.get("visibility", "")
                 if level.strip().lower() != "private":
                     raise StorageSafetyError("A running sync has the storage lock.")
                 kwargs["manage_storage"] = False
                 kwargs["warning"] = "Run this command again after the sync."
-                return operation(conn, *args, **kwargs)
-            if isinstance(conn, _StorageTransactionConnection):
+            elif isinstance(conn, _StorageTransactionConnection):
                 conn._sync_lock = stack.pop_all()
             return operation(conn, *args, **kwargs)
 
@@ -1252,6 +1257,7 @@ def transition_session_visibility(
     if public_without_review not in {"raise", "unlisted"}:
         raise ValueError(f"Unsupported public review fallback: {public_without_review}")
 
+    begin_write(conn)
     session_id = resolve_session_id(conn, session_id_prefix)
     if not session_id:
         return VisibilityTransitionResult(0, None, None, None)
@@ -1259,7 +1265,7 @@ def transition_session_visibility(
     from .publish import publication_metadata_sha256
 
     current_metadata_sha256 = publication_metadata_sha256(row)
-    if row["publication_metadata_sha256"] != current_metadata_sha256:
+    if not warning and row["publication_metadata_sha256"] != current_metadata_sha256:
         conn.execute(
             "UPDATE sessions SET publication_metadata_sha256 = ? WHERE session_id = ?",
             (current_metadata_sha256, session_id),
@@ -1275,6 +1281,8 @@ def transition_session_visibility(
         # never let a typo become publishable.
         current = "private"
         invalid_current = True
+    if normalized_source == "drift" and current != "public":
+        return VisibilityTransitionResult(0, session_id, current, current)
     review = None
     if normalized == "public":
         review = _successful_publication_review(conn, session_id, publication_review_id)
@@ -1323,9 +1331,6 @@ def transition_session_visibility(
                 row, shared_dir=Path(shared_dir)
             )
 
-    next_shared_path = (
-        str(transition.archive_path) if transition is not None else row["shared_path"]
-    )
     effective_reason = reason or f"{normalized_source} visibility transition"
     effective_rule_id = visibility_rule_id if normalized_source == "rule" else None
     effective_review_id = review["id"] if review is not None else publication_review_id
@@ -1339,12 +1344,12 @@ def transition_session_visibility(
                 visibility_rule_id = ?,
                 visibility_reason = ?,
                 is_private = CASE WHEN ? = 'private' THEN 1 ELSE 0 END,
-                shared_path = ?,
                 publication_review_id = CASE
                     WHEN ? = 'public' THEN ?
                     ELSE publication_review_id
                 END,
                 publication_state = CASE
+                    WHEN ? = 'drift' THEN 'source_drift'
                     WHEN ? = 'public' THEN 'reviewed'
                     WHEN ? = 'private' THEN 'revoked'
                     WHEN reviewed_sha256 IS NOT NULL
@@ -1363,14 +1368,19 @@ def transition_session_visibility(
                 effective_rule_id,
                 effective_reason,
                 normalized,
-                next_shared_path,
                 normalized,
                 effective_review_id,
+                normalized_source,
                 normalized,
                 normalized,
                 session_id,
             ),
         )
+        if transition is not None:
+            conn.execute(
+                "UPDATE sessions SET shared_path = ? WHERE session_id = ?",
+                (str(transition.archive_path), session_id),
+            )
         if current != normalized or invalid_current:
             conn.execute(
                 """
@@ -1636,7 +1646,7 @@ def recompute_session_visibility(
             COALESCE(u.default_session_visibility, 'unlisted') AS default_session_visibility
         FROM sessions s
         LEFT JOIN users u ON u.username = s.username
-        WHERE {where}
+        WHERE {where} AND NOT {BARE_CODEX}
         ORDER BY s.first_timestamp, s.session_id
         """,
         params,
@@ -3048,12 +3058,13 @@ def upsert_session(conn, data: dict):
     desired_reason = (
         payload.get("visibility_reason") or f"{desired_source}:{desired_visibility}"
     )
+    begin_write(conn)
     existing_visibility = conn.execute(
-        """
+        f"""
         SELECT visibility, visibility_source, reviewed_sha256,
                reviewed_artifact_path, reviewed_metadata_sha256,
-               publication_review_id, file_hash
-        FROM sessions WHERE session_id = ?
+               visibility_rule_id, visibility_reason
+        FROM sessions s WHERE session_id = ? AND NOT {BARE_CODEX}
         """,
         (payload["session_id"],),
     ).fetchone()
@@ -3079,6 +3090,9 @@ def upsert_session(conn, data: dict):
         if not existing_visibility
         else (payload.get("visibility_reason") or "preserved during metadata sync")
     )
+    if existing_visibility and existing_visibility["visibility"] == "private":
+        payload["visibility_rule_id"] = existing_visibility["visibility_rule_id"]
+        payload["visibility_reason"] = existing_visibility["visibility_reason"]
     payload["is_private"] = 1 if payload["visibility"] == "private" else 0
     cache_creation = max(0, int(payload.get("cache_creation_input_tokens", 0) or 0))
     cache_5m = max(0, int(payload.get("cache_creation_5m_input_tokens", 0) or 0))
@@ -3285,7 +3299,7 @@ def upsert_session(conn, data: dict):
             """,
             (payload["session_id"],),
         )
-    elif not preserve_manual:
+    elif not preserve_manual and not (existing_visibility and payload["is_private"]):
         result = transition_session_visibility(
             conn,
             payload["session_id"],

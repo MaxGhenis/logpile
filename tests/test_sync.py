@@ -5,7 +5,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
@@ -320,6 +322,7 @@ class SyncTests(unittest.TestCase):
                 [
                     "publish",
                     "approve",
+                    "--force",  # The temporary folder may itself match a review rule.
                     "session-1",
                     "--db",
                     str(db_path),
@@ -443,7 +446,7 @@ class SyncTests(unittest.TestCase):
                 with _sync_module.sync_lock(db) as acquired:
                     self.assertTrue(acquired)
                 path = first.execute("SELECT shared_path FROM sessions").fetchone()[0]
-                self.assertEqual(Path(path).read_bytes(), original + b"\n")
+                self.assertEqual(Path(path).read_bytes(), original)
 
     def test_visibility_and_reconciliation_keep_displaced_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -545,6 +548,12 @@ class SyncTests(unittest.TestCase):
             sync_sessions(shared, db, "alice", "machine", home)
             with get_db(db) as conn:
                 self.assertEqual(contents(conn), before)
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM session_search_state WHERE transcript_status = 'error' AND last_error IS NOT NULL"
+                    ).fetchone()[0],
+                    len(names),
+                )
                 self.assertTrue(
                     all(
                         row[0] == 0
@@ -620,10 +629,11 @@ class SyncTests(unittest.TestCase):
                 ),
                 get_db(db) as conn,
             ):
-                with self.assertRaisesRegex(
-                    _sync_module.StorageSafetyError, "free-space"
-                ):
+                with mock.patch.object(sys, "stderr") as errors:
                     _sync_module.reconcile_session_storage(conn, shared_dir=shared)
+                self.assertIn(
+                    "1 session(s) waiting for a sync", str(errors.write.call_args_list)
+                )
                 for path in (source, unchanged):
                     set_session_visibility(
                         conn, path.stem, "private", shared_dir=shared
@@ -646,6 +656,30 @@ class SyncTests(unittest.TestCase):
                         Path(archive).read_bytes(), Path(original).read_bytes()
                     )
 
+    def test_sync_does_not_relax_private_when_the_default_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            source = self._write_claude_session(home)
+            init_db(db)
+            with get_db(db) as conn:
+                ensure_user(conn, "alice", display_name="alice")
+                update_user(conn, "alice", default_session_visibility="private")
+            sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                update_user(conn, "alice", default_session_visibility="unlisted")
+            source.write_bytes(source.read_bytes() + b"\n")
+            sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                level, copy = conn.execute(
+                    "SELECT visibility, shared_path FROM sessions"
+                ).fetchone()
+                self.assertEqual(level, "private")
+                self.assertEqual(
+                    self._assert_private_archive(copy, shared).read_bytes(),
+                    source.read_bytes(),
+                )
+
     def test_busy_private_change_survives_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -660,6 +694,10 @@ class SyncTests(unittest.TestCase):
                     get_db(db) as conn,
                     self.assertWarnsRegex(RuntimeWarning, "again after.*sync"),
                 ):
+                    conn.execute(
+                        """CREATE TEMP TRIGGER no_path_write BEFORE UPDATE OF shared_path
+                           ON sessions BEGIN SELECT RAISE(ABORT, 'busy path write'); END"""
+                    )
                     set_session_visibility(
                         conn, source.stem, "private", shared_dir=shared
                     )
@@ -681,6 +719,140 @@ class SyncTests(unittest.TestCase):
                 self._assert_private_archive(archive, shared).read_bytes(),
                 source.read_bytes(),
             )
+
+    def test_private_during_sync_cannot_be_undone(self) -> None:
+        for moment in ("before read", "between read and write", "before commit"):
+            with self.subTest(moment=moment):
+                self._private_during_sync(moment)
+
+    def test_private_after_move_cannot_restore_the_old_path(self) -> None:
+        self._private_during_sync("after move")
+
+    def _private_during_sync(self, moment: str) -> None:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            ThreadPoolExecutor(max_workers=1) as worker,
+        ):
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            source = self._write_claude_session(home)
+            first = source.read_bytes()
+            prior = first + first.replace(b"msg-1", b"msg-2").replace(b"hi", b"second")
+            source.write_bytes(prior)
+            sync_sessions(shared, db, "alice", "machine", home)
+            moved = source.parent.parent / "-other" / source.name
+            moved.parent.mkdir()
+            source.rename(moved)
+            full = prior + first.replace(b"msg-1", b"msg-3").replace(b"hi", b"third")
+            moved.write_bytes(full)
+
+            writing = threading.Event()
+            read = threading.Event()
+            release = threading.Event()
+            command = None
+            connection = db_module._StorageTransactionConnection
+            execute = connection.execute
+            commit = connection._commit_database
+            load = db_module._publication_session_row
+
+            def private():
+                return CliRunner().invoke(
+                    cli,
+                    ["private", moved.stem, "--db", str(db), "--shared", str(shared)],
+                )
+
+            def interrupt(conn, when):
+                nonlocal command
+                if moment != when or command is not None:
+                    return
+                command = worker.submit(private)
+                if conn.in_transaction:
+                    self.assertTrue(writing.wait(5))
+                elif moment == "after move":
+                    self.assertTrue(read.wait(5))
+                else:
+                    command.result(timeout=10)
+
+            def publication_row(conn, key):
+                row = load(conn, key)
+                if threading.current_thread() is not threading.main_thread():
+                    read.set()
+                    # A reader outside a write transaction can still race the
+                    # commit. Let it finish its stale write after the move.
+                    if moment == "after move" and not conn.in_transaction:
+                        self.assertTrue(release.wait(10))
+                return row
+
+            def run_sql(conn, sql, *args):
+                if threading.current_thread() is threading.main_thread():
+                    if "INSERT INTO sessions" in sql:
+                        interrupt(conn, "between read and write")
+                elif sql == "BEGIN IMMEDIATE":
+                    writing.set()
+                return execute(conn, sql, *args)
+
+            def before_commit(conn):
+                if conn._storage_transitions:
+                    interrupt(conn, "before commit")
+                commit(conn)
+
+            copy_session = _sync_module._sync_shared_copy
+
+            def before_move(**kwargs):
+                interrupt(kwargs["conn"], "before read")
+                return copy_session(**kwargs)
+
+            def after_move(conn, *_args):
+                interrupt(conn, "after move")
+
+            # There is no retry to clear. The upsert must take its own write
+            # lock even when no earlier DELETE happened to take one for it.
+            with (
+                # The schema is current. A migration would itself contend
+                # with the sync before private even reaches its write.
+                mock.patch("logpile.cli._prepare_db", return_value=db),
+                mock.patch.object(_sync_module, "_sync_shared_copy", before_move),
+                mock.patch.object(_sync_module, "_clear_copy_retry", after_move),
+                mock.patch.object(connection, "execute", run_sql),
+                mock.patch.object(connection, "_commit_database", before_commit),
+                mock.patch.object(
+                    db_module, "_publication_session_row", publication_row
+                ),
+            ):
+                try:
+                    sync_sessions(shared, db, "alice", "machine", home)
+                finally:
+                    release.set()
+                self.assertIsNotNone(command)
+                result = command.result(timeout=10)
+                self.assertEqual(result.exit_code, 0, (result.output, result.exception))
+                self.assertTrue(writing.is_set())
+
+            for data in (None, first, full):
+                if data is not None:
+                    moved.write_bytes(data)
+                    sync_sessions(shared, db, "alice", "machine", home)
+                with get_db(db) as conn:
+                    visibility, copy = conn.execute(
+                        "SELECT visibility, shared_path FROM sessions"
+                    ).fetchone()
+                    self.assertEqual(visibility, "private")
+                    self.assertEqual(Path(copy).read_bytes(), full)
+                    if data is not None:
+                        self.assertFalse(Path(copy).is_relative_to(shared))
+                    texts = conn.execute(
+                        "SELECT transcript_text FROM session_search_documents WHERE transcript_text IS NOT NULL"
+                    ).fetchall()
+                    self.assertCountEqual(
+                        [text[0] for text in texts],
+                        ["hello world"] * 3 + ["hi", "second", "third"],
+                    )
+                    self.assertEqual(
+                        conn.execute("SELECT count(*) FROM message_claims").fetchone()[
+                            0
+                        ],
+                        3,
+                    )
 
     def test_conflicting_newer_duplicate_still_takes_an_append(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2489,7 +2661,9 @@ sync._clone_to_temporary_sibling = lambda *a, **kw: None
 shared = root / "shared"
 move = sync._prepare_shared_storage(
     src=root / "source", shared_dir=shared, username="alice", source="claudecode",
-    project="demo", filename="test.jsonl", existing_shared_path=str(
+    project="demo", filename="test.jsonl",
+    expected=((root / "source").stat().st_size, sync.file_hash(root / "source")),
+    existing_shared_path=str(
         shared / "alice/claudecode/demo/test.jsonl"
     ),
 )

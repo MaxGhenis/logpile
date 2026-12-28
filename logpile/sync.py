@@ -29,6 +29,7 @@ from pathlib import Path
 
 from . import apfs, hidden
 from .db import (
+    BARE_CODEX,
     SEARCH_INDEX_VERSION,
     apply_message_claims,
     defer_storage_transition,
@@ -72,6 +73,7 @@ from .parsers import (
 )
 from .search import (
     SearchTranscriptReadError,
+    _record_search_error,
     _same_revision,
     backfill_search_index,
     update_session_search_index,
@@ -381,8 +383,6 @@ def _contains_copy(path: Path, stored: Path, limit: int | None = None) -> bool:
         return False
     if limit is None and not stat.S_ISREG(path.lstat().st_mode):
         return False
-    if not old.st_size:
-        return True
     with stored.open("rb") as before, path.open("rb", buffering=0) as after:
         while chunk := before.read(1024 * 1024):
             if before.tell() > old.st_size or after.read(len(chunk)) != chunk:
@@ -406,17 +406,13 @@ class PrivateStorageTransition:
     def install(self, src, stored, **options):
         staged = _temporary_sibling(self.archive_path, "staged")
         try:
-            try:
+            if src == stored:
+                _link_or_copy(src, staged)
+            else:
                 _secure_copy_file(src, staged, **options)
-            except _CopyDeferred:
-                if not stored or "private_root" not in options or _CONTROL.get():
-                    raise
-                if _lexists(self.archive_path):
-                    raise
-                os.link(stored, staged, follow_symlinks=False)
             if stored and not _contains_copy(staged, stored):
                 raise OSError(errno.EIO, "archival copy hash mismatch")
-            _install_copy(staged, self.archive_path, self)
+            os.replace(staged, self.archive_path)
         finally:
             _discard_temporary(staged)
 
@@ -992,25 +988,6 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         _secure_copy_file(src, dst)
 
 
-def _install_copy(staged: Path, dst: Path, pending=None) -> None:
-    # Direct copies also need reversible replacement, without a gap at dst.
-    transition = pending or PrivateStorageTransition(dst)
-    if _lexists(dst) and stat.S_ISREG(dst.lstat().st_mode):
-        root = transition.rollback_quarantine_root
-        if root:
-            saved = _private_quarantine_path(root, dst, "publish-rollback")
-        else:
-            saved = _temporary_sibling(dst, "preserved")
-        _link_or_copy(dst, saved)
-        transition.rollback_moves.append((saved, dst))
-        transition.commit_unlinks.append(saved)
-    else:
-        transition.rollback_unlinks.append(dst)
-    os.replace(staged, dst)
-    if pending is None:
-        transition.commit()
-
-
 def _secure_copy_file(
     src: Path,
     dst: Path,
@@ -1035,10 +1012,12 @@ def _secure_copy_file(
         _secure_shared_mkdir(dst.parent, shared_root)
     else:
         _secure_mkdir(dst.parent)
+    if _lexists(dst) and stat.S_ISREG(dst.lstat().st_mode):
+        _link_or_copy(dst, _temporary_sibling(dst, "preserved"))
     clone = _clone_to_temporary_sibling(src, dst, size_limit=size_limit)
     if clone is not None:
         try:
-            _install_copy(clone, dst)
+            os.replace(clone, dst)
         except BaseException:
             _discard_temporary(clone)
             raise
@@ -1078,7 +1057,7 @@ def _secure_copy_file(
             target_file.flush()
             os.fsync(target_file.fileno())
         os.chmod(tmp, 0o600)
-        _install_copy(tmp, dst)
+        os.replace(tmp, dst)
         _AFTER_FULL_COPY.get()()
     except BaseException:
         if fd >= 0:
@@ -1293,27 +1272,31 @@ def _prepare_private_storage(
 
     transition = PrivateStorageTransition(archive_path=archive)
     try:
-        if (
-            existing_path
-            and _lexists(existing_path)
-            and not (src.exists() and _contains_copy(src, existing_path, size_limit))
-        ):
-            src, size_limit = existing_path, None
-        if src.exists() or _lexists(archive) or len(shared_candidates) == 1:
-            if not src.exists():
-                src = archive if _lexists(archive) else shared_candidates[0]
-            if src in shared_candidates and not _lexists(archive):
-                _link_or_copy(src, archive)
+        if size_limit is None and existing_path and _lexists(existing_path):
+            src = existing_path
+        if src.exists() and src != archive:
+            if _lexists(archive):
+                archive_backup = _temporary_sibling(archive, "rollback")
+                _link_or_copy(archive, archive_backup)
+                transition.rollback_moves.append((archive_backup, archive))
+                transition.commit_unlinks.append(archive_backup)
+            else:
                 transition.rollback_unlinks.append(archive)
-                transition.changed = True
-            elif src != archive:
-                transition.install(
-                    src, existing_path, private_root=private_root, size_limit=size_limit
-                )
-                transition.changed = True
+            transition.install(
+                src, existing_path, private_root=private_root, size_limit=size_limit
+            )
+            transition.changed = True
+
+        if _lexists(archive):
             for shared_path in shared_candidates:
                 transition.retire[shared_path] = private_root
                 transition.changed = True
+        elif len(shared_candidates) == 1:
+            shared_path = shared_candidates[0]
+            _link_or_copy(shared_path, archive)
+            transition.rollback_unlinks.append(archive)
+            transition.retire[shared_path] = private_root
+            transition.changed = True
         elif len(shared_candidates) > 1:
             raise StorageSafetyError(
                 "Refusing private transition with multiple surviving shared transcripts."
@@ -1394,12 +1377,7 @@ def _prepare_shared_storage(
         raise StorageSafetyError(
             f"Refusing non-regular or unsafe shared transcript: {existing}"
         )
-    limit = expected[0] if expected else None
-    if (
-        existing
-        and _lexists(existing)
-        and (not src.exists() or not _contains_copy(src, existing, limit))
-    ):
+    if expected is None and existing and _lexists(existing):
         copy_src = existing
     if not copy_src.exists():
         raise StorageSafetyError(
@@ -1430,6 +1408,15 @@ def _prepare_shared_storage(
                 f"Managed shared transcript is not a regular file: {desired}"
             )
         if not same_lexical_path and not identical:
+            if _lexists(desired):
+                backup = _private_quarantine_path(
+                    private_root, desired, "publish-rollback"
+                )
+                _link_or_copy(desired, backup)
+                transition.rollback_moves.append((backup, desired))
+                transition.commit_unlinks.append(backup)
+            else:
+                transition.rollback_unlinks.append(desired)
             transition.install(
                 copy_src,
                 existing,
@@ -1586,6 +1573,8 @@ def _effective_storage_visibility(
     existing_row,
     resolved_visibility: dict[str, str | int | None],
 ) -> str:
+    if existing_row and existing_row["visibility"] == "private":
+        return "private"
     if existing_row and (existing_row["visibility_source"] or "default") == "manual":
         return existing_row["visibility"] or resolved_visibility["visibility"]
     return resolved_visibility["visibility"]
@@ -1623,11 +1612,20 @@ def reconcile_session_storage(
             source_path,
             shared_path,
             visibility
-        FROM sessions
-        WHERE {where}
+        FROM sessions s
+        WHERE {where} AND NOT {BARE_CODEX}
         """,
         params,
     ).fetchall()
+
+    waiting = 0
+
+    def prepare(**options):
+        nonlocal waiting
+        try:
+            return _prepare_sync_shared_copy(**options)
+        except _CopyDeferred:
+            waiting += 1
 
     updated = 0
     transitions: list[PrivateStorageTransition] = []
@@ -1638,7 +1636,7 @@ def reconcile_session_storage(
             transition: PrivateStorageTransition | None = None
 
             if row["visibility"] == "private":
-                transition = _prepare_sync_shared_copy(
+                transition = prepare(
                     src=src,
                     shared_dir=shared_dir,
                     username=row["username"],
@@ -1655,7 +1653,7 @@ def reconcile_session_storage(
                 )
                 and _lexists(Path(current_shared_path))
             ):
-                transition = _prepare_sync_shared_copy(
+                transition = prepare(
                     src=src,
                     shared_dir=shared_dir,
                     username=row["username"],
@@ -1669,6 +1667,10 @@ def reconcile_session_storage(
             if transition is None:
                 continue
             transitions.append(transition)
+            try:
+                waiting += src.stat().st_size != transition.archive_path.stat().st_size
+            except FileNotFoundError:
+                pass
             next_shared_path = str(transition.archive_path)
             if transition.changed or next_shared_path != current_shared_path:
                 conn.execute(
@@ -1689,6 +1691,8 @@ def reconcile_session_storage(
         raise
 
     defer_storage_transitions(conn, transitions)
+    if waiting:
+        print(f"{waiting} session(s) waiting for a sync.", file=sys.stderr)
     return updated
 
 
@@ -1733,6 +1737,8 @@ def _preflight_shared_copy_volume(
     patterns: list[str],
     disk_guarded: bool,
     gate: Gate,
+    conn=None,
+    username=None,
 ) -> tuple[int, int, dict[str, tuple[int, float, str]]]:
     """Plan the archival-copy volume before mutating storage.
 
@@ -1760,6 +1766,8 @@ def _preflight_shared_copy_volume(
         )
     ]
     if gate.listed:
+        hidden.remember_codex_parents(conn, gate.listed, username, transcripts)
+        gate.hidden = hidden.hidden_sessions(conn, gate.listed)
         transcripts = [item for item in transcripts if not gate.is_hidden(item.path)]
     if gate.rules.in_use:
         gate.learn_copies((found.path for found in transcripts), existing)
@@ -2381,9 +2389,8 @@ def _backfill_tokens_from_shared(
     """
     rows = conn.execute(
         """
-        SELECT session_id, source, source_path, shared_path, file_size, transcript_offset,
-               COALESCE(session_search_state.file_hash, sessions.file_hash) AS revision,
-               workspace_root, worktree_root, repo_root
+        SELECT sessions.*, transcript_offset,
+               COALESCE(session_search_state.file_hash, sessions.file_hash) AS revision
         FROM sessions
         LEFT JOIN session_search_state USING (session_id)
         WHERE (
@@ -2417,10 +2424,10 @@ def _backfill_tokens_from_shared(
         )
         try:
             size = shared_file.stat().st_size
-            if size < max(row["file_size"] or 0, row["transcript_offset"] or 0) or (
-                find_revision(shared_file, partial(_same_revision, row["revision"]))
-                is None
-            ):
+            matches = partial(_same_revision, row["revision"])
+            minimum = max(row["file_size"] or 0, row["transcript_offset"] or 0)
+            if size < minimum or find_revision(shared_file, matches) is None:
+                _record_search_error(conn, row, status="error", error="Unverified copy")
                 if gate is not None:
                     gate.refused.add(row["session_id"])
                 continue
@@ -3022,45 +3029,23 @@ def _restrict_kept_session(conn, row, source: Path, shared_dir: Path) -> None:
     """Let a file whose text isn't taken still make its session less visible."""
     key = row["session_id"]
     marker = None if row["visibility"] == "private" else find_private_marker(source)
-    if marker:
-        kept = {**dict(row), "source_path": row["shared_path"]}
-        transition = prepare_private_session_storage(kept, shared_dir=shared_dir)
-        try:
-            transition_session_visibility(
-                conn,
-                key,
-                "private",
-                shared_dir=shared_dir,
-                transition_source="marker",
-                reason=f"inline {marker}",
-                manage_storage=False,
-                storage_transition=transition,
-            )
-        except BaseException:
-            if transition.active:
-                transition.rollback()
-            raise
-    elif row["visibility"] == "public":
-        sql = "SELECT visibility FROM sessions WHERE session_id = ?"
-        if conn.execute(sql, (key,)).fetchone()[0] != "public":
-            return
-        reason = "source changed; publication revoked and requeued"
-        transition_session_visibility(
-            conn,
-            key,
-            "unlisted",
-            shared_dir=None,
-            transition_source="drift",
-            reason=reason,
-            manage_storage=False,
-        )
-        conn.execute(
-            "UPDATE sessions SET publication_state = 'source_drift' "
-            "WHERE session_id = ?",
-            (key,),
-        )
-    else:
+    if not marker and row["visibility"] != "public":
         return
+    reason = "source changed; publication revoked and requeued"
+    move = None
+    if marker:
+        reason = f"inline {marker}"
+        move = prepare_private_session_storage(row, shared_dir=shared_dir)
+    transition_session_visibility(
+        conn,
+        key,
+        "private" if marker else "unlisted",
+        shared_dir=shared_dir,
+        transition_source="marker" if marker else "drift",
+        reason=reason,
+        manage_storage=False,
+        storage_transition=move,
+    )
     conn.commit()
 
 
@@ -3109,10 +3094,6 @@ def sync_sessions(
     """
     Discover, parse, and copy sessions.
     Returns tuple-compatible counts plus a typed completion status.
-
-    A second hard link to a closed file cannot be recognized.
-    Known hidden descendants stay unopened. When only the transcript names
-    a hidden parent, sync can read it to learn that, but won't copy or index it.
 
     Holds an exclusive lock for the duration: a concurrent sync (e.g. the
     usage-tracker launchd job overlapping a manual run) returns a typed
@@ -3235,10 +3216,9 @@ def _sync_sessions(
         existing = {
             row["session_id"]: row
             for row in conn.execute(
-                """
+                f"""
                 SELECT
                     session_id,
-                    thread_id,
                     username,
                     file_hash,
                     visibility,
@@ -3268,14 +3248,14 @@ def _sync_sessions(
                     structure_version,
                     EXISTS (
                         SELECT 1 FROM sync_copy_retries scr
-                        WHERE scr.source_path = sessions.source_path
+                        WHERE scr.source_path = s.source_path
                     ) AS copy_retry_pending,
                     (
                         SELECT COUNT(*)
                         FROM session_paths sp
-                        WHERE sp.session_id = sessions.session_id
+                        WHERE sp.session_id = s.session_id
                     ) AS path_count
-                FROM sessions
+                FROM sessions AS s WHERE NOT {BARE_CODEX}
                 """
             )
         }
@@ -3285,9 +3265,10 @@ def _sync_sessions(
         control.owners = {r["shared_path"]: k for k, r in existing.items()}
         if hashes := control.hidden_hashes:
             gate.listed = hidden.matcher(hashes)
-            gate.hidden = hidden.hidden_sessions(conn, gate.listed)
         _planned_bytes, _planned_files, preflight_source_hashes = (
             _preflight_shared_copy_volume(
+                conn=conn,
+                username=canonical_username,
                 home=home,
                 shared_dir=shared_dir,
                 existing=existing,
@@ -3297,6 +3278,25 @@ def _sync_sessions(
                 gate=gate,
             )
         )
+        # Finish busy private commands even if the original is gone.
+        for key, row in existing.items():
+            if row["visibility"] != "private" or not row["shared_path"]:
+                continue
+            if _is_within(Path(row["shared_path"]), shared_dir) and gate.allows(
+                Path(row["source_path"]), row
+            ):
+                try:
+                    move = prepare_private_session_storage(row, shared_dir=shared_dir)
+                except (OSError, StorageSafetyError):
+                    gate.refused.add(key)
+                    continue
+                defer_storage_transition(conn, move)
+                path = str(move.archive_path)
+                sql = "UPDATE sessions SET shared_path = ? WHERE session_id = ?"
+                conn.execute(sql, (path, key))
+                control.owners.pop(row["shared_path"], None)
+                control.owners[path] = key
+                existing[key] = dict(row, shared_path=path)
         processed_count = 0
         repo_metadata_cache: dict[str, dict[str, str | int | None]] = {}
         # Sessions whose native_* aggregates must be recomputed before this
@@ -3359,9 +3359,6 @@ def _sync_sessions(
             if stored and not _contains_copy(path, Path(stored), scan.size):
                 gate.refused.add(row["session_id"])
                 _restrict_kept_session(conn, row, path, shared_dir)
-                refresh_agent(row["session_id"])
-                if existing[row["session_id"]]["visibility_source"] == "marker":
-                    gate.hidden.add(row["session_id"])
                 return True
             return False
 
@@ -3537,18 +3534,18 @@ def _sync_sessions(
                         continue
                     parse_slot.hold(parsed)
                     info = parsed.info
-                    if info is None or gate.hides_lineage(info):
+                    if info is None:
                         skipped_count += 1
                         continue
+                    if info.session_id != session_id:
+                        session_id = gate.aliases[str(jsonl_path)] = info.session_id
+                        existing_row = existing.get(session_id)
+                        if not gate.allows(jsonl_path, existing_row) or loses_copy(
+                            existing_row, jsonl_path, scan
+                        ):
+                            skipped_count += 1
+                            continue
                     if isinstance(info, PrivateSessionMarker):
-                        if existing_row is None:
-                            session_id = info.session_id
-                            existing_row = existing.get(session_id)
-                            if not gate.allows(jsonl_path, existing_row) or loses_copy(
-                                existing_row, jsonl_path, scan
-                            ):
-                                skipped_count += 1
-                                continue
                         gate.hidden.add(session_id)
                         _record_parse_checkpoint(
                             conn,
@@ -3583,15 +3580,6 @@ def _sync_sessions(
                             skipped_count += 1
                         continue
 
-                    if info.session_id != session_id:
-                        existing_row = existing.get(info.session_id)
-                        if (
-                            info.session_id in gate.hidden
-                            or not gate.allows(jsonl_path, existing_row)
-                            or loses_copy(existing_row, jsonl_path, scan)
-                        ):
-                            skipped_count += 1
-                            continue
                     project = project_from_claude_path(jsonl_path)
                     workspace_root = _normalize_workspace_root(
                         info.workspace_root
@@ -3773,12 +3761,8 @@ def _sync_sessions(
             nonlocal new_count, updated_count, skipped_count, affected_native
             # ── Codex sessions ─────────────────────────────────────────────────────
             seen_codex_stems: set[str] = set()
-            threads = (r["thread_id"] for r in existing.values())
-            parents = dict.fromkeys(threads) if gate.listed else {}
-            deferred = []
-            for codex_root in (*codex_session_roots(home), None):
-                paths = sorted(codex_root.rglob("*.jsonl")) if codex_root else deferred
-                for jsonl_path in paths:
+            for codex_root in codex_session_roots(home):
+                for jsonl_path in sorted(codex_root.rglob("*.jsonl")):
                     parse_slot.release()
                     if control.should_stop():
                         return
@@ -3787,7 +3771,7 @@ def _sync_sessions(
                         continue
 
                     session_id = jsonl_path.stem  # full filename stem as unique ID
-                    if codex_root and session_id in seen_codex_stems:
+                    if session_id in seen_codex_stems:
                         skipped_count += 1
                         continue
                     seen_codex_stems.add(session_id)
@@ -3982,21 +3966,6 @@ def _sync_sessions(
                             skipped_count += 1
                         continue
 
-                    if gate.hides_lineage(info):
-                        skipped_count += 1
-                        continue
-                    if gate.listed and not existing_row:
-                        parent = parents[info.thread_id] = info.parent_thread_id
-                        trail = set()
-                        while parent and parent in parents and parent not in trail:
-                            trail.add(parent)
-                            parent = parents[parent]
-                        if parent in gate.hidden:
-                            skipped_count += 1
-                            continue
-                        if codex_root and parent and parent not in trail:
-                            deferred.append(jsonl_path)
-                            continue
                     # Use leaf of cwd as project name
                     project = (
                         Path(info.project).name
