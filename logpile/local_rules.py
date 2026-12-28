@@ -242,6 +242,7 @@ class Gate:
         self.closed_files: set[str] = set()
         self.listed: Callable[..., int] | None = None
         self.hidden: set[str] = set()
+        self.aliases: dict[str, str] = {}
         self.refused: set[str] = set()
         self._conn = conn if remember else None
         self._roots_of = roots_of
@@ -272,9 +273,13 @@ class Gate:
         names, ids = [], []
         if path is not None:
             names, ids = [str(path)], [path.stem]
+            if path.is_symlink():
+                names.append(_resolved(str(path)))
         if row is not None:
             columns = ("source_path", "shared_path", *_FOLDER_COLUMNS)
             names += [row[column] for column in columns if row[column]]
+            if "reviewed_artifact_path" in row.keys() and row["reviewed_artifact_path"]:
+                names.append(row["reviewed_artifact_path"])
             ids.append(row["session_id"])
         return [*names, *(f for i in ids for f in sorted(self._folders.get(i, ())))]
 
@@ -301,13 +306,26 @@ class Gate:
         self._copies |= {
             path.stem
             for path in copies
-            if not self.rules.allow(self._names(path, rows.get(path.stem)))
+            if not self.rules.allow(self._names(path, rows.get(self.key(path))))
         }
 
     def is_hidden(self, path: Path) -> bool:
-        if self.listed and self.listed(path):
+        if self.listed and (self.listed(path) or self.hidden.intersection(path.parts)):
             self.hidden.add(path.stem)
-        return path.stem in self.hidden
+        if self.listed and path.is_symlink():
+            self.hidden.add(path.stem)
+        return path.stem in self.hidden or self.key(path) in self.hidden
+
+    def hides_lineage(self, info) -> bool:
+        if self.listed and hasattr(info, "thread_id"):
+            own = (info.session_id, info.thread_id)
+            ids = (*own, info.parent_session_id, info.parent_thread_id)
+            if self.listed(*ids) or not self.hidden.isdisjoint(ids):
+                self.hidden.update(filter(None, own))
+        return info.session_id in self.hidden
+
+    def key(self, path: Path) -> str:
+        return self.aliases.get(str(path), path.stem)
 
     def may_count(self, path: Path) -> bool:
         """Whether this may be the file that counts of a session's several."""
@@ -409,6 +427,7 @@ class Gate:
             row["session_id"]
             for row in rows
             if row["session_id"] in self._copies
+            or Path(row["source_path"]).is_symlink()
             or not any(row[column] for column in _FOLDER_COLUMNS)
             or not self.rules.allow(names[row["session_id"]])
         }

@@ -255,6 +255,103 @@ class VisibilityArtifactTests(unittest.TestCase):
             )
             self.assertEqual(visibility, "public")
 
+    def test_agent_moves_and_markers_use_the_internal_id(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, db, source = self._paths(Path(td))
+            source = source.parent / "parent/subagents/review.jsonl"
+            _write_session(source, "initial")
+            records = [json.loads(line) for line in source.read_text().splitlines()]
+            records[0]["agentId"] = "a"
+            original = "".join(json.dumps(r) + "\n" for r in records)
+            source.write_text(original)
+            sync_sessions(shared, db, "alice", "machine", home)
+            moved = source.rename(source.with_name("first.jsonl"))
+            moved.write_text(original + original.replace("initial", "append"))
+            second = moved.with_name("second.jsonl")
+            second.write_text(original.replace("initial", "unrelated"))
+            sync_sessions(shared, db, "alice", "machine", home)
+            with _connect(db) as conn:
+                (row,) = conn.execute("SELECT * FROM sessions")
+                self.assertEqual(row["session_id"], "agent-a")
+                self.assertEqual(
+                    Path(row["shared_path"]).read_bytes(), moved.read_bytes()
+                )
+                self.assertEqual(row["source_path"], str(moved))
+            second.unlink()
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "publish",
+                    "approve",
+                    "agent-a",
+                    "--db",
+                    str(db),
+                    "--shared",
+                    str(shared),
+                    "--visibility",
+                    "public",
+                    "--force",
+                ],
+            )
+            self.assertEqual(result.exit_code, 0, result.output)
+            kept = moved.read_bytes()
+            _write_session(moved, "logpile:private")
+            with (
+                mock.patch.object(
+                    sync, "_clone_to_temporary_sibling", return_value=None
+                ),
+                mock.patch.object(
+                    sync.shutil, "copyfileobj", side_effect=AssertionError("copied")
+                ),
+            ):
+                sync_sessions(shared, db, "alice", "machine", home)
+            with _connect(db) as conn:
+                (row,) = conn.execute("SELECT visibility, shared_path FROM sessions")
+                self.assertEqual(row["visibility"], "private")
+                self.assertEqual(Path(row["shared_path"]).read_bytes(), kept)
+
+    def test_closed_reviewed_artifact_is_not_opened_by_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db, _ = self._sync_private(root)
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "publish",
+                    "approve",
+                    "session-1",
+                    "--db",
+                    str(db),
+                    "--shared",
+                    str(shared),
+                    "--visibility",
+                    "public",
+                    "--force",
+                ],
+            )
+            self.assertEqual(result.exit_code, 0, result.output)
+            with _connect(db) as conn:
+                artifact = conn.execute(
+                    "SELECT reviewed_artifact_path FROM sessions"
+                ).fetchone()[0]
+                conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+            rules = root / "rules.py"
+            rules.write_text(
+                f"def closed(paths):\n    return set(paths) & {{{artifact!r}}}\n"
+            )
+            (home / ".logpile-rules").write_text(str(rules))
+            with (
+                mock.patch(
+                    "logpile.local_rules.folders_named",
+                    side_effect=AssertionError("read"),
+                ),
+                mock.patch(
+                    "logpile.publish.open_verified_public_artifact",
+                    side_effect=AssertionError("read"),
+                ),
+            ):
+                sync_sessions(shared, db, "alice", "machine", home)
+
     def test_approval_persists_hash_artifact_and_cleans_staging(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

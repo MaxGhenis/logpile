@@ -145,9 +145,9 @@ def matcher(hashes: frozenset[str]):
 def hidden_sessions(conn: sqlite3.Connection, listed) -> set[str]:
     """Use hide's ancestry test without installing read-only views on a writer."""
     conn.create_function("logpile_hidden", 6, listed, deterministic=True)
-    sql = f"SELECT session_id, source_path FROM main.sessions own WHERE NOT ({SHOWN})"
+    sql = f"SELECT session_id, source_path, thread_id FROM main.sessions own WHERE NOT ({SHOWN})"
     # A Claude agent's id need not be the stem of its file.
-    return {name for key, path in conn.execute(sql) for name in (key, Path(path).stem)}
+    return {n for key, p, t in conn.execute(sql) for n in (key, Path(p).stem, t) if n}
 
 
 def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:

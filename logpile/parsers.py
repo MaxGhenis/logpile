@@ -2415,8 +2415,6 @@ class _ClaudeStream:
         """Materialize the session from the fold (the caller checks I/O errors)."""
         if not self.record_count:
             return None
-        if self.private_marker:
-            return PrivateSessionMarker(path.stem, "claudecode", self.private_marker)
         spool = self.spool
 
         (
@@ -2431,6 +2429,8 @@ class _ClaudeStream:
             agent_id=self.agent_id,
             sidechain_flag=self.sidechain_flag,
         )
+        if self.private_marker:
+            return PrivateSessionMarker(session_id, "claudecode", self.private_marker)
         fallback_day = self.fallback_day
         if fallback_day is None:
             fallback_day = _fallback_usage_day(path, ())
@@ -3075,9 +3075,7 @@ def parse_transcript(
                     dev=scan.dev,
                     ino=scan.ino,
                 )
-                result.info = PrivateSessionMarker(
-                    path.stem, source, stream.private_marker
-                )
+                result.info = stream.finish(path)
                 return result
             if spool.persistent:
                 stream.settle()

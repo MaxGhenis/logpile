@@ -6,10 +6,11 @@ import sqlite3
 import time
 import warnings
 from collections.abc import Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
+from functools import wraps
 from pathlib import Path
 
 from .origins import SESSION_ORIGINS
@@ -1188,6 +1189,33 @@ def _successful_publication_review(
     ).fetchone()
 
 
+def storage_locked(operation):
+    """Raw connections commit inline. Managed ones release after filesystem cleanup."""
+
+    @wraps(operation)
+    def locked(conn, *args, **kwargs):
+        from .sync import StorageSafetyError, sync_lock
+
+        if not kwargs.get("manage_storage", True) or getattr(conn, "_sync_lock", None):
+            return operation(conn, *args, **kwargs)
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        if not path:
+            return operation(conn, *args, **kwargs)
+        with ExitStack() as stack:
+            for _ in range(10):
+                if stack.enter_context(sync_lock(Path(path))):
+                    break
+                time.sleep(0.025)
+            else:
+                raise StorageSafetyError("Storage lock busy. Please retry shortly.")
+            if isinstance(conn, _StorageTransactionConnection):
+                conn._sync_lock = stack.pop_all()
+            return operation(conn, *args, **kwargs)
+
+    return locked
+
+
+@storage_locked
 def transition_session_visibility(
     conn: sqlite3.Connection,
     session_id_prefix: str,
@@ -2803,6 +2831,7 @@ class _StorageTransactionConnection(sqlite3.Connection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._storage_transitions: list[object] = []
+        self._sync_lock: ExitStack | None = None
 
     def defer_storage_transition(self, transition: object) -> None:
         self._storage_transitions.append(transition)
@@ -2812,11 +2841,16 @@ class _StorageTransactionConnection(sqlite3.Connection):
         self._storage_transitions = []
         return transitions
 
-    @staticmethod
     def _finish_storage_transitions(
-        transitions: list[object], method: str, *, reverse: bool = False
+        self, transitions: list[object], method: str, *, reverse: bool = False
     ) -> None:
         first_error: BaseException | None = None
+        # A later change in this transaction can reuse a path slated for retirement.
+        reused = set()
+        for item in reversed(transitions):
+            for path in item.retire.keys() & reused:
+                del item.retire[path]
+            reused.add(item.archive_path)
         ordered = reversed(transitions) if reverse else transitions
         for transition in ordered:
             try:
@@ -2824,6 +2858,9 @@ class _StorageTransactionConnection(sqlite3.Connection):
             except BaseException as exc:
                 if first_error is None:
                     first_error = exc
+        if self._sync_lock:
+            self._sync_lock.close()
+            self._sync_lock = None
         if first_error is not None:
             raise first_error
 

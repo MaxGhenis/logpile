@@ -401,7 +401,8 @@ def _write_search_state(
             transcript_status = excluded.transcript_status,
             last_error = excluded.last_error,
             indexed_at = excluded.indexed_at,
-            transcript_offset = excluded.transcript_offset,
+            transcript_offset = IIF(excluded.last_error IS NULL,
+                                    excluded.transcript_offset, transcript_offset),
             transcript_prefix_sha256 = excluded.transcript_prefix_sha256,
             user_chunks = excluded.user_chunks,
             assistant_chunks = excluded.assistant_chunks
@@ -1103,6 +1104,8 @@ def _index_backfill_transcript(
                 raise SearchTranscriptReadError(
                     f"Transcript replaced while indexing: {path}"
                 )
+            if scan.size < (row["indexed_transcript_offset"] or 0):
+                raise SearchTranscriptReadError("Transcript shorter than indexed text")
             if not row["file_hash"] or _same_revision(row["file_hash"], scan.sha256):
                 if gate is not None and not gate.looks_open(
                     path, scan.size, scan.sha256, row
@@ -1153,7 +1156,6 @@ def _record_search_error(
             artifact_hash = NULL,
             metadata_hash = excluded.metadata_hash,
             transcript_status = excluded.transcript_status,
-            transcript_offset = IIF(last_error IS ?, NULL, transcript_offset),
             transcript_prefix_sha256 =
                 IIF(last_error IS ?, NULL, transcript_prefix_sha256),
             last_error = excluded.last_error,
@@ -1168,7 +1170,6 @@ def _record_search_error(
             error[:1000],
             _now_iso(),
             row["session_id"],
-            _NOT_COMPARED,
             _NOT_COMPARED,
         ),
     )
