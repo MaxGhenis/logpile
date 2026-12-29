@@ -1683,7 +1683,7 @@ class _BackfillRun:
         gate: Gate | None = None,
     ) -> None:
         self.conn = conn
-        self.excluded = gate.hidden | gate.refused if gate is not None else set()
+        self.excluded = gate.hidden if gate is not None else set()
         self.gate = gate
         self.closed: set[str] = set()
         self.shared_dir = shared_dir

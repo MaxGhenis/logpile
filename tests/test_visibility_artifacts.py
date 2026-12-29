@@ -457,6 +457,25 @@ class VisibilityArtifactTests(unittest.TestCase):
             )
             self.assertEqual(Path(row["shared_path"]).read_bytes(), kept)
 
+    def test_second_file_takes_over_from_one_that_no_longer_extends(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, db, base = self._paths(Path(td))
+            own = base.parent / "root/subagents/agent-a.jsonl"
+            _write_session(own, "initial")
+            text = own.read_text().replace("{", '{"agentId": "a", ', 1)
+            other = own.with_name("second.jsonl")
+            own.write_text(text)
+            other.write_text(text)
+            sync_sessions(shared, db, "alice", "machine", home)
+            own.write_text(text.replace("initial", "changed") * 2)
+            other.write_text(text * 2)
+            for _ in range(2):
+                sync_sessions(shared, db, "alice", "machine", home)
+                with _connect(db) as conn:
+                    (row,) = conn.execute("SELECT * FROM sessions")
+                self.assertEqual(row["source_path"], str(other))
+                self.assertEqual(Path(row["shared_path"]).read_text(), text * 2)
+
     def test_no_other_file_of_a_marked_agent_is_taken(self) -> None:
         for kept in ("", "initial"):
             with self.subTest(kept=kept), tempfile.TemporaryDirectory() as td:

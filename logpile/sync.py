@@ -2590,7 +2590,7 @@ def _tighten_private_marker(
     fhash: str,
     file_stat,
     now: str,
-) -> None:
+) -> Path:
     storage_row = dict(existing_row)
     storage_row["source_path"] = str(jsonl_path)
     try:
@@ -2643,6 +2643,7 @@ def _tighten_private_marker(
             storage_transition=transition,
         )
         _clear_copy_retry(conn, jsonl_path, existing_row["session_id"])
+        return transition.archive_path
     except OSError as exc:
         if transition.active:
             transition.rollback()
@@ -3254,6 +3255,7 @@ def _sync_sessions(
         if hashes:
             gate.listed = hidden.matcher(hashes)
             gate.hidden = hidden.hidden_sessions(conn, gate.listed)
+        listed = set(gate.hidden)  # Marked sessions join these during the passes.
         _planned_bytes, _planned_files, preflight_source_hashes = (
             _preflight_shared_copy_volume(
                 home=home,
@@ -3318,12 +3320,16 @@ def _sync_sessions(
                 ).fetchone()
 
         def loses_copy(row, path: Path, scan: TranscriptScan) -> bool:
+            stored = row and row["shared_path"]
             if row and row["session_id"] != path.stem:
                 old = Path(row["source_path"])
-                if old != path and old.exists():
+                if (
+                    old != path
+                    and old.exists()
+                    and (not stored or _contains_copy(old, Path(stored)))
+                ):
                     gate.refused.add(row["session_id"])
                     return True
-            stored = row and row["shared_path"]
             if stored and not _contains_copy(path, Path(stored), scan.size):
                 gate.refused.add(row["session_id"])
                 _restrict_kept_session(conn, row, path, shared_dir)
@@ -3533,7 +3539,7 @@ def _sync_sessions(
                         )
                         if existing_row:
                             try:
-                                _tighten_private_marker(
+                                copy = _tighten_private_marker(
                                     conn,
                                     existing_row=existing_row,
                                     jsonl_path=jsonl_path,
@@ -3549,6 +3555,7 @@ def _sync_sessions(
                                 _report_rotation_skip(jsonl_path, exc, verbose)
                                 skipped_count += 1
                                 continue
+                            refresh_session_search(session_id, copy, scan)
                             flush_if_needed()
                             updated_count += 1
                         else:
@@ -3922,7 +3929,7 @@ def _sync_sessions(
                         )
                         if existing_row:
                             try:
-                                _tighten_private_marker(
+                                copy = _tighten_private_marker(
                                     conn,
                                     existing_row=existing_row,
                                     jsonl_path=jsonl_path,
@@ -3939,6 +3946,7 @@ def _sync_sessions(
                                 seen_codex_stems.discard(session_id)
                                 skipped_count += 1
                                 continue
+                            refresh_session_search(session_id, copy, scan)
                             flush_if_needed()
                             updated_count += 1
                         else:
@@ -4165,6 +4173,7 @@ def _sync_sessions(
         if (get_meta(conn, "sync_first_pass") or "claudecode") != next_first:
             set_meta(conn, "sync_first_pass", next_first)
 
+        gate.hidden = listed
         backfilled, backfill_affected = _backfill_tokens_from_shared(
             conn, verbose=verbose, control=control, gate=gate
         )

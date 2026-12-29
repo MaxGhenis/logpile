@@ -470,7 +470,8 @@ class RetentionTests(unittest.TestCase):
                 set_session_visibility(
                     conn, "private", "private", shared_dir=harness.shared
                 )
-                conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+            harness.sync()  # Search takes in the change of visibility.
+            with get_db(harness.db) as conn:
                 copies = [
                     Path(row[0])
                     for row in conn.execute("SELECT shared_path FROM sessions")
@@ -528,6 +529,71 @@ class RetentionTests(unittest.TestCase):
                     "Kept stored data for 8 session(s) with shorter or different transcripts."
                 ],
             )
+
+    def test_search_owed_by_a_kept_session_comes_from_its_copy(self):
+        for text in ("changed", "logpile" + ":private"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as td:
+                harness = SyncHarness(Path(td), "owed")
+                source = _claude_path(harness.home, "demo")
+                _append(source, _lines(_session_records(3)))
+                harness.sync()
+                query = (
+                    "SELECT field_label, chunk_index, transcript_text "
+                    "FROM session_search_documents WHERE transcript_text NOTNULL "
+                    "ORDER BY 1, 2"
+                )
+                with closing(sqlite3.connect(harness.db)) as conn:
+                    texts = _rows(conn, query)
+                records = _session_records(1)
+                records[0]["message"]["content"] = text
+                source.write_bytes(_lines(records))
+                for _ in range(2):
+                    with closing(sqlite3.connect(harness.db)) as conn, conn:
+                        conn.execute("DELETE FROM session_search_documents")
+                        conn.execute("DELETE FROM session_search_state")
+                    harness.sync()
+                    with closing(sqlite3.connect(harness.db)) as conn:
+                        self.assertEqual(_rows(conn, query), texts)
+
+    def test_search_follows_a_marked_session_from_an_unfinished_line(self):
+        marker = _session_records(1, start=2)
+        marker[0]["message"]["content"] = "logpile" + ":private"
+        meta = {"type": "session_meta", "payload": {"cwd": "/made/up"}}
+        asks = [
+            {"type": "message", "role": "user", "content": text}
+            for text in ("first question", "second question", "logpile" + ":private")
+        ]
+        rollout = [meta, *({"type": "response_item", "payload": ask} for ask in asks)]
+        cases = (
+            (_claude_path, _lines(_session_records(2)), _lines(marker)),
+            (_codex_path, _lines(rollout[:3]), _lines(rollout[3:])),
+        )
+        # The first sync may see the last line without its end, or half of it.
+        for place, first, rest in cases:
+            for size in (len(first), len(first) - 1, len(first) - 40):
+                with (
+                    self.subTest(place=place.__name__, size=size),
+                    tempfile.TemporaryDirectory() as td,
+                ):
+                    harness = SyncHarness(Path(td), "open")
+                    source = place(harness.home, "rollout-demo")
+                    _append(source, first[:size])
+                    harness.sync()
+                    _append(source, first[size:] + rest)
+                    harness.sync()
+                    with closing(sqlite3.connect(harness.db)) as conn:
+                        self.assertEqual(
+                            _rows(
+                                conn,
+                                "SELECT s.visibility, st.last_error, "
+                                "st.file_hash = s.file_hash FROM sessions AS s "
+                                "JOIN session_search_state AS st USING (session_id)",
+                            ),
+                            [("private", None, 1)],
+                        )
+                    before = harness.snapshot()
+                    harness.sync()
+                    self.assertEqual(harness.snapshot(), before)
 
     def test_a_message_of_a_kept_session_counts_once(self):
         with tempfile.TemporaryDirectory() as td:
