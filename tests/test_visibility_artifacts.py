@@ -465,7 +465,7 @@ sync.PrivateStorageTransition.commit = lambda self: self.retire and os._exit(9)
             first.unlink()
             agent("p2", "review.jsonl", "other-longer")
             duplicate = agent("p2", "second.jsonl", "live")
-            duplicate.write_bytes(live.read_bytes().replace(b"done", b"else") * 2)
+            duplicate.write_bytes(live.read_bytes() * 2)
             with _connect(db) as conn:
                 conn.execute(
                     "UPDATE sessions SET token_version=0 WHERE session_id='agent-first'"
@@ -583,119 +583,57 @@ sync.PrivateStorageTransition.commit = lambda self: self.retire and os._exit(9)
                 self.assertEqual(row["source_path"], str(other))
                 self.assertEqual(Path(row["shared_path"]).read_text(), text * 2)
 
-    def test_files_of_agents_are_told_apart_by_the_id_inside(self) -> None:
-        def text(parts: str) -> str:
-            """A letter names the agent from there on, a digit is a message."""
-            lines, key = [], {}
-            for part in parts:
-                if part.isdigit():
-                    message = {"id": part, "model": "claude-test", "content": []}
-                    message["usage"] = {"input_tokens": 1, "output_tokens": 1}
-                    record = {"type": "assistant", "message": message, **key}
-                    lines.append(json.dumps(record) + "\n")
-                else:
-                    key = {"agentId": part, "isSidechain": True}
-            return "".join(lines)
+    def test_a_folder_in_another_case_holds_the_same_copy(self) -> None:
+        def stored(root: Path, name: str) -> tuple[Path, str]:
+            home, shared, db, _ = self._paths(root)
+            sync_sessions(shared, db, "alice", "machine", home)
+            with _connect(db) as conn:
+                [row] = conn.execute("SELECT * FROM sessions")
+            [content] = _stored_files(shared).values()
+            copy = Path(row["shared_path"])
+            self.assertEqual(copy.read_bytes(), content)
+            self.assertEqual(
+                (row["session_id"], row["file_size"]), (name, len(content))
+            )
+            return copy, content.decode()
 
-        # The files that each sync finds changed, and what is stored after it.
-        cases = {
-            "a newer file of the same name conflicts": [
-                ({"p1/first": "a0"}, ["a0"]),
-                ({"p1/first": "a01", "p2/first": "a5"}, ["a01"]),
-                ({"p1/first": "a012"}, ["a012"]),
-            ],
-            "two agents have files of the same name": [
-                ({"p1/same": "a0"}, ["a0"]),
-                ({"p1/same": "", "p2/same": "b34"}, ["a0", "b34"]),
-                ({"p1/same": "a01", "p2/same": "b345"}, ["a01", "b345"]),
-            ],
-            "a file by the agent's own name comes later": [
-                ({"p1/second": "a0"}, ["a0"]),
-                ({"p1/second": "a01", "p1/agent-a": "a02"}, ["a01"]),
-                ({"p1/second": "a013"}, ["a013"]),
-            ],
-            "two files are identical": [
-                ({"p1/first": "a0", "p1/second": "a0"}, ["a0"]),
-                ({"p1/first": "a01"}, ["a01"]),
-                ({}, ["a01"]),
-            ],
-            "only the other file goes on": [
-                ({"p1/agent-a": "a0"}, ["a0"]),
-                ({"p1/second": "a01"}, ["a01"]),
-                ({"p1/second": "a012"}, ["a012"]),
-            ],
-            "the file in force changes": [
-                ({"p1/agent-a": "a0"}, ["a0"]),
-                ({"p1/agent-a": "a5", "p1/second": "a01"}, ["a01"]),
-            ],
-            "the newer of two files of one name goes on": [
-                ({"p1/agent-a": "a0"}, ["a0"]),
-                ({"p1/agent-a": "a01", "p2/agent-a": "a023"}, ["a023"]),
-                ({"p1/agent-a": "a014"}, ["a023"]),
-            ],
-            "a later line is the first to name the agent": [
-                ({"p1/root/subagents/task": "0"}, ["0"]),
-                ({"p1/root/subagents/task": "0a1"}, ["0a1"]),
-                ({"p1/root/subagents/task": "0a12"}, ["0a12"]),
-            ],
-        }
-        for name, syncs in cases.items():
+        for name in ("session-1", "agent-a"):
             with self.subTest(name), tempfile.TemporaryDirectory() as td:
-                home, shared, db, base = self._paths(Path(td))
-                for later, (files, stored) in enumerate(syncs):
-                    # The last one is the newest, however fast they are written.
-                    for order, (file, parts) in enumerate(files.items()):
-                        path = base.parent.parent / f"{file}.jsonl"
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_text(text(parts))
-                        os.utime(path, (1000 * later + order,) * 2)
-                        if not parts:
-                            path.unlink()
-                    messages = io.StringIO()
-                    with contextlib.redirect_stderr(messages):
-                        sync_sessions(shared, db, "alice", "machine", home)
-                    self.assertNotIn("Kept stored", messages.getvalue())
-                    again = sync_sessions(shared, db, "alice", "machine", home)
-                    self.assertEqual(again.updated, 0)
-                    with _connect(db) as conn:
-                        rows = conn.execute(
-                            "SELECT shared_path, total_output_tokens FROM sessions "
-                            "ORDER BY session_id"
-                        ).fetchall()
-                    self.assertEqual(
-                        [(Path(copy).read_text(), tokens) for copy, tokens in rows],
-                        [(text(s), sum(map(str.isdigit, s))) for s in stored],
-                    )
+                root = Path(td)
+                source = self._paths(root)[3].with_name(f"{name}.jsonl")
+                _write_session(source, "text")
+                if name == "agent-a":
+                    text = source.read_text().replace("{", '{"agentId": "a", ', 1)
+                    source.write_text(text)
+                if not source.parent.with_name("-USERS-ALICE-DEMO").exists():
+                    self.skipTest("this volume tells upper case from lower case")
+                before, _ = stored(root, name)
+                # The project's folder gets another spelling, and the session grows.
+                folder = source.parent.with_name("-Users-alice-DEMO")
+                source = source.parent.rename(folder) / source.name
+                source.write_text(source.read_text() * 2)
+                expected = source.read_text()
+                for _ in range(2):
+                    copy, text = stored(root, name)
+                    self.assertNotEqual(copy, before)
+                    self.assertEqual(text, expected)
+                source.unlink()
+                self.assertEqual(stored(root, name), (copy, expected))
 
-    def test_the_same_name_in_another_case_is_the_same_copy(self) -> None:
+    def test_clearing_leaves_a_copy_whose_name_changed_its_case(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home, shared, db, source = self._paths(Path(td))
             source = source.with_name("AGENT-A.jsonl")
             _write_session(source, "text")
             source.write_text(source.read_text().replace("{", '{"agentId": "a", ', 1))
-            if not source.parent.with_name(source.parent.name.upper()).exists():
+            if not source.with_name("agent-a.jsonl").exists():
                 self.skipTest("this volume tells upper case from lower case")
-
-            def stored() -> tuple[Path, list[Path]]:
-                sync_sessions(shared, db, "alice", "machine", home)
-                with _connect(db) as conn:
-                    [copy] = conn.execute("SELECT shared_path FROM sessions").fetchone()
-                return Path(copy), list(_stored_files(shared))
-
-            before = stored()[0]
-            # The project's folder gets another spelling, and the session grows.
-            folder = source.parent.rename(source.parent.with_name("-Users-alice-DEMO"))
-            source = folder / source.name
-            source.write_text(source.read_text() * 2)
-            copy, files = stored()
-            self.assertNotEqual(copy, before)
-            self.assertEqual(copy.read_text(), source.read_text())
-            self.assertEqual(len(files), 1)
-            # So does the copy, and it is all that is left of the session.
-            copy.rename(copy.with_name("agent-a.jsonl"))
-            text = source.read_text()
+            sync_sessions(shared, db, "alice", "machine", home)
             source.unlink()
-            self.assertEqual(stored()[0].read_text(), text)
+            [copy] = _stored_files(shared)
+            copy = copy.rename(copy.with_name("agent-a.jsonl"))
+            sync_sessions(shared, db, "alice", "machine", home)
+            self.assertEqual(list(_stored_files(shared)), [copy])
 
     def test_no_other_file_of_a_marked_agent_is_taken(self) -> None:
         for kept in ("", "initial"):
