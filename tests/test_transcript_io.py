@@ -105,7 +105,7 @@ class TranscriptScanTests(unittest.TestCase):
         end = min(cut, len(data))
         line = data[:end].rfind(b"\n") + 1
         wanted = hashlib.sha256(data[:end]).hexdigest()
-        self.assertEqual(find_revision(self.path, wanted.__eq__, line), end or None)
+        self.assertEqual(find_revision(self.path, wanted.__eq__, line), end)
 
     def test_a_half_written_line_is_found_across_read_chunks(self):
         self.path.write_bytes(b"first\n" + b"y" * (1024 * 1024 + 90) + b"\nlast\n")
