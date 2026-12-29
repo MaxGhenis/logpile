@@ -620,6 +620,44 @@ sync.PrivateStorageTransition.commit = lambda self: self.retire and os._exit(9)
                 source.unlink()
                 self.assertEqual(stored(root, name), (copy, expected))
 
+    def test_no_session_is_written_over_another_whose_path_differs_in_case(
+        self,
+    ) -> None:
+        cases = {
+            "one sync": ("same", "SAME", False),
+            "two syncs": ("same", "same", True),
+            "original gone": ("same", "same", True),
+        }
+        for name, (first, second, apart) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                home, shared, db, base = self._paths(Path(td))
+                projects = base.parent.parent
+                texts = {}
+                for key, path in {
+                    "one": projects / f"-Users-alice-demo/{first}.jsonl",
+                    "two": projects / f"-Users-bob-DEMO/{second}.jsonl",
+                }.items():
+                    _write_session(path, f"text of {key}")
+                    texts[key] = path.read_text().replace(
+                        "{", f'{{"agentId": "{key}", ', 1
+                    )
+                    path.write_text(texts[key])
+                    if apart:
+                        sync_sessions(shared, db, "alice", "machine", home)
+                    if name == "original gone":
+                        path.unlink()
+                for _ in range(2):
+                    sync_sessions(shared, db, "alice", "machine", home)
+                    with _connect(db) as conn:
+                        rows = conn.execute(
+                            "SELECT session_id, shared_path FROM sessions"
+                        ).fetchall()
+                    self.assertIn("agent-one", [key for key, _ in rows])
+                    for key, copy in rows:
+                        self.assertEqual(
+                            Path(copy).read_text(), texts[key.removeprefix("agent-")]
+                        )
+
     def test_clearing_leaves_a_copy_whose_name_changed_its_case(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home, shared, db, source = self._paths(Path(td))

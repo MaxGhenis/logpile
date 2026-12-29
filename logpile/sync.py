@@ -1225,7 +1225,9 @@ def _check_storage_paths(*paths):
     control = _CONTROL.get()
     if not control:
         return
-    if any(p != paths[-1] and str(p) in control.owned for p in paths[:-1]):
+    # Two spellings can be one file, so names that differ only in case are one.
+    *wanted, own = (str(p).casefold() for p in paths)
+    if any(p != own and p in control.taken for p in wanted):
         raise PermissionError("Another session owns this destination")
     if control.gate.listed and control.gate.listed(*paths):
         raise PermissionError("Hidden storage path")
@@ -1560,6 +1562,8 @@ def _sync_shared_copy(
         transition.rollback()
         raise
     defer_storage_transition(conn, transition)
+    if control := _CONTROL.get():
+        control.taken.add(str(copied_path).casefold())
     return str(transition.archive_path), transition.changed
 
 
@@ -3282,6 +3286,7 @@ def _sync_sessions(
         control.gate = gate
         gate.aliases = {r["source_path"]: k for k, r in existing.items()}
         control.owned = {row["shared_path"] for row in existing.values()}
+        control.taken = {path.casefold() for path in control.owned}
         if hashes:
             gate.listed = hidden.matcher(hashes)
             gate.hidden = hidden.hidden_sessions(conn, gate.listed)
