@@ -163,9 +163,12 @@ Scans `~/.claude/projects/**/*.jsonl` plus every Codex rollout root —
 (`~/.openclaw/agents/*/agent/codex-home/sessions`), and Subfleet's Codex lanes
 (`~/.subfleet/lanes/*/sessions`) — extracts repo metadata, activity counts,
 narrative fields, and origin classification, then writes to SQLite. If a
-rollout stem exists in more than one root (mid-archive race), the live
-`sessions/` copy wins. Unchanged files are skipped on a size+mtime
-fast path, so multi-GB immutable archives are hashed once, not every sync.
+rollout stem exists in more than one root (mid-archive race), the first root in
+this order wins, so `~/.codex/sessions` comes before its archive and the lanes
+come last, by name. A lane that is a link or can't be read is left out with a
+warning; `logpile backup` stops there. Unchanged files are skipped on a
+size+mtime fast path, so multi-GB immutable archives are hashed once, not every
+sync.
 Logpile intentionally keeps archival shared copies. Before copying, sync prints
 the planned copy count/volume and available free space; it refuses an
 insufficient-space plan. A source hash/mtime is committed only after the shared
@@ -544,7 +547,7 @@ logpile backup search-index
 ```
 
 Install cloud support with `uv pip install -e '.[cloud]'`. Backup uses the same
-Claude, Codex, alternate Codex-home, and OpenClaw discovery roots as sync. Pass
+Claude, Codex, alternate Codex-home, OpenClaw, and Subfleet discovery roots as sync. Pass
 `--db` and `--shared` when they differ from the defaults so sole-survivor shared
 artifacts whose native source rotated away are included too; byte-identical
 files are deduplicated by SHA-256. Raw objects are stored under

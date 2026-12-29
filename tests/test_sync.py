@@ -2721,6 +2721,30 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(Path(row["shared_path"]).read_bytes(), written)
 
+    @unittest.skipIf(os.geteuid() == 0, "nothing is closed to root")
+    def test_sync_warns_of_a_lane_it_cannot_read_and_reads_the_others(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            for lane in ("codex-1", "codex-2"):
+                self._write_codex_rollout(
+                    home,
+                    root=f".subfleet/lanes/{lane}/sessions",
+                    session_id=f"rollout-{lane}",
+                )
+            shut = home / ".subfleet/lanes/codex-1"
+            shut.chmod(0)
+            try:
+                with self.assertWarnsRegex(UserWarning, "codex-1 is read"):
+                    sync_sessions(
+                        root / "shared", root / "logpile.db", "alice", "m1", home
+                    )
+            finally:
+                shut.chmod(0o700)
+            with open_sqlite(root / "logpile.db") as conn:
+                rows = conn.execute("SELECT session_id FROM sessions").fetchall()
+            self.assertEqual([row["session_id"] for row in rows], ["rollout-codex-2"])
+
     def test_sync_knows_a_log_again_after_its_home_became_a_lane(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

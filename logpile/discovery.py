@@ -9,9 +9,11 @@ leaving a managed artifact as the only copy of an indexed revision.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import sqlite3
 import stat
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,13 +31,45 @@ class DiscoveredTranscript:
     source: str
 
 
-def transcript_roots(home: Path) -> tuple[TranscriptRoot, ...]:
+def _lane_roots(home: Path, *, strict: bool) -> Iterator[Path]:
+    """The sessions folders of Subfleet's lanes, each a Codex home of its own.
+
+    A lane that can't be looked into isn't a missing one. Nor is one behind a
+    link followed: a machine's own rules go by a file's path, and would be asked
+    about the link's name only. ``strict`` raises for both; else a warning tells
+    of the lane and the others are still read.
+    """
+
+    def look(folder: Path) -> list[str]:
+        try:
+            if stat.S_ISLNK(folder.lstat().st_mode):
+                raise OSError(errno.ELOOP, "This folder is a link", str(folder))
+            return sorted(os.listdir(folder))
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except OSError as error:
+            if strict:
+                raise
+            warnings.warn(
+                f"No log below {folder} is read: {error.strerror}", stacklevel=2
+            )
+            return []
+
+    subfleet = Path(home) / ".subfleet"
+    if "lanes" in look(subfleet):
+        for name in look(subfleet / "lanes"):
+            lane = subfleet / "lanes" / name
+            if "sessions" in look(lane) and look(lane / "sessions"):
+                yield lane / "sessions"
+
+
+def transcript_roots(home: Path, *, strict: bool = False) -> tuple[TranscriptRoot, ...]:
     """Return every supported transcript root in deterministic priority order.
 
     Primary Codex live sessions precede archives and alternate homes so sync's
     existing session-stem collision behavior remains stable.  Standard roots
     are returned even while absent: Codex can create or rotate into one during
-    an active discovery pass.
+    an active discovery pass. ``strict`` raises if a Subfleet lane can't be read.
     """
 
     home = Path(home)
@@ -52,13 +86,9 @@ def transcript_roots(home: Path) -> tuple[TranscriptRoot, ...]:
             TranscriptRoot(path, "codex")
             for path in sorted(openclaw_agents.glob("*/agent/codex-home/sessions"))
         )
-    # Subfleet gives each of its Codex accounts a home of its own.
-    subfleet_lanes = home / ".subfleet" / "lanes"
-    if subfleet_lanes.exists():
-        roots.extend(
-            TranscriptRoot(path, "codex")
-            for path in sorted(subfleet_lanes.glob("*/sessions"))
-        )
+    roots.extend(
+        TranscriptRoot(path, "codex") for path in _lane_roots(home, strict=strict)
+    )
     return tuple(roots)
 
 
@@ -200,13 +230,10 @@ def every_transcript_file(home: Path) -> Iterator[Path]:
         raise error
 
     missing = (FileNotFoundError, NotADirectoryError)
-    roots = {root.path for root in transcript_roots(home)}
+    roots = {root.path for root in transcript_roots(home, strict=True)}
     with contextlib.suppress(*missing):  # Among the roots only if it can be read.
         for agent in (Path(home) / ".openclaw" / "agents").iterdir():
             roots.add(agent / "agent" / "codex-home" / "sessions")
-    with contextlib.suppress(*missing):
-        for lane in (Path(home) / ".subfleet" / "lanes").iterdir():
-            roots.add(lane / "sessions")
     for root in sorted(roots):
         try:
             root.stat()  # exists() may take a closed folder for a missing one.
@@ -223,11 +250,15 @@ def discover_transcripts(
     *,
     db_path: Path | None = None,
     shared_dir: Path | None = None,
+    strict: bool = False,
 ) -> Iterator[DiscoveredTranscript]:
-    """Yield native transcripts plus every safe DB-managed artifact."""
+    """Yield native transcripts plus every safe DB-managed artifact.
+
+    ``strict`` raises if a Subfleet lane can't be read.
+    """
 
     seen_paths: set[Path] = set()
-    for root in transcript_roots(home):
+    for root in transcript_roots(home, strict=strict):
         if not root.path.exists():
             continue
         for path in sorted(

@@ -736,7 +736,9 @@ def test_a_public_session_goes_on_in_its_next_file_if_one_cannot_be_read(world):
         ".openclaw",
         ".openclaw/agents/a",
         ".subfleet",
+        ".subfleet/lanes",
         ".subfleet/lanes/codex-1",
+        ".subfleet/lanes/codex-1/sessions",
     ],
 )
 def test_a_folder_that_cannot_be_looked_into_is_not_a_missing_one(world, closed):
@@ -767,6 +769,23 @@ def test_a_closed_lane_log_is_not_opened(world):
     world.use("def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n")
     assert world.sync() == {"one", "codex-1"} == world.rows()
     assert world.finds("codex-1bread") and not world.finds("closedbread")
+
+
+@pytest.mark.parametrize("link", ["lanes", "lanes/b", "lanes/b/sessions"])
+def test_a_lane_behind_a_link_is_not_opened(world, link):
+    log = world.codex("one", "applesauce")
+    away = world.home / "closed"
+    end = (Path("lanes/b/sessions") / "two.jsonl").relative_to(link)
+    (away / end).parent.mkdir(parents=True)
+    (away / end).write_text(log.read_text())
+    at = world.home / ".subfleet" / link
+    at.parent.mkdir(parents=True)
+    at.symlink_to(away)
+    world.use("def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n")
+    with pytest.warns(UserWarning, match="is a link"):
+        assert world.sync() == {"one"} == world.rows()
+    with pytest.raises(OSError, match="is a link"):
+        list(every_transcript_file(world.home))
 
 
 BROKEN = {

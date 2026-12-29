@@ -158,6 +158,23 @@ class BackupTests(unittest.TestCase):
                 )
             )
 
+    def test_backup_finds_the_lanes_and_stops_at_one_it_cannot_read(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            logs = [
+                home / ".subfleet" / "lanes" / lane / "sessions" / f"{lane}.jsonl"
+                for lane in ("codex-1", "codex-2")
+            ]
+            for log in logs:
+                write_jsonl(
+                    log, [{"type": "session_meta", "payload": {"id": log.stem}}]
+                )
+            self.assertEqual(set(discover_raw_paths(home)), set(logs))
+            logs[0].parent.rename(home / "away")
+            logs[0].parent.symlink_to(home / "away")
+            with self.assertRaisesRegex(OSError, "is a link"):
+                list(discover_raw_paths(home))
+
     def test_db_managed_private_reviewed_and_reused_artifacts_are_included(
         self,
     ) -> None:
