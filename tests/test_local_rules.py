@@ -771,7 +771,7 @@ def test_a_closed_lane_log_is_not_opened(world):
     assert world.finds("codex-1bread") and not world.finds("closedbread")
 
 
-@pytest.mark.parametrize("link", ["lanes", "lanes/b", "lanes/b/sessions"])
+@pytest.mark.parametrize("link", [".", "lanes", "lanes/b", "lanes/b/sessions"])
 def test_a_lane_behind_a_link_is_not_opened(world, link):
     log = world.codex("one", "applesauce")
     away = world.home / "closed"
@@ -779,7 +779,7 @@ def test_a_lane_behind_a_link_is_not_opened(world, link):
     (away / end).parent.mkdir(parents=True)
     (away / end).write_text(log.read_text())
     at = world.home / ".subfleet" / link
-    at.parent.mkdir(parents=True)
+    at.parent.mkdir(parents=True, exist_ok=True)
     at.symlink_to(away)
     world.use("def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n")
     with pytest.warns(UserWarning, match="is a link"):

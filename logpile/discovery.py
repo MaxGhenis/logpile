@@ -31,6 +31,34 @@ class DiscoveredTranscript:
     source: str
 
 
+_MISSING = (FileNotFoundError, NotADirectoryError)
+
+
+def _cannot_read(folder: Path, error: OSError, *, strict: bool) -> None:
+    """Raise, or tell of a folder whose logs are left out."""
+
+    if strict:
+        raise error
+    warnings.warn(f"No log below {folder} is read: {error.strerror}", stacklevel=3)
+
+
+def _transcripts_below(root: Path, *, strict: bool) -> Iterator[Path]:
+    """Every transcript in a root. A folder in it that can't be read is told of.
+
+    One that goes away meanwhile is only fine if not ``strict``: its files may be
+    at another place by then.
+    """
+
+    def trouble(error: OSError) -> None:
+        if strict or not isinstance(error, _MISSING):
+            _cannot_read(Path(error.filename), error, strict=strict)
+
+    for folder, _folders, names in os.walk(root, onerror=trouble):
+        for name in names:
+            if name.endswith(".jsonl"):
+                yield Path(folder) / name
+
+
 def _lane_roots(home: Path, *, strict: bool) -> Iterator[Path]:
     """The sessions folders of Subfleet's lanes, each a Codex home of its own.
 
@@ -45,14 +73,10 @@ def _lane_roots(home: Path, *, strict: bool) -> Iterator[Path]:
             if stat.S_ISLNK(folder.lstat().st_mode):
                 raise OSError(errno.ELOOP, "This folder is a link", str(folder))
             return sorted(os.listdir(folder))
-        except (FileNotFoundError, NotADirectoryError):
+        except _MISSING:
             return []
         except OSError as error:
-            if strict:
-                raise
-            warnings.warn(
-                f"No log below {folder} is read: {error.strerror}", stacklevel=2
-            )
+            _cannot_read(folder, error, strict=strict)
             return []
 
     subfleet = Path(home) / ".subfleet"
@@ -226,23 +250,16 @@ def _db_shared_transcripts(
 def every_transcript_file(home: Path) -> Iterator[Path]:
     """Every native transcript's path. Raises if a folder can't be listed."""
 
-    def fail(error: OSError) -> None:
-        raise error
-
-    missing = (FileNotFoundError, NotADirectoryError)
     roots = {root.path for root in transcript_roots(home, strict=True)}
-    with contextlib.suppress(*missing):  # Among the roots only if it can be read.
+    with contextlib.suppress(*_MISSING):  # Among the roots only if it can be read.
         for agent in (Path(home) / ".openclaw" / "agents").iterdir():
             roots.add(agent / "agent" / "codex-home" / "sessions")
     for root in sorted(roots):
         try:
             root.stat()  # exists() may take a closed folder for a missing one.
-        except missing:
+        except _MISSING:
             continue
-        for folder, _folders, names in os.walk(root, onerror=fail):
-            for name in names:
-                if name.endswith(".jsonl"):
-                    yield Path(folder) / name
+        yield from _transcripts_below(root, strict=True)
 
 
 def discover_transcripts(
@@ -254,7 +271,7 @@ def discover_transcripts(
 ) -> Iterator[DiscoveredTranscript]:
     """Yield native transcripts plus every safe DB-managed artifact.
 
-    ``strict`` raises if a Subfleet lane can't be read.
+    ``strict`` raises if a folder in a root can't be read; else a warning tells.
     """
 
     seen_paths: set[Path] = set()
@@ -262,7 +279,9 @@ def discover_transcripts(
         if not root.path.exists():
             continue
         for path in sorted(
-            candidate for candidate in root.path.rglob("*.jsonl") if candidate.is_file()
+            candidate
+            for candidate in _transcripts_below(root.path, strict=strict)
+            if candidate.is_file()
         ):
             absolute = _absolute(path)
             if absolute in seen_paths:

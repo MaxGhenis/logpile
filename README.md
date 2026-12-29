@@ -165,8 +165,8 @@ Scans `~/.claude/projects/**/*.jsonl` plus every Codex rollout root —
 narrative fields, and origin classification, then writes to SQLite. If a
 rollout stem exists in more than one root (mid-archive race), the first root in
 this order wins, so `~/.codex/sessions` comes before its archive and the lanes
-come last, by name. A lane that is a link or can't be read is left out with a
-warning; `logpile backup` stops there. Unchanged files are skipped on a
+come last, by name. A lane that is a link, or a folder in any root that
+can't be read, is left out with a warning; `logpile backup` stops there. Unchanged files are skipped on a
 size+mtime fast path, so multi-GB immutable archives are hashed once, not every
 sync.
 Logpile intentionally keeps archival shared copies. Before copying, sync prints

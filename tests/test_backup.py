@@ -21,6 +21,7 @@ from logpile.backup import (
     snapshot_candidate,
 )
 from logpile.db import init_db
+from logpile.sync import sync_sessions
 
 
 def write_jsonl(path: Path, records: list[dict]) -> None:
@@ -157,6 +158,23 @@ class BackupTests(unittest.TestCase):
                     for candidate in plan.candidates
                 )
             )
+
+    @unittest.skipIf(os.geteuid() == 0, "nothing is closed to root")
+    def test_backup_stops_at_a_folder_it_cannot_read_and_sync_warns(self) -> None:
+        for root in (".subfleet/lanes/codex-1/sessions", ".codex/sessions"):
+            with self.subTest(root), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                logs = [home / root / f"2026/{month}/{month}.jsonl" for month in "45"]
+                for log in logs:
+                    write_jsonl(log, [{"type": "session_meta", "payload": {"id": "x"}}])
+                logs[0].parent.chmod(0)
+                try:
+                    with self.assertRaises(PermissionError):
+                        list(discover_raw_paths(home))
+                    with self.assertWarnsRegex(UserWarning, "2026/4 is read"):
+                        sync_sessions(home / "s", home / "x.db", "alice", "m1", home)
+                finally:
+                    logs[0].parent.chmod(0o700)
 
     def test_backup_finds_the_lanes_and_stops_at_one_it_cannot_read(self) -> None:
         with tempfile.TemporaryDirectory() as td:
