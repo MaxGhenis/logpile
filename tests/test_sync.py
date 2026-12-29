@@ -1,11 +1,13 @@
+import io
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -352,7 +354,7 @@ class SyncTests(unittest.TestCase):
 
             result = sync_sessions(shared, db_path, "alice", "machine-1", home)
 
-            self.assertEqual(result.updated, 1)
+            self.assertEqual(result.updated, 0)
             with open_sqlite(db_path) as conn:
                 after = conn.execute(
                     """
@@ -363,7 +365,7 @@ class SyncTests(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(after["visibility"], "unlisted")
             self.assertEqual(after["publication_state"], "source_drift")
-            self.assertNotEqual(after["file_hash"], before["file_hash"])
+            self.assertEqual(after["file_hash"], before["file_hash"])
             self.assertEqual(
                 Path(after["reviewed_artifact_path"]).read_bytes(),
                 reviewed_bytes,
@@ -409,6 +411,307 @@ class SyncTests(unittest.TestCase):
                     )
                 ]
             self.assertEqual(session_ids, ["zzz-valid"])
+
+    def test_storage_lock_lasts_through_commit_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            source = self._write_claude_session(home)
+            sync_sessions(shared, db, "alice", "machine", home)
+            original = source.read_bytes()
+            source.write_bytes(original + b"\n")
+            reconcile = _sync_module.reconcile_session_storage
+            with get_db(db) as first, get_db(db) as second:
+                reconcile(first, shared_dir=shared)
+                source.write_bytes(original)
+                with self.assertRaisesRegex(
+                    _sync_module.StorageSafetyError, "sync.*lock"
+                ):
+                    reconcile(second, shared_dir=shared)
+                with self.assertRaisesRegex(
+                    _sync_module.StorageSafetyError, "sync.*lock"
+                ):
+                    set_session_visibility(
+                        second, source.stem, "unlisted", shared_dir=shared
+                    )
+                first.commit()
+                set_session_visibility(
+                    second, source.stem, "private", shared_dir=shared
+                )
+                with _sync_module.sync_lock(db) as acquired:
+                    self.assertFalse(acquired)
+                second.rollback()
+                with _sync_module.sync_lock(db) as acquired:
+                    self.assertTrue(acquired)
+                path = first.execute("SELECT shared_path FROM sessions").fetchone()[0]
+                self.assertEqual(Path(path).read_bytes(), original + b"\n")
+
+    def test_visibility_and_reconciliation_keep_displaced_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            paths = [
+                self._write_claude_session(home, session_id=name)
+                for name in ("privatize", "reconcile", "control")
+            ]
+            original = paths[0].read_bytes()
+            tail = original.replace(b"msg-1", b"msg-2").replace(b"hi", b"tail")
+            for path in paths:
+                path.write_bytes(original + tail)
+            sync_sessions(shared, db, "alice", "machine", home)
+
+            def snapshot(conn):
+                return [
+                    [tuple(row) for row in conn.execute(query)]
+                    for query in (
+                        "SELECT session_id, transcript_text FROM session_search_documents WHERE transcript_text IS NOT NULL ORDER BY 1, 2",
+                        "SELECT * FROM message_claims ORDER BY session_id, claim_key",
+                    )
+                ]
+
+            with get_db(db) as conn:
+                before = snapshot(conn)
+                self.assertEqual(len(before[1]), 6)
+                for path in paths:
+                    path.write_bytes(original)
+                set_session_visibility(conn, "privatize", "private", shared_dir=shared)
+                _sync_module.reconcile_session_storage(
+                    conn, shared_dir=shared, session_id="reconcile"
+                )
+            for attempt in range(2):
+                sync_sessions(shared, db, "alice", "machine", home)
+                with get_db(db) as conn:
+                    for row in conn.execute("SELECT shared_path FROM sessions"):
+                        self.assertEqual(Path(row[0]).read_bytes(), original + tail)
+                    self.assertEqual(snapshot(conn), before)
+                    if attempt == 0:
+                        with self.assertWarns(RuntimeWarning):
+                            set_session_visibility(
+                                conn, "privatize", "unlisted", shared_dir=shared
+                            )
+
+    def test_backfills_cannot_shorten_an_indexed_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            names = ("short-row", "no-size", "no-offset", "tail", "unrelated")
+            paths = [
+                self._write_claude_session(home, session_id=name) for name in names
+            ]
+            short = paths[0].read_bytes()
+            long = short + short.replace(b"msg-1", b"msg-2").replace(b"hi", b"tail")
+            for path in paths:
+                path.write_bytes(long.rstrip() if path.stem == "tail" else long)
+            sync_sessions(shared, db, "alice", "machine", home)
+
+            def contents(conn):
+                return [
+                    [tuple(row) for row in conn.execute(query)]
+                    for query in (
+                        "SELECT session_id, transcript_text FROM session_search_documents WHERE transcript_text IS NOT NULL ORDER BY 1, 2",
+                        "SELECT * FROM message_claims ORDER BY session_id, claim_key",
+                        "SELECT session_id, transcript_offset FROM session_search_state ORDER BY 1",
+                    )
+                ]
+
+            with get_db(db) as conn:
+                conn.execute("UPDATE sessions SET file_size = NULL")
+                for key, source, copy in conn.execute(
+                    "SELECT session_id, source_path, shared_path FROM sessions"
+                ):
+                    Path(source).unlink()
+                    data = short
+                    if key == "tail":
+                        data = long[: long.rindex(b"\n", 0, -1) + 1]
+                    if key == "unrelated":
+                        data = short.replace(b"hello", b"other") + b" " * len(long)
+                    Path(copy).write_bytes(data)
+                    if key != "no-size":
+                        conn.execute(
+                            "UPDATE sessions SET file_hash = ?, file_size = ? WHERE session_id = ?",
+                            (_sync_module.file_hash(Path(copy)), len(data), key),
+                        )
+                conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+                conn.execute(
+                    "UPDATE session_search_state SET transcript_offset = NULL "
+                    "WHERE session_id = 'no-offset'"
+                )
+                before = contents(conn)
+                self.assertEqual(len(before[1]), 2 * len(names))
+                self.assertIn(("no-size", len(long)), before[2])
+            sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                self.assertEqual(contents(conn), before)
+                conn.execute("UPDATE sessions SET token_version = 0")
+            sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                self.assertEqual(contents(conn), before)
+                self.assertTrue(
+                    all(
+                        row[0] == 0
+                        for row in conn.execute("SELECT token_version FROM sessions")
+                    )
+                )
+
+    def test_backfills_take_equal_and_extended_revisions_without_offsets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            for name in ("equal", "extension"):
+                self._write_claude_session(home, session_id=name)
+            sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                for key, source, path in conn.execute(
+                    "SELECT session_id, source_path, shared_path FROM sessions"
+                ):
+                    Path(source).unlink()
+                    if key == "extension":
+                        copy = Path(path)
+                        original = copy.read_bytes()
+                        copy.write_bytes(
+                            original + original.replace(b"msg-1", b"msg-2")
+                        )
+                        conn.execute(
+                            "UPDATE sessions SET file_hash = ?, file_size = NULL WHERE session_id = ?",
+                            (_sync_module.file_hash(copy), key),
+                        )
+                conn.execute("UPDATE sessions SET token_version = 0")
+                conn.execute(
+                    "UPDATE session_search_state SET last_error = 'retry', transcript_offset = NULL"
+                )
+            sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM message_claims").fetchone()[0], 3
+                )
+                self.assertEqual(
+                    conn.execute("SELECT MIN(token_version) FROM sessions").fetchone()[
+                        0
+                    ],
+                    SESSION_TOKEN_VERSION,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(last_error) FROM session_search_state"
+                    ).fetchone()[0],
+                    0,
+                )
+
+    def test_manual_full_copies_respect_the_free_space_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            source = self._write_claude_session(home)
+            sync_sessions(shared, db, "alice", "machine", home)
+            old = source.read_bytes()
+            unchanged = self._write_claude_session(home, session_id="unchanged")
+            sync_sessions(shared, db, "alice", "machine", home)
+            copies = {p.stem: p.stat().st_ino for p in shared.rglob("*.jsonl")}
+            source.write_bytes(old + b"\n")
+            with (
+                mock.patch.dict(os.environ, LOGPILE_SYNC_DISK_GUARD="1"),
+                mock.patch.object(
+                    _sync_module, "list_local_snapshots", return_value=()
+                ),
+                mock.patch.object(
+                    _sync_module, "_clone_to_temporary_sibling", return_value=None
+                ),
+                mock.patch.object(
+                    shutil, "disk_usage", return_value=mock.Mock(free=20_000)
+                ),
+                get_db(db) as conn,
+            ):
+                with self.assertRaisesRegex(
+                    _sync_module.StorageSafetyError, "free-space"
+                ):
+                    _sync_module.reconcile_session_storage(conn, shared_dir=shared)
+                for path in (source, unchanged):
+                    set_session_visibility(
+                        conn, path.stem, "private", shared_dir=shared
+                    )
+                rows = conn.execute(
+                    "SELECT session_id, visibility, shared_path FROM sessions"
+                ).fetchall()
+            self.assertFalse(list(shared.rglob("*.jsonl")))
+            for key, visibility, path in rows:
+                self.assertEqual(visibility, "private")
+                archive = self._assert_private_archive(path, shared)
+                self.assertEqual(archive.read_bytes(), old)
+                self.assertEqual(archive.stat().st_ino, copies[key])
+            sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                for original, archive in conn.execute(
+                    "SELECT source_path, shared_path FROM sessions"
+                ):
+                    self.assertEqual(
+                        Path(archive).read_bytes(), Path(original).read_bytes()
+                    )
+
+    def test_busy_private_change_survives_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            source = self._write_claude_session(home)
+            sync_sessions(shared, db, "alice", "machine", home)
+            source.write_bytes(source.read_bytes() * 2)
+            prepare = _sync_module._prepare_shared_storage
+
+            def privatize(**kwargs):
+                with (
+                    get_db(db) as conn,
+                    self.assertWarnsRegex(RuntimeWarning, "again after.*sync"),
+                ):
+                    set_session_visibility(
+                        conn, source.stem, "private", shared_dir=shared
+                    )
+                return prepare(**kwargs)
+
+            with mock.patch.object(_sync_module, "_prepare_shared_storage", privatize):
+                sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                visibility, copy = conn.execute(
+                    "SELECT visibility, shared_path FROM sessions"
+                ).fetchone()
+                self.assertEqual(visibility, "private")
+                self.assertTrue(Path(copy).is_relative_to(shared))
+                self.assertEqual(Path(copy).read_bytes(), source.read_bytes())
+                set_session_visibility(conn, source.stem, "private", shared_dir=shared)
+                archive = conn.execute("SELECT shared_path FROM sessions").fetchone()[0]
+            self.assertFalse(Path(copy).exists())
+            self.assertEqual(
+                self._assert_private_archive(archive, shared).read_bytes(),
+                source.read_bytes(),
+            )
+
+    def test_conflicting_newer_duplicate_still_takes_an_append(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            source = self._write_claude_session(home)
+            sync_sessions(shared, db, "alice", "machine", home)
+            conflict = source.parent.parent / "another" / source.name
+            conflict.parent.mkdir()
+            conflict.write_bytes(source.read_bytes().replace(b"hello", b"other"))
+            source.write_bytes(source.read_bytes() * 2)
+            os.utime(source, (123, 123))
+            messages = io.StringIO()
+            with redirect_stderr(messages):
+                result = sync_sessions(shared, db, "alice", "machine", home)
+            self.assertEqual(result.updated, 1)
+            self.assertNotIn("Kept stored", messages.getvalue())
+            self.assertEqual(
+                next(shared.rglob("*.jsonl")).read_bytes(), source.read_bytes()
+            )
+            conflict.write_bytes(
+                conflict.read_bytes().replace(b"other", b"logpile:private")
+            )
+            sync_sessions(shared, db, "alice", "machine", home)
+            with get_db(db) as conn:
+                row = conn.execute(
+                    "SELECT visibility, shared_path FROM sessions"
+                ).fetchone()
+                self.assertEqual(row[0], "private")
+                self.assertEqual(Path(row[1]).read_bytes(), source.read_bytes())
 
     def test_manual_private_reconciles_shared_copy_even_if_file_is_unchanged(
         self,
@@ -618,7 +921,7 @@ class SyncTests(unittest.TestCase):
                     ).fetchone()[0]
                 )
                 self.assertTrue(archive.exists())
-                self.assertFalse(shared_copy.exists())
+                self.assertEqual(shared_copy.read_bytes(), expected)
                 conn.rollback()
 
                 row = conn.execute(
@@ -2147,6 +2450,103 @@ class CopySessionAtomicityTests(unittest.TestCase):
         self.assertEqual(self.dst.read_text(), self.src.read_text())
         self.assertEqual(self._tmp_leftovers(), [])
 
+    def test_kill_after_each_replacement_operation_preserves_old_bytes(self) -> None:
+        # Kill after each change to a file or its name. A normal return means
+        # the previous run already reached the last operation.
+        script = """
+import os, stat, sys
+from pathlib import Path
+from logpile import sync
+
+root, step = Path(sys.argv[1]), int(sys.argv[2])
+def watched(operation):
+    def run(*args, **kwargs):
+        global step
+        result = operation(*args, **kwargs)
+        step -= 1
+        if not step:
+            os._exit(41)
+        return result
+    return run
+
+os.replace, os.link, os.unlink = map(watched, (os.replace, os.link, os.unlink))
+os.fsync = watched(os.fsync)
+sync.tempfile.mkstemp = watched(sync.tempfile.mkstemp)
+sync.shutil.copyfileobj = watched(sync.shutil.copyfileobj)
+chmod, fchmod = os.chmod, os.fchmod
+def change_mode(path, mode, **kwargs):
+    if isinstance(path, int):
+        change = fchmod if stat.S_ISDIR(os.fstat(path).st_mode) else watched(fchmod)
+    else:
+        change = chmod if Path(path).is_dir() else watched(chmod)
+    return change(path, mode, **kwargs)
+os.chmod = os.fchmod = change_mode
+sync._clone_to_temporary_sibling = lambda *a, **kw: None
+shared = root / "shared"
+move = sync._prepare_shared_storage(
+    src=root / "source", shared_dir=shared, username="alice", source="claudecode",
+    project="demo", filename="test.jsonl", existing_shared_path=str(
+        shared / "alice/claudecode/demo/test.jsonl"
+    ),
+)
+move.commit()
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, shared, db = root / "home", root / "shared", root / "test.db"
+            source = SyncTests()._write_claude_session(home, session_id="test")
+            first = source.read_bytes()
+            original = first + first.replace(b"msg-1", b"msg-2").replace(b"hi", b"tail")
+            source.write_bytes(original)
+            sync_sessions(shared, db, "alice", "machine", home)
+            old = shared / "alice/claudecode/demo/test.jsonl"
+            (root / "source").write_bytes(original + first)
+            for step in range(1, 20):
+                old.write_bytes(original)
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script, td, str(step)],
+                    env={**os.environ, "HOME": td, "TMPDIR": td},
+                    timeout=30,
+                    check=False,
+                )
+                self.assertTrue(old.read_bytes().startswith(original))
+                source.write_bytes(first)
+                sync_sessions(shared, db, "alice", "machine", home)
+                with get_db(db) as conn:
+                    self.assertEqual(
+                        conn.execute("SELECT count(*) FROM message_claims").fetchone()[
+                            0
+                        ],
+                        2,
+                    )
+                    self.assertTrue(
+                        conn.execute(
+                            "SELECT 1 FROM session_search_documents WHERE transcript_text LIKE '%tail%'"
+                        ).fetchone()
+                    )
+                self.assertTrue(old.read_bytes().startswith(original))
+                if result.returncode == 0:
+                    self.assertGreaterEqual(step, 7)
+                    break
+                self.assertEqual(result.returncode, 41)
+            else:
+                self.fail("replacement never finished")
+
+    def test_replacement_without_hard_links_retains_the_previous_copy(self) -> None:
+        self.dst.write_bytes(b"another revision")
+        move = _sync_module.PrivateStorageTransition(self.dst)
+        with mock.patch.object(os, "link", side_effect=OSError("no links")):
+            # What the new file would drop is never replaced by it.
+            with self.assertRaises(OSError):
+                move.install(self.src, self.dst)
+            self.assertEqual(self.dst.read_bytes(), b"another revision")
+            move.install(self.src, None)
+        move.commit()
+        self.assertEqual(self.dst.read_bytes(), self.src.read_bytes())
+        self.assertIn(
+            b"another revision", [p.read_bytes() for p in self.dst.parent.iterdir()]
+        )
+
     def test_upgrades_enospc_symlink_to_real_copy(self) -> None:
         self.dst.symlink_to(self.src)
         self.assertTrue(_copy_session(self.src, self.dst))
@@ -2557,8 +2957,7 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                     ).fetchone()
                 )
 
-                # Simulate the one stem-keyed zero-usage row written by older
-                # syncs. The exact journal path is enough to retire it safely.
+                # The one stem-keyed zero-usage row written by older syncs stays.
                 conn.execute(
                     """
                     INSERT INTO sessions (
@@ -2571,10 +2970,9 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                 conn.commit()
 
             second = sync_sessions(shared, db_path, "alice", "m1", home)
-            self.assertEqual(second.new, 0)
-            self.assertGreaterEqual(second.updated, 1)
+            self.assertEqual((second.new, second.updated), (0, 0))
             with open_sqlite(db_path) as conn:
-                self.assertIsNone(
+                self.assertIsNotNone(
                     conn.execute(
                         "SELECT 1 FROM sessions WHERE session_id = 'journal'"
                     ).fetchone()
@@ -2655,6 +3053,40 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                 "assistant_message_count",
             ):
                 self.assertEqual(residual_day[field], residual_session[field])
+
+    def test_codex_archive_follows_a_refused_file_but_not_its_marker(self) -> None:
+        for marked in (False, True):
+            with self.subTest(marked=marked), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                home, shared, db = root / "home", root / "shared", root / "test.db"
+                live = self._write_codex_rollout(
+                    home,
+                    root=".codex/sessions/2026/03/17",
+                    session_id="rollout-demo",
+                )
+                sync_sessions(shared, db, "alice", "machine", home)
+                text = live.read_text()
+                archived = home / ".codex/archived_sessions" / live.name
+                archived.parent.mkdir()
+                archived.write_text(text + text)
+                self._write_codex_rollout(
+                    home,
+                    root=".codex/sessions/2026/03/17",
+                    session_id="rollout-demo",
+                    message="logpile:private" if marked else "other",
+                )
+                messages = io.StringIO()
+                with redirect_stderr(messages):
+                    sync_sessions(shared, db, "alice", "machine", home)
+                with get_db(db) as conn:
+                    visibility, copy = conn.execute(
+                        "SELECT visibility, shared_path FROM sessions"
+                    ).fetchone()
+                self.assertEqual(visibility == "private", marked)
+                self.assertEqual(
+                    Path(copy).read_text(), text if marked else text + text
+                )
+                self.assertEqual("Kept stored" in messages.getvalue(), marked)
 
     def test_sync_scans_archived_and_extra_codex_homes(self) -> None:
         with tempfile.TemporaryDirectory() as td:

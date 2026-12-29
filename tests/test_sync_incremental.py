@@ -6,13 +6,15 @@ in the same logical state as one full sync of the final bytes into a fresh
 database.
 """
 
+import hashlib
+import io
 import json
 import os
 import signal
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -23,7 +25,7 @@ from test_incremental_parse import _serialize, claude_records, codex_records
 
 import logpile.sync as sync_module
 from logpile.diskguard import GIB, DiskGuardDecision, DiskGuardPolicy
-from logpile.search import replace_session_search_index
+from logpile.search import SearchTranscriptReadError, replace_session_search_index
 from logpile.sync import (
     SyncLimits,
     SyncStatus,
@@ -437,6 +439,360 @@ class IncrementalSyncDifferentialTests(unittest.TestCase):
             self.assertEqual(harness.snapshot(), before)
 
 
+class RetentionTests(unittest.TestCase):
+    def test_sync_refuses_non_appends_before_writing(self):
+        from logpile.db import get_db, set_session_visibility
+
+        with tempfile.TemporaryDirectory() as td:
+            harness = SyncHarness(Path(td), "keep")
+            original = _lines(_session_records(3))
+            other = original.replace(b"please", b"kindly", 1)
+            changes = {
+                "short": _lines(_session_records(1)),
+                "first": other + _lines(_session_records(1, start=3)),
+                "same": other,
+                "private": _lines(_session_records(1)),
+                "empty": b"",
+                "moved": other,
+            }
+            for key in changes:
+                _append(_claude_path(harness.home, key), original)
+            agent = _claude_path(harness.home, "other-name")
+            records = _session_records(3)
+            records[0].update(agentId="worker", isSidechain=True)
+            _append(agent, _lines(records))
+            rollout = _codex_path(harness.home, "rollout-demo")
+            meta = {"type": "session_meta", "payload": {"cwd": "/made/up"}}
+            ask = {"type": "message", "role": "user", "content": "hello"}
+            _append(rollout, _lines([meta, {"type": "response_item", "payload": ask}]))
+            harness.sync()
+            with get_db(harness.db) as conn:
+                set_session_visibility(
+                    conn, "private", "private", shared_dir=harness.shared
+                )
+            harness.sync()  # Search takes in the change of visibility.
+            with get_db(harness.db) as conn:
+                copies = [
+                    Path(row[0])
+                    for row in conn.execute("SELECT shared_path FROM sessions")
+                ]
+            self.assertEqual(len(copies), 8)
+            saved = [path.read_bytes() for path in copies]
+
+            def state():
+                with closing(sqlite3.connect(harness.db)) as conn:
+                    return (
+                        harness.snapshot(),
+                        # A parse state goes with the file it was made from.
+                        _rows(
+                            conn,
+                            "SELECT * FROM transcript_checkpoints "
+                            "WHERE session_id != 'moved'",
+                        ),
+                        _rows(conn, "SELECT * FROM session_search_state"),
+                    )
+
+            before = state()
+            for key, data in changes.items():
+                path = _claude_path(harness.home, key)
+                if key == "moved":
+                    target = path.parent.parent / "elsewhere" / path.name
+                    target.parent.mkdir()
+                    path = path.rename(target)
+                path.write_bytes(data)
+                os.utime(path, (path.stat().st_mtime + 1,) * 2)
+            rollout.write_bytes(_lines([meta]))
+            agent.write_bytes(_lines(records[:3]))
+            scan = sync_module._scan_for_sync
+
+            def grow_after_scan(conn, path, *args, **kwargs):
+                result = scan(conn, path, *args, **kwargs)
+                if path.stem == "short":
+                    _append(path, original[len(changes["short"]) :])
+                return result
+
+            with (
+                redirect_stderr(io.StringIO()) as messages,
+                mock.patch.object(sync_module, "_scan_for_sync", grow_after_scan),
+            ):
+                result = harness.sync()
+            self.assertEqual(result.updated, 0)
+            self.assertEqual(state(), before)
+            self.assertEqual([path.read_bytes() for path in copies], saved)
+            self.assertEqual(
+                [
+                    line
+                    for line in messages.getvalue().splitlines()
+                    if line.startswith("Kept")
+                ],
+                [
+                    "Kept stored data for 8 session(s) with shorter or different transcripts."
+                ],
+            )
+
+    def test_search_owed_by_a_kept_session_comes_from_its_copy(self):
+        for text in ("changed", "logpile" + ":private"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as td:
+                harness = SyncHarness(Path(td), "owed")
+                source = _claude_path(harness.home, "demo")
+                _append(source, _lines(_session_records(3)))
+                harness.sync()
+                query = (
+                    "SELECT field_label, chunk_index, transcript_text "
+                    "FROM session_search_documents WHERE transcript_text NOTNULL "
+                    "ORDER BY 1, 2"
+                )
+                with closing(sqlite3.connect(harness.db)) as conn:
+                    texts = _rows(conn, query)
+                records = _session_records(1)
+                records[0]["message"]["content"] = text
+                source.write_bytes(_lines(records))
+                for _ in range(2):
+                    with closing(sqlite3.connect(harness.db)) as conn, conn:
+                        conn.execute("DELETE FROM session_search_documents")
+                        conn.execute("DELETE FROM session_search_state")
+                    harness.sync()
+                    with closing(sqlite3.connect(harness.db)) as conn:
+                        self.assertEqual(_rows(conn, query), texts)
+
+    def test_search_follows_a_marked_session_from_an_unfinished_line(self):
+        marker = _session_records(1, start=2)
+        marker[0]["message"]["content"] = "logpile" + ":private"
+        meta = {"type": "session_meta", "payload": {"cwd": "/made/up"}}
+        asks = [
+            {"type": "message", "role": "user", "content": text}
+            for text in ("first question", "second question", "logpile" + ":private")
+        ]
+        rollout = [meta, *({"type": "response_item", "payload": ask} for ask in asks)]
+        cases = (
+            (_claude_path, _lines(_session_records(2)), _lines(marker)),
+            (_codex_path, _lines(rollout[:3]), _lines(rollout[3:])),
+        )
+        # The first sync may see the last line without its end, or half of it.
+        for place, first, rest in cases:
+            for size in (len(first), len(first) - 1, len(first) - 40):
+                with (
+                    self.subTest(place=place.__name__, size=size),
+                    tempfile.TemporaryDirectory() as td,
+                ):
+                    harness = SyncHarness(Path(td), "open")
+                    source = place(harness.home, "rollout-demo")
+                    _append(source, first[:size])
+                    harness.sync()
+                    _append(source, first[size:] + rest)
+                    harness.sync()
+                    with closing(sqlite3.connect(harness.db)) as conn:
+                        self.assertEqual(
+                            _rows(
+                                conn,
+                                "SELECT s.visibility, st.last_error, "
+                                "st.file_hash = s.file_hash FROM sessions AS s "
+                                "JOIN session_search_state AS st USING (session_id)",
+                            ),
+                            [("private", None, 1)],
+                        )
+                    before = harness.snapshot()
+                    harness.sync()
+                    self.assertEqual(harness.snapshot(), before)
+
+    def test_a_message_of_a_kept_session_counts_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            harness = SyncHarness(Path(td), "once")
+            kept = _claude_path(harness.home, "kept")
+            _append(kept, _lines(_session_records(3)))
+            harness.sync()
+            kept.write_bytes(_lines(_session_records(1)))
+            # This session ended earlier, so the message they share is its own.
+            _append(_claude_path(harness.home, "fork"), kept.read_bytes())
+            harness.sync()
+            with closing(sqlite3.connect(harness.db)) as conn:
+                claims = _rows(
+                    conn,
+                    "SELECT session_id, claim_key, output_tokens FROM message_claims "
+                    "ORDER BY 1, 2",
+                )
+                kept_claims = [row for row in claims if row[0] == "kept"]
+                # The fork has its claim too, on the message that it shares.
+                self.assertEqual(len(kept_claims), 3)
+                self.assertEqual(
+                    [row for row in claims if row[0] == "fork"],
+                    [("fork", *kept_claims[0][1:])],
+                )
+                self.assertEqual(
+                    _rows(
+                        conn,
+                        "SELECT session_id, native_total_output_tokens FROM sessions "
+                        "ORDER BY 1",
+                    ),
+                    [
+                        ("fork", kept_claims[0][2]),
+                        ("kept", sum(row[2] for row in kept_claims[1:])),
+                    ],
+                )
+
+    def test_backfills_compare_with_the_revision_that_was_read(self):
+        first, second, other = (
+            _lines(_session_records(1, start=index)) for index in range(3)
+        )
+        cases = {
+            # The last line lacked its newline, or more, when it was read.
+            "no end": (first.rstrip(), b"\n" + second, True),
+            "half": (first + second[:-60], second[-60:], True),
+            "carriage return": (first[:-1] + b"\r", b"\n" + second, True),
+            # The index missed an update, and the copy isn't the row's any more.
+            "other copy": (first, second, False),
+            # The row is the copy's again, but the text is of something else.
+            "other text": (first + second, b"", False),
+        }
+        failure = SearchTranscriptReadError("busy")
+        for name, (start, rest, extends) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                harness = SyncHarness(Path(td), "lag")
+                source = _claude_path(harness.home, "sess")
+                _append(source, start)
+                harness.sync()
+                _append(source, rest)
+                with mock.patch(
+                    "logpile.search.iter_session_search_text", side_effect=failure
+                ):
+                    harness.sync()
+                source.unlink()
+                claims = "SELECT claim_key, output_tokens FROM message_claims"
+                with closing(sqlite3.connect(harness.db)) as conn, conn:
+                    before = _rows(conn, f"{claims} ORDER BY 1")
+                    self.assertEqual(len(before), 2)
+                    conn.execute("UPDATE sessions SET token_version = 0")
+                    [[copy]] = _rows(conn, "SELECT shared_path FROM sessions")
+                    if name == "other text":
+                        conn.execute(
+                            "UPDATE sessions SET file_hash = ?, file_size = ?",
+                            (
+                                hashlib.sha256(first + other).hexdigest(),
+                                len(first + other),
+                            ),
+                        )
+                if not extends:
+                    Path(copy).write_bytes(first + other)
+                harness.sync()
+                with closing(sqlite3.connect(harness.db)) as conn:
+                    self.assertEqual(_rows(conn, f"{claims} ORDER BY 1"), before)
+                    self.assertEqual(
+                        _rows(
+                            conn,
+                            "SELECT token_version > 0, last_error IS NULL FROM sessions "
+                            "JOIN session_search_state USING (session_id)",
+                        ),
+                        [(int(extends), int(extends))],
+                    )
+
+    def test_backfills_leave_short_copies_and_search_text_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            harness = SyncHarness(Path(td), "keep")
+            for key in ("tokens", "search"):
+                _append(_claude_path(harness.home, key), _lines(_session_records(3)))
+            harness.sync()
+            with closing(sqlite3.connect(harness.db)) as conn, conn:
+                conn.execute(
+                    "UPDATE sessions SET token_version = 0 WHERE session_id = 'tokens'"
+                )
+                # Only the search checkpoint still knows how much was read.
+                conn.execute(
+                    "UPDATE sessions SET file_size = NULL WHERE session_id = 'search'"
+                )
+                conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+                query = (
+                    "SELECT session_id, field_label, chunk_index, structured_text, "
+                    "transcript_text FROM session_search_documents ORDER BY 1, 2, 3"
+                )
+                texts = _rows(conn, query)
+                for source, copy in conn.execute(
+                    "SELECT source_path, shared_path FROM sessions"
+                ):
+                    Path(source).unlink()
+                    Path(copy).write_bytes(_lines(_session_records(1)))
+            before = harness.snapshot()
+            with redirect_stderr(io.StringIO()) as messages:
+                harness.sync()
+            self.assertEqual(harness.snapshot(), before)
+            with closing(sqlite3.connect(harness.db)) as conn:
+                self.assertEqual(_rows(conn, query), texts)
+            self.assertIn("Kept stored data for 1 session(s)", messages.getvalue())
+
+    def test_a_backfill_goes_by_the_longest_length_on_record(self):
+        from logpile.search import SearchTranscriptReadError
+
+        def contents(harness):
+            with closing(sqlite3.connect(harness.db)) as conn:
+                return [
+                    _rows(conn, query)
+                    for query in (
+                        (
+                            "SELECT transcript_text FROM session_search_documents "
+                            "WHERE transcript_text NOTNULL UNION ALL "
+                            "SELECT transcript_text FROM session_search_shelf "
+                            "WHERE transcript_text NOTNULL ORDER BY 1"
+                        ),
+                        "SELECT claim_key FROM message_claims ORDER BY 1",
+                    )
+                ]
+
+        short = _lines(_session_records(1))
+        for search_lags in (False, True):
+            with (
+                self.subTest(search_lags=search_lags),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                harness = SyncHarness(Path(td), "length")
+                source = _claude_path(harness.home, "demo")
+                _append(source, short if search_lags else _lines(_session_records(2)))
+                harness.sync()
+                (copy,) = harness.shared.rglob("*.jsonl")
+                if search_lags:
+                    # The row knows the longer file, search only the shorter one.
+                    _append(source, _lines(_session_records(1, start=1)))
+                    with mock.patch(
+                        "logpile.search.iter_session_search_text",
+                        side_effect=SearchTranscriptReadError("busy"),
+                    ):
+                        harness.sync()
+                source.unlink()
+                copy.unlink()
+                before = contents(harness)
+                self.assertEqual(len(before[1]), 2)
+                if not search_lags:
+                    # The row knows the shorter file. Without any file, the text
+                    # is set aside, and only its length is still on record.
+                    with closing(sqlite3.connect(harness.db)) as conn, conn:
+                        conn.execute(
+                            "UPDATE sessions SET file_hash = ?, file_size = ?",
+                            (hashlib.sha256(short).hexdigest(), len(short)),
+                        )
+                    harness.sync()
+                copy.write_bytes(short)
+                harness.sync()
+                self.assertEqual(contents(harness), before)
+                with closing(sqlite3.connect(harness.db)) as conn, conn:
+                    conn.execute("UPDATE sessions SET token_version = 0")
+                harness.sync()
+                self.assertEqual(contents(harness), before)
+
+    def test_legacy_workflow_journal_row_stays_indexed(self):
+        with tempfile.TemporaryDirectory() as td:
+            harness = SyncHarness(Path(td), "journal")
+            source = _claude_path(harness.home, "journal")
+            _append(source, _lines(_session_records(2)))
+            harness.sync()
+            journal = source.parent / "root/subagents/workflows/example/journal.jsonl"
+            journal.parent.mkdir(parents=True)
+            source.rename(journal)
+            with closing(sqlite3.connect(harness.db)) as conn, conn:
+                conn.execute("UPDATE sessions SET source_path = ?", (str(journal),))
+            before = harness.snapshot()
+            self.assertTrue(before["claims"])
+            harness.sync()
+            self.assertEqual(harness.snapshot(), before)
+
+
 class SettledStructureTests(unittest.TestCase):
     def _root_cwd_session(self, home: Path) -> Path:
         path = _claude_path(home, "probe")
@@ -554,14 +910,11 @@ class DuplicateSessionCopyTests(unittest.TestCase):
             self.assertEqual((result.new, result.updated), (0, 0))
             self.assertEqual(harness.snapshot(), before)
 
-            # The copy written most recently is the one synced.
+            # The copy written most recently has other bytes, so it replaces
+            # neither the row nor the stored copy.
             _append(older, _lines(_session_records(1, start=3)))
             harness.sync()
-            with closing(sqlite3.connect(harness.db)) as conn:
-                (source_path,) = conn.execute(
-                    "SELECT source_path FROM sessions WHERE session_id = 'shared-id'"
-                ).fetchone()
-            self.assertEqual(source_path, str(older))
+            self.assertEqual(harness.snapshot(), before)
 
 
 class DuplicateCopyMarkerTests(unittest.TestCase):
@@ -609,14 +962,18 @@ class DuplicateCopyMarkerTests(unittest.TestCase):
             newer = projects / "-Users-alice-demo-worktree" / "shared-id.jsonl"
             _append(newer, _lines(_session_records(3, start=50)))
             harness.sync()
-            marked, _ = self._copies(harness)
+            (stored,) = harness.shared.rglob("*.jsonl")
+            kept = stored.read_bytes()
+            self._copies(harness)
             harness.sync()
             with closing(sqlite3.connect(harness.db)) as conn:
-                visibility, source_path = conn.execute(
-                    "SELECT visibility, source_path FROM sessions"
+                visibility, source_path, shared_path = conn.execute(
+                    "SELECT visibility, source_path, shared_path FROM sessions"
                 ).fetchone()
             self.assertEqual(visibility, "private")
-            self.assertEqual(source_path, str(marked))
+            # The marker holds, but the text stored before stays.
+            self.assertEqual(source_path, str(newer))
+            self.assertEqual(Path(shared_path).read_bytes(), kept)
             # The newer copy published by the first sync left the shared tree.
             self.assertEqual(list(harness.shared.rglob("*.jsonl")), [])
 

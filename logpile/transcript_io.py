@@ -122,24 +122,37 @@ def scan_transcript(
     )
 
 
-def find_revision(path: Path, matches: Callable[[str], bool]) -> int | None:
+def find_revision(
+    path: Path, matches: Callable[[str], bool], line: int | None = None
+) -> int | None:
     """How many of the file's first bytes are the revision ``matches`` accepts.
 
     For a transcript that has grown since its hash was recorded without a usable
-    size. Only the ends of its lines and of the file are tried.
+    size. The end of the file and of each line are tried, the latter before, in
+    and after its terminator. If none fits, the revision may have ended within
+    the line that begins at ``line``, and every byte of that one is tried.
     """
     seen = hashlib.sha256()
     position = 0
-    ended = False
+    unfinished = None
     with open(path, "rb") as handle:
         while chunk := handle.read(_READ_CHUNK):
             for piece in chunk.splitlines(keepends=True):
-                seen.update(piece)
-                position += len(piece)
-                ended = piece.endswith(b"\n")
-                if ended and matches(seen.hexdigest()):
+                text = piece.rstrip(b"\r\n")
+                for part in (text, *map(bytes, zip(piece[len(text) :]))):
+                    if position == line:
+                        unfinished = seen.copy()
+                    seen.update(part)
+                    position += len(part)
+                    if matches(seen.hexdigest()):
+                        return position
+        if unfinished is not None:
+            handle.seek(line)
+            for position, byte in enumerate(handle.readline(), line + 1):
+                unfinished.update(bytes((byte,)))
+                if matches(unfinished.hexdigest()):
                     return position
-    return position if not ended and matches(seen.hexdigest()) else None
+    return 0 if matches(hashlib.sha256().hexdigest()) else None
 
 
 class _ByteRange(io.RawIOBase):
