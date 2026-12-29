@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from itertools import pairwise
 from pathlib import Path
+from unittest import mock
 
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -82,13 +83,14 @@ class TranscriptScanTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 text.read()
 
-    @given(data=blobs, cut=st.integers(min_value=1, max_value=250))
+    @given(data=blobs, cut=st.integers(min_value=0, max_value=250))
     def test_a_revision_is_found_at_a_line_end_or_the_end(self, data, cut):
         self.path.write_bytes(data)
         wanted = hashlib.sha256(data[:cut]).hexdigest()
         found = find_revision(self.path, lambda sha256: sha256 == wanted)
         end = min(cut, len(data))
-        tried = end == len(data) or data[:end].endswith(b"\n")
+        around = data[max(0, end - 1) : end + 1]
+        tried = end in (0, len(data)) or b"\n" in around or b"\r" in around
         self.assertEqual(found, end if tried else None)
 
     def test_a_revision_is_found_across_read_chunks(self):
@@ -99,7 +101,17 @@ class TranscriptScanTests(unittest.TestCase):
             wanted = hashlib.sha256(data[:end]).hexdigest()
             self.assertEqual(find_revision(self.path, wanted.__eq__), end)
 
-    @given(data=blobs, cut=st.integers(min_value=1, max_value=250))
+    def test_a_long_last_line_without_its_end_is_found_at_once(self):
+        first, last = b"first\n", b"y" * (4 * 1024 * 1024)
+        wanted = hashlib.sha256(first + last).hexdigest()
+        for rest in (b"\nnext\n", b"\r\nnext\r\n", b"\rnext\r"):
+            self.path.write_bytes(first + last + rest)
+            matches = mock.Mock(side_effect=wanted.__eq__)
+            found = find_revision(self.path, matches, len(first))
+            self.assertEqual(found, len(first + last))
+            self.assertLess(matches.call_count, 20)
+
+    @given(data=blobs, cut=st.integers(min_value=0, max_value=250))
     def test_a_half_written_last_line_is_found_from_its_start(self, data, cut):
         self.path.write_bytes(data)
         end = min(cut, len(data))
@@ -109,7 +121,7 @@ class TranscriptScanTests(unittest.TestCase):
 
     def test_a_half_written_line_is_found_across_read_chunks(self):
         self.path.write_bytes(b"first\n" + b"y" * (1024 * 1024 + 90) + b"\nlast\n")
-        for end in (7, 1024 * 1024, 1024 * 1024 + 9):
+        for end in (7, 1024 * 1024 + 1, 1024 * 1024 + 9):
             wanted = hashlib.sha256(self.path.read_bytes()[:end]).hexdigest()
             self.assertEqual(find_revision(self.path, wanted.__eq__, 6), end)
             self.assertIsNone(find_revision(self.path, wanted.__eq__, 5))

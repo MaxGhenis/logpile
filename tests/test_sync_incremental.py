@@ -638,8 +638,11 @@ class RetentionTests(unittest.TestCase):
             # The last line lacked its newline, or more, when it was read.
             "no end": (first.rstrip(), b"\n" + second, True),
             "half": (first + second[:-60], second[-60:], True),
+            "carriage return": (first[:-1] + b"\r", b"\n" + second, True),
             # The index missed an update, and the copy isn't the row's any more.
             "other copy": (first, second, False),
+            # The row is the copy's again, but the text is of something else.
+            "other text": (first + second, b"", False),
         }
         failure = SearchTranscriptReadError("busy")
         for name, (start, rest, extends) in cases.items():
@@ -660,6 +663,14 @@ class RetentionTests(unittest.TestCase):
                     self.assertEqual(len(before), 2)
                     conn.execute("UPDATE sessions SET token_version = 0")
                     [[copy]] = _rows(conn, "SELECT shared_path FROM sessions")
+                    if name == "other text":
+                        conn.execute(
+                            "UPDATE sessions SET file_hash = ?, file_size = ?",
+                            (
+                                hashlib.sha256(first + other).hexdigest(),
+                                len(first + other),
+                            ),
+                        )
                 if not extends:
                     Path(copy).write_bytes(first + other)
                 harness.sync()

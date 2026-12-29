@@ -1086,11 +1086,11 @@ def holds_recorded_revision(row: Any, path: Path) -> bool:
 
 def holds_indexed_text(row: Any, path: Path, size: int, sha256: str | None) -> bool:
     """Whether the first ``size`` bytes begin with what the index has text of."""
-    prior, line = row["indexed_file_hash"], row["indexed_transcript_offset"] or 0
+    prior, line = row["indexed_file_hash"], row["indexed_transcript_offset"]
     end = 0
     if prior and not _same_revision(prior, sha256):
         end = find_revision(path, lambda found: _same_revision(prior, found), line)
-    return end is not None and max(end, line) <= size
+    return end is not None and max(end, line or 0) <= size
 
 
 class _ClosedTranscript(Exception):
