@@ -105,6 +105,16 @@ class VisibilityArtifactTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         return result
 
+    def test_a_half_made_copy_has_a_name_that_reclone_clears(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "session.jsonl"
+            stop = mock.Mock(side_effect=OSError)
+            patch = mock.patch.object(sync, "_secure_copy_file", stop)
+            with patch, self.assertRaises(OSError):
+                sync.PrivateStorageTransition(copy).install(copy, None)
+            name = sync.STAGING_NAME_PATTERN.match(stop.call_args.args[1].name)
+            self.assertEqual(name and name["name"], copy.name)
+
     def test_a_sync_clears_the_shared_copy_that_a_killed_one_left(self) -> None:
         """However a session left the shared copy, the next sync clears it."""
         sync_again = "sync.sync_sessions(shared, db_path, 'alice', 'machine-1', home)"

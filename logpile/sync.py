@@ -402,7 +402,10 @@ class PrivateStorageTransition:
     def install(self, src, stored, **options):
         """Rename a new copy over the old one, which keeps a second name."""
         dst = self.archive_path
-        staged = _temporary_sibling(dst, "staged")
+        # A name that ``reclone-shared`` clears if a killed run leaves it behind.
+        staged = dst.with_name(
+            f".{dst.name}.{secrets.token_hex(8)}{_CLONE_TEMP_SUFFIX}"
+        )
         try:
             try:
                 _secure_copy_file(src, staged, **options)
