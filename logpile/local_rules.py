@@ -206,7 +206,7 @@ def _whole(folder: str) -> str | None:
 
 def _resolved(folder: str) -> str:
     try:
-        return str(Path(folder).expanduser().resolve())
+        return os.path.realpath(os.path.expanduser(folder))
     except (OSError, RuntimeError, ValueError):
         return folder
 
@@ -248,7 +248,6 @@ class Gate:
         self._conn = conn if remember else None
         self._roots_of = roots_of
         self._copies: set[str] = set()
-        self._places: dict[str, str] = {}  # A folder, and where it really is.
         self._folders: dict[str, set[str]] = {}
         # The size at the last look, and whether the file has a privacy marker.
         self._unnamed: dict[str, tuple[int, bool]] = {}
@@ -281,18 +280,9 @@ class Gate:
             folders = [row[column] for column in _FOLDER_COLUMNS if row[column]]
             ids.append(row["session_id"])
         folders += [f for i in ids for f in sorted(self._folders.get(i, ()))]
-        real = map(self._real, files) if self.rules.in_use else ()
+        # A file, or a folder above it, can be a link, and can become one.
+        real = map(_resolved, files) if self.rules.in_use else ()
         return [*dict.fromkeys((*files, *real)), *folders]
-
-    def _real(self, file: str) -> str:
-        """Where a file really is. It, or a folder above it, can be a link."""
-
-        if os.path.islink(file):
-            return _resolved(file)
-        folder, name = os.path.split(file)
-        if folder not in self._places:
-            self._places[folder] = _resolved(folder)
-        return os.path.join(self._places[folder], name)
 
     def learn(self, files: Iterable[tuple[Path, Any]]) -> None:
         """Ask about these files, with their rows, at once."""

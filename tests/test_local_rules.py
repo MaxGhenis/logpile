@@ -771,24 +771,40 @@ def test_a_closed_lane_log_is_not_opened(world):
     assert world.finds("codex-1bread") and not world.finds("closedbread")
 
 
+IN_CLOSED = "def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n"
+
+
 @pytest.mark.parametrize("link", [".", "lanes", "lanes/b", "lanes/b/sessions"])
-def test_a_lane_behind_a_link_is_not_opened(world, link):
+def test_a_lane_behind_a_link_is_judged_by_where_it_leads(world, link):
     log = world.codex("one", "applesauce")
-    away = world.home / "closed"
     end = (Path("lanes/b/sessions") / "two.jsonl").relative_to(link)
-    (away / end).parent.mkdir(parents=True)
-    (away / end).write_text(log.read_text())
+    (world.home / "closed" / end).parent.mkdir(parents=True)
+    (world.home / "closed" / end).write_text(log.read_text())
     at = world.home / ".subfleet" / link
     at.parent.mkdir(parents=True, exist_ok=True)
-    at.symlink_to(away)
+    at.symlink_to(world.home / "closed")
     world.use(IN_CLOSED)
-    with pytest.warns(UserWarning, match="is a link"):
-        assert world.sync() == {"one"} == world.rows()
-    with pytest.raises(OSError, match="is a link"):
-        list(every_transcript_file(world.home))
+    assert world.sync() == {"one"} == world.rows()
+    world.use("def closed(paths):\n    return []\n")
+    assert world.sync() == {"two"} and world.rows() == {"one", "two"}
 
 
-IN_CLOSED = "def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n"
+def test_a_folder_that_becomes_a_link_during_a_sync_is_judged_anew(world):
+    path = world.codex("one", "applesauce")
+    top = world.home / ".codex"
+    world.use(IN_CLOSED)
+    plan = sync._preflight_shared_copy_volume
+
+    def then_link(*args, **kwargs):
+        done = plan(*args, **kwargs)
+        top.rename(world.home / "closed")
+        top.symlink_to(world.home / "closed")
+        _tells(path, "bananabread")
+        return done
+
+    with mock.patch("logpile.sync._preflight_shared_copy_volume", then_link):
+        world.sync()
+    assert not world.finds("bananabread")
 
 
 @pytest.mark.parametrize("again", [False, True])
@@ -811,7 +827,7 @@ def test_a_stored_path_in_a_lane_that_became_a_link_is_not_opened(world):
     path = lane / "sessions/two.jsonl"
     path.parent.mkdir(parents=True)
     path.write_text(log.read_text())
-    world.sync()
+    assert world.sync() == {"one", "two"} == world.rows()
     lane.rename(world.home / "closed")
     lane.symlink_to(world.home / "closed")
     with contextlib.closing(sqlite3.connect(world.db)) as conn:
@@ -820,8 +836,7 @@ def test_a_stored_path_in_a_lane_that_became_a_link_is_not_opened(world):
         conn.execute("UPDATE session_search_state SET search_version = 0")
         conn.commit()
     world.use(IN_CLOSED)
-    with pytest.warns(UserWarning, match="is a link"):
-        assert "two" not in world.sync()
+    assert "two" not in world.sync()
 
 
 BROKEN = {

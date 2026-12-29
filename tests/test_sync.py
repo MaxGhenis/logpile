@@ -3167,7 +3167,7 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
             shut = home / ".subfleet/lanes/codex-1"
             shut.chmod(0)
             try:
-                with self.assertWarnsRegex(UserWarning, "codex-1 is read"):
+                with self.assertWarnsRegex(UserWarning, "codex-1/sessions is read"):
                     sync_sessions(
                         root / "shared", root / "logpile.db", "alice", "m1", home
                     )
@@ -3192,7 +3192,11 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
             sync_sessions(shared, db_path, "alice", "m1", home)
             log.unlink()
 
-            for _ in range(2):
+            grown = whole + b'{"timestamp":"2026-04-10T10:01:00Z","type":"event_msg"}\n'
+            # The lane's copy is shorter, then as long, then it goes on.
+            for lane_has, stored in ((None, whole), (whole, whole), (grown, grown)):
+                if lane_has:
+                    lane.write_bytes(lane_has)
                 sync_sessions(shared, db_path, "alice", "m1", home)
                 with open_sqlite(db_path) as conn:
                     rows = conn.execute(
@@ -3200,7 +3204,7 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                         "WHERE session_id = 'rollout-both'"
                     ).fetchall()
                 self.assertEqual(len(rows), 1)
-                self.assertEqual(Path(rows[0]["shared_path"]).read_bytes(), whole)
+                self.assertEqual(Path(rows[0]["shared_path"]).read_bytes(), stored)
 
     def test_sync_knows_a_log_again_after_its_home_became_a_lane(self) -> None:
         with tempfile.TemporaryDirectory() as td:
