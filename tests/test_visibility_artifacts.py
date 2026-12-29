@@ -1,8 +1,11 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections import namedtuple
@@ -14,6 +17,7 @@ from click.testing import CliRunner
 from logpile import diskguard, sync
 from logpile.cli import cli
 from logpile.db import (
+    create_visibility_rule,
     ensure_user,
     get_db,
     init_db,
@@ -51,6 +55,12 @@ def _write_session(path: Path, body: str) -> None:
         "".join(json.dumps(record) + "\n" for record in records),
         encoding="utf-8",
     )
+
+
+def _stored_files(shared: Path) -> dict[Path, bytes]:
+    roots = (shared, shared.with_name(".shared-private"))
+    paths = [path for root in roots for path in root.rglob("*")]
+    return {path: path.read_bytes() for path in paths if path.is_file()}
 
 
 def _connect(path: Path):
@@ -94,6 +104,93 @@ class VisibilityArtifactTests(unittest.TestCase):
         )
         self.assertEqual(result.exit_code, 0, result.output)
         return result
+
+    def test_a_sync_clears_the_shared_copy_that_a_killed_one_left(self) -> None:
+        """However a session left the shared copy, the next sync clears it."""
+        sync_again = "sync.sync_sessions(shared, db_path, 'alice', 'machine-1', home)"
+        ways = {
+            "marker": sync_again,
+            "rule": sync_again,
+            "by hand": "with get_db(db_path) as conn: set_session_visibility("
+            "conn, 'session-1', 'private', shared_dir=shared)",
+            "moved": sync_again,
+            "moved, longer": sync_again,
+            "marker, moved": sync_again,
+            "marker, other name": sync_again,
+            "marker, longer": sync_again,
+            "marker, hidden": sync_again,
+        }
+        for way, change in ways.items():
+            with self.subTest(way), tempfile.TemporaryDirectory() as td:
+                home, shared, db_path, source = self._paths(Path(td))
+                _write_session(source, "text of the session")
+                if "name" in way:
+                    # The index knows an agent's session by the id in its file.
+                    source = source.rename(source.with_name("agent-one.jsonl"))
+                    text = source.read_text()
+                    source.write_text(text.replace("{", '{"agentId": "one", ', 1))
+                sync_sessions(shared, db_path, "alice", "machine-1", home)
+                with get_db(db_path) as conn:
+                    [copy] = conn.execute("SELECT shared_path FROM sessions").fetchone()
+                    if way == "rule":
+                        create_visibility_rule(
+                            conn,
+                            "alice",
+                            field="project",
+                            match_mode="contains",
+                            pattern="demo",
+                            visibility="private",
+                        )
+                left, before = Path(copy), Path(copy).read_bytes()
+                if "moved" in way:
+                    moved = source.parent.with_name("-Users-alice-other") / source.name
+                    moved.parent.mkdir()
+                    source = source.rename(moved)
+                if "name" in way:
+                    source = source.rename(source.with_name("other.jsonl"))
+                if way != "by hand":
+                    word = "# logpile:private" if way.startswith("marker") else "more"
+                    record = {"type": "user", "message": {"content": word}}
+                    with source.open("a") as transcript:
+                        transcript.write(json.dumps(record) + "\n")
+                # The process ends between the index's commit and the clearing.
+                script = f"""import os
+from pathlib import Path
+from logpile import sync
+from logpile.db import get_db, set_session_visibility
+home, shared, db_path = map(Path, {[str(home), str(shared), str(db_path)]})
+sync.PrivateStorageTransition.commit = lambda self: self.retire and os._exit(9)
+{change}
+"""
+                killed = subprocess.run([sys.executable, "-c", script], check=False)
+                self.assertEqual(killed.returncode, 9)
+                self.assertEqual(left.read_bytes(), before)
+                with _connect(db_path) as conn:
+                    [copy] = conn.execute("SELECT shared_path FROM sessions").fetchone()
+                in_force = Path(copy).read_bytes()
+                self.assertNotEqual(Path(copy), left)
+                if way.endswith("longer"):
+                    left.write_bytes(in_force + b"only here\n")
+                if way.endswith("hidden"):
+                    listed = hashlib.sha256(b"session-1").hexdigest()
+                    Path(f"{db_path}.hidden").write_text(f"{listed}\n")
+
+                stopped = _stored_files(shared)
+                sync_sessions(shared, db_path, "alice", "machine-1", home)
+                after = _stored_files(shared)
+                self.assertEqual(after.pop(Path(copy)), in_force)
+                if way in ("moved, longer", "marker, hidden"):
+                    # Not this session's copy yet, or not to be opened: it stays.
+                    self.assertEqual(after, {left: stopped[left]})
+                elif way == "marker, longer":
+                    [(aside, kept)] = after.items()
+                    self.assertFalse(aside.is_relative_to(shared))
+                    self.assertEqual(kept, in_force + b"only here\n")
+                else:
+                    self.assertEqual(after, {})
+                settled = _stored_files(shared)
+                sync_sessions(shared, db_path, "alice", "machine-1", home)
+                self.assertEqual(_stored_files(shared), settled)
 
     def test_invalid_visibility_rejects_closed_and_public_requires_review(self) -> None:
         with tempfile.TemporaryDirectory() as td:

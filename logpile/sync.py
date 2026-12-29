@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -1669,6 +1669,30 @@ def reconcile_session_storage(
     return updated
 
 
+def _clear_left_copies(existing, shared_dir: Path, owned: set, gate: Gate) -> None:
+    """Clear the copies a killed sync left behind after their sessions moved on."""
+    left = [p for p in shared_dir.glob("*/*/*/*.jsonl") if str(p) not in owned]
+    sessions = {}
+    for row in existing.values() if left else ():
+        for name in {row["session_id"], Path(row["source_path"]).stem}:
+            sessions.setdefault((row["username"], name), []).append(row)
+    for path in left:
+        same = sessions.get((path.parts[-4], path.stem), [])
+        own = [Path(row["shared_path"]) for row in same]
+        with suppress(OSError, StorageSafetyError):
+            if gate.closed_rows(same) or gate.hidden & {r["session_id"] for r in same}:
+                continue
+            if any(c.name == path.name and c.parent.samefile(path.parent) for c in own):
+                continue  # The copy in force, under another spelling of its folder.
+            for copy, row in zip(own, same, strict=True):
+                _check_storage_paths(path, copy)
+                if _harden_managed_artifact(path, shared_dir) and (
+                    _contains_copy(copy, path) or row["visibility"] == "private"
+                ):
+                    retire = {path: _private_archive_root(shared_dir)}
+                    PrivateStorageTransition(copy, retire=retire).commit()
+
+
 def load_ignore_patterns(home: Path) -> list[str]:
     patterns = []
     for name in (".logpile-ignore", ".agentus-ignore"):
@@ -3267,6 +3291,7 @@ def _sync_sessions(
                 gate=gate,
             )
         )
+        _clear_left_copies(existing, _lexical_path(shared_dir), control.owned, gate)
         processed_count = 0
         repo_metadata_cache: dict[str, dict[str, str | int | None]] = {}
         # Sessions whose native_* aggregates must be recomputed before this
