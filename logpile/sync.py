@@ -1433,6 +1433,7 @@ def _prepare_shared_storage(
             existing
             and _lexical_path(existing) != _lexical_path(desired)
             and _lexists(existing)
+            and not existing.samefile(desired)  # Another spelling of the same name.
         ):
             transition.retire[existing] = private_root
             transition.changed = True
@@ -1685,8 +1686,8 @@ def _clear_left_copies(existing, shared_dir: Path, owned: set, gate: Gate) -> No
         with suppress(OSError, StorageSafetyError):
             if gate.closed_rows(same) or gate.hidden & {r["session_id"] for r in same}:
                 continue
-            if any(c.name == path.name and c.parent.samefile(path.parent) for c in own):
-                continue  # The copy in force, under another spelling of its folder.
+            if any(c.parent.samefile(path.parent) and c.samefile(path) for c in own):
+                continue  # The copy in force, under another spelling.
             for copy, row in zip(own, same, strict=True):
                 _check_storage_paths(path, copy)
                 if _harden_managed_artifact(path, shared_dir) and (

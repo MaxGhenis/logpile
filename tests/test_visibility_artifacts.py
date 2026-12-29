@@ -667,6 +667,36 @@ sync.PrivateStorageTransition.commit = lambda self: self.retire and os._exit(9)
                         [(text(s), sum(map(str.isdigit, s))) for s in stored],
                     )
 
+    def test_the_same_name_in_another_case_is_the_same_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, shared, db, source = self._paths(Path(td))
+            source = source.with_name("AGENT-A.jsonl")
+            _write_session(source, "text")
+            source.write_text(source.read_text().replace("{", '{"agentId": "a", ', 1))
+            if not source.parent.with_name(source.parent.name.upper()).exists():
+                self.skipTest("this volume tells upper case from lower case")
+
+            def stored() -> tuple[Path, list[Path]]:
+                sync_sessions(shared, db, "alice", "machine", home)
+                with _connect(db) as conn:
+                    [copy] = conn.execute("SELECT shared_path FROM sessions").fetchone()
+                return Path(copy), list(_stored_files(shared))
+
+            before = stored()[0]
+            # The project's folder gets another spelling, and the session grows.
+            folder = source.parent.rename(source.parent.with_name("-Users-alice-DEMO"))
+            source = folder / source.name
+            source.write_text(source.read_text() * 2)
+            copy, files = stored()
+            self.assertNotEqual(copy, before)
+            self.assertEqual(copy.read_text(), source.read_text())
+            self.assertEqual(len(files), 1)
+            # So does the copy, and it is all that is left of the session.
+            copy.rename(copy.with_name("agent-a.jsonl"))
+            text = source.read_text()
+            source.unlink()
+            self.assertEqual(stored()[0].read_text(), text)
+
     def test_no_other_file_of_a_marked_agent_is_taken(self) -> None:
         for kept in ("", "initial"):
             with self.subTest(kept=kept), tempfile.TemporaryDirectory() as td:
