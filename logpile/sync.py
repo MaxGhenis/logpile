@@ -2749,7 +2749,7 @@ class _CopyMarkerCache:
 
 
 def _canonical_claude_copies(
-    paths: list[Path], patterns: list[str], markers: _CopyMarkerCache, alternatives
+    paths: list[Path], patterns, markers: _CopyMarkerCache, alternatives, key
 ) -> dict[str, Path | None]:
     """For session ids with several transcript files, the one copy to sync.
 
@@ -2768,7 +2768,7 @@ def _canonical_claude_copies(
     for path in paths:
         if should_ignore(path, patterns) or _is_claude_workflow_journal(path):
             continue
-        by_stem.setdefault(path.stem, []).append(path)
+        by_stem.setdefault(key(path), []).append(path)
 
     chosen: dict[str, Path | None] = {}
     for stem, copies in by_stem.items():
@@ -3349,25 +3349,37 @@ def _sync_sessions(
                     "SELECT * FROM sessions WHERE session_id = ?", (key,)
                 ).fetchone()
 
+        alternatives = {}
+
         def loses_copy(row, path: Path, scan: TranscriptScan) -> bool:
-            stored = row and row["shared_path"]
-            if row and row["session_id"] != path.stem:
-                old = Path(row["source_path"])
-                if (
-                    old != path
-                    and old.exists()
-                    and (not stored or _contains_copy(old, Path(stored)))
+            if not (row and row["shared_path"]):
+                return False
+            stored, held = Path(row["shared_path"]), Path(row["source_path"])
+            extends = _contains_copy(path, stored, scan.size)
+            other_name = row["session_id"] != path.stem
+            if (
+                (other_name or path in alternatives)
+                and held.exists()
+                and not held.samefile(path)
+                and _contains_copy(held, stored)
+            ):
+                # The file in force stays. One of another name has its turn only
+                # if it alone has grown, one of the same name if it is newer.
+                known = row["file_size"] or 0
+                if not extends or (
+                    (other_name or held.stem != path.stem)
+                    and (held.stat().st_size > known or scan.size <= known)
                 ):
-                    gate.refused.add(row["session_id"])
                     return True
-            if stored and not _contains_copy(path, Path(stored), scan.size):
-                gate.refused.add(row["session_id"])
-                _restrict_kept_session(conn, row, path, shared_dir)
-                refresh_agent(row["session_id"])
-                if existing[row["session_id"]]["visibility_source"] == "marker":
-                    gate.hidden.add(row["session_id"])
-                return True
-            return False
+            if extends:
+                gate.refused.discard(row["session_id"])
+                return False
+            gate.refused.add(row["session_id"])
+            _restrict_kept_session(conn, row, path, shared_dir)
+            refresh_agent(row["session_id"])
+            if existing[row["session_id"]]["visibility_source"] == "marker":
+                gate.hidden.add(row["session_id"])
+            return True
 
         def run_claude_pass() -> None:
             nonlocal new_count, updated_count, skipped_count, affected_native
@@ -3375,12 +3387,12 @@ def _sync_sessions(
             claude_root = claude_projects_root(home)
             if claude_root.exists():
                 claude_paths = sorted(claude_root.rglob("*.jsonl"))
-                alternatives = {}
                 canonical = _canonical_claude_copies(
                     [path for path in claude_paths if gate.may_count(path)],
                     patterns,
                     _CopyMarkerCache(state_dir),
                     alternatives,
+                    gate.key,
                 )
                 claude_paths.sort(key=lambda p: alternatives.get(p, (0, None))[0])
                 for jsonl_path in claude_paths:
@@ -3396,7 +3408,7 @@ def _sync_sessions(
                     if _is_claude_workflow_journal(jsonl_path):
                         skipped_count += 1
                         continue
-                    if canonical.get(jsonl_path.stem, jsonl_path) != jsonl_path:
+                    if canonical.get(session_id, jsonl_path) != jsonl_path:
                         # Another copy of this session id is the one synced.
                         skipped_count += 1
                         continue
@@ -3443,8 +3455,7 @@ def _sync_sessions(
                         )
                         if looks_open and loses_copy(existing_row, jsonl_path, scan):
                             if other := alternatives.get(jsonl_path, (0, None))[1]:
-                                gate.refused.discard(session_id)
-                                canonical[jsonl_path.stem] = other
+                                canonical[session_id] = other
                             skipped_count += 1
                             continue
                     except OSError as exc:
@@ -3540,6 +3551,9 @@ def _sync_sessions(
                                 key = claude_session_id(jsonl_path, scan.size)
                             info = replace(info, session_id=key)
                         refused = info is None or gate.hides_lineage(info)
+                        if not refused and str(jsonl_path) in gate.aliases:
+                            # It stays the row's, also if it names an id only now.
+                            info = replace(info, session_id=session_id)
                         if not refused and info.session_id != session_id:
                             # The file's name isn't its session's id.
                             session_id = info.session_id
