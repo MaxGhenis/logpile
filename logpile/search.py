@@ -401,7 +401,8 @@ def _write_search_state(
             transcript_status = excluded.transcript_status,
             last_error = excluded.last_error,
             indexed_at = excluded.indexed_at,
-            transcript_offset = excluded.transcript_offset,
+            transcript_offset = IIF(excluded.last_error IS NULL,
+                                    excluded.transcript_offset, transcript_offset),
             transcript_prefix_sha256 = excluded.transcript_prefix_sha256,
             user_chunks = excluded.user_chunks,
             assistant_chunks = excluded.assistant_chunks
@@ -1074,13 +1075,31 @@ def _recorded_sizes(row: Any, path: Path) -> Iterator[int | None]:
         yield found
 
 
+def holds_recorded_revision(row: Any, path: Path) -> bool:
+    """Whether the file begins with the revision that the session's row is of."""
+    recorded = row["file_hash"]
+    return not recorded or any(
+        _same_revision(recorded, scan_transcript(path, limit=size).sha256)
+        for size in _recorded_sizes(row, path)
+    )
+
+
+def holds_indexed_text(row: Any, path: Path, size: int, sha256: str | None) -> bool:
+    """Whether the first ``size`` bytes begin with what the index has text of."""
+    prior, line = row["indexed_file_hash"], row["indexed_transcript_offset"]
+    end = 0
+    if prior and not _same_revision(prior, sha256):
+        end = find_revision(path, lambda found: _same_revision(prior, found), line)
+    return end is not None and max(end, line or 0) <= size
+
+
 class _ClosedTranscript(Exception):
     """A look at the file showed that the local rules keep it closed."""
 
 
 def _index_backfill_transcript(
     conn: sqlite3.Connection, row: Any, path: Path, gate: Gate | None = None
-) -> bool:
+) -> bool | None:
     """Index exactly the session's recorded revision from ``path``, if it is there.
 
     A live transcript may have grown since sync recorded it, so only the
@@ -1088,6 +1107,7 @@ def _index_backfill_transcript(
     those are not the recorded ones: a disk can come back with an older copy,
     and the text it would replace may be the only one of the newer. Sync
     indexes such a file once it has recorded it.
+    Returns None if its text would replace that of a revision it doesn't extend.
     """
     for limit in _recorded_sizes(row, path):
         with open(path, "rb") as handle:
@@ -1108,6 +1128,8 @@ def _index_backfill_transcript(
                     path, scan.size, scan.sha256, row
                 ):
                     raise _ClosedTranscript
+                if not holds_indexed_text(row, path, scan.size, scan.sha256):
+                    return None
                 _update_session_search_documents(conn, row, handle=handle, scan=scan)
                 return True
     return False
@@ -1153,7 +1175,6 @@ def _record_search_error(
             artifact_hash = NULL,
             metadata_hash = excluded.metadata_hash,
             transcript_status = excluded.transcript_status,
-            transcript_offset = IIF(last_error IS ?, NULL, transcript_offset),
             transcript_prefix_sha256 =
                 IIF(last_error IS ?, NULL, transcript_prefix_sha256),
             last_error = excluded.last_error,
@@ -1168,7 +1189,6 @@ def _record_search_error(
             error[:1000],
             _now_iso(),
             row["session_id"],
-            _NOT_COMPARED,
             _NOT_COMPARED,
         ),
     )
@@ -1676,7 +1696,8 @@ class _BackfillRun:
         gate: Gate | None = None,
     ) -> None:
         self.conn = conn
-        self.gate = gate if gate is not None and gate.rules.in_use else None
+        self.excluded = gate.hidden if gate is not None else set()
+        self.gate = gate
         self.closed: set[str] = set()
         self.shared_dir = shared_dir
         self.batch_size = max(1, batch_size)
@@ -1730,6 +1751,8 @@ class _BackfillRun:
                 row for row in rows if not _state_is_current(row)
             )
         for position, row in enumerate(rows):
+            if row["session_id"] in self.excluded:
+                continue
             if row["session_id"] in self.attempted:
                 continue
             self.scanned += 1
@@ -1834,6 +1857,14 @@ class _BackfillRun:
             except (OSError, SearchTranscriptReadError) as exc:
                 failure = failure or exc
                 continue
+            if indexed is None:
+                # Not by way of the shelf: the next try would empty it.
+                error = "Transcript does not extend the indexed text"
+                _record_search_error(conn, row, status="error", error=error)
+                if self.gate is not None:
+                    self.gate.refused.add(row["session_id"])
+                self.errors += 1
+                return
             if indexed:
                 self.indexed += 1
                 self.indexed_bytes += max(0, int(row["file_size"] or 0))

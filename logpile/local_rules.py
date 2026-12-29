@@ -240,6 +240,10 @@ class Gate:
     ) -> None:
         self.rules = rules
         self.closed_files: set[str] = set()
+        self.listed: Callable[..., int] | None = None
+        self.hidden: set[str] = set()
+        self.aliases: dict[str, str] = {}
+        self.refused: set[str] = set()
         self._conn = conn if remember else None
         self._roots_of = roots_of
         self._copies: set[str] = set()
@@ -269,9 +273,13 @@ class Gate:
         names, ids = [], []
         if path is not None:
             names, ids = [str(path)], [path.stem]
+            if path.is_symlink():
+                names.append(_resolved(str(path)))
         if row is not None:
             columns = ("source_path", "shared_path", *_FOLDER_COLUMNS)
             names += [row[column] for column in columns if row[column]]
+            if "reviewed_artifact_path" in row.keys() and row["reviewed_artifact_path"]:
+                names.append(row["reviewed_artifact_path"])
             ids.append(row["session_id"])
         return [*names, *(f for i in ids for f in sorted(self._folders.get(i, ())))]
 
@@ -301,9 +309,31 @@ class Gate:
             if not self.rules.allow(self._names(path, rows.get(path.stem)))
         }
 
+    def is_hidden(self, path: Path) -> bool:
+        if self.key(path) in self.hidden:
+            return True
+        return bool(self.listed) and bool(
+            self.listed(path)
+            or path.is_symlink()
+            or self.hidden.intersection(path.parts)
+        )
+
+    def hides_lineage(self, info) -> bool:
+        if self.listed and hasattr(info, "thread_id"):
+            own = (info.session_id, info.thread_id)
+            ids = (*own, info.parent_session_id, info.parent_thread_id)
+            if self.listed(*ids) or not self.hidden.isdisjoint(ids):
+                self.hidden.update(filter(None, own))
+        return info.session_id in self.hidden
+
+    def key(self, path: Path) -> str:
+        return self.aliases.get(str(path), path.stem)
+
     def may_count(self, path: Path) -> bool:
         """Whether this may be the file that counts of a session's several."""
 
+        if self.is_hidden(path):
+            return False
         return path.stem not in self._copies and not self.steps_aside(path)
 
     def steps_aside(self, path: Path) -> bool:
@@ -328,6 +358,8 @@ class Gate:
     def allows(self, path: Path, row: Any) -> bool:
         """Whether this transcript may be looked at, as far as is known."""
 
+        if self.is_hidden(path):
+            return False
         if not self.rules.in_use:
             return True
         allowed = (
@@ -388,7 +420,7 @@ class Gate:
     def closed_rows(self, rows: Iterable[Any]) -> set[str]:
         """The sessions among these rows of the index whose files stay closed."""
 
-        if not self.rules.in_use:
+        if not self.rules.in_use and not self.listed:
             return set()
         rows = list(rows)
         names = {row["session_id"]: self._names(None, row) for row in rows}
@@ -397,6 +429,8 @@ class Gate:
             row["session_id"]
             for row in rows
             if row["session_id"] in self._copies
-            or not any(row[column] for column in _FOLDER_COLUMNS)
+            or Path(row["source_path"]).is_symlink()
+            or (row["shared_path"] and Path(row["shared_path"]).is_symlink())
+            or (self.rules.in_use and not any(row[c] for c in _FOLDER_COLUMNS))
             or not self.rules.allow(names[row["session_id"]])
         }

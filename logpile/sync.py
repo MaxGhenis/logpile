@@ -19,14 +19,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 
-from . import apfs
+from . import apfs, hidden
 from .db import (
     SEARCH_INDEX_VERSION,
     apply_message_claims,
@@ -51,6 +51,7 @@ from .db import (
     refresh_session_publication_metadata,
     resolve_session_visibility,
     set_meta,
+    storage_locked,
     transition_session_visibility,
     upsert_session,
 )
@@ -61,6 +62,7 @@ from .objectives import SESSION_OBJECTIVE_VERSION, derive_session_objective
 from .origins import SESSION_ORIGIN_VERSION, derive_session_origin
 from .parsers import (
     PrivateSessionMarker,
+    claude_session_id,
     file_hash,
     find_private_marker,
     parse_claudecode_session,
@@ -71,6 +73,8 @@ from .parsers import (
 from .search import (
     SearchTranscriptReadError,
     backfill_search_index,
+    holds_indexed_text,
+    holds_recorded_revision,
     update_session_search_index,
 )
 from .transcript_io import TranscriptScan, scan_transcript
@@ -367,6 +371,21 @@ class StorageSafetyError(RuntimeError):
     """A storage transition could not preserve the only durable transcript."""
 
 
+def _contains_copy(path: Path, stored: Path, limit: int | None = None) -> bool:
+    """Compare the stored bytes with the installed file or the scanned prefix."""
+    try:
+        old = stored.lstat()
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISREG(old.st_mode) or (limit is not None and old.st_size > limit):
+        return False
+    with stored.open("rb") as before, path.open("rb") as after:
+        while chunk := before.read(1024 * 1024):
+            if after.read(len(chunk)) != chunk:
+                return False
+    return True
+
+
 @dataclass
 class PrivateStorageTransition:
     """Filesystem changes that can be finalized or reversed around a DB update."""
@@ -376,8 +395,40 @@ class PrivateStorageTransition:
     rollback_moves: list[tuple[Path, Path]] = field(default_factory=list)
     rollback_unlinks: list[Path] = field(default_factory=list)
     commit_unlinks: list[Path] = field(default_factory=list)
+    retire: dict[Path, Path] = field(default_factory=dict)
     rollback_quarantine_root: Path | None = None
     active: bool = True
+
+    def install(self, src, stored, **options):
+        """Rename a new copy over the old one, which keeps a second name."""
+        dst = self.archive_path
+        # A name that ``reclone-shared`` clears if a killed run leaves it behind.
+        staged = dst.with_name(
+            f".{dst.name}.{secrets.token_hex(8)}{_CLONE_TEMP_SUFFIX}"
+        )
+        try:
+            try:
+                _secure_copy_file(src, staged, **options)
+            except _CopyDeferred:
+                if not stored or "private_root" not in options or _CONTROL.get():
+                    raise
+                os.link(stored, staged, follow_symlinks=False)
+            if stored and not _contains_copy(staged, stored):
+                raise OSError(errno.EIO, "archival copy hash mismatch")
+            if _lexists(dst) and stat.S_ISREG(dst.lstat().st_mode):
+                root = self.rollback_quarantine_root
+                if root:
+                    saved = _private_quarantine_path(root, dst, "publish-rollback")
+                else:
+                    saved = _temporary_sibling(dst, "rollback")
+                _link_or_copy(dst, saved)
+                self.rollback_moves.append((saved, dst))
+                self.commit_unlinks.append(saved)
+            else:
+                self.rollback_unlinks.append(dst)
+            os.replace(staged, dst)
+        finally:
+            _discard_temporary(staged)
 
     def rollback(self) -> None:
         if not self.active:
@@ -424,9 +475,15 @@ class PrivateStorageTransition:
     def commit(self) -> None:
         if not self.active:
             return
+        for path, root in self.retire.items():
+            if _lexists(path):
+                saved = _private_quarantine_path(root, path, "shared-rollback")
+                os.replace(path, saved)
+                self.commit_unlinks.append(saved)
         for path in self.commit_unlinks:
             try:
-                path.unlink(missing_ok=True)
+                if _contains_copy(self.archive_path, path):
+                    path.unlink(missing_ok=True)
             except OSError:
                 # Quarantine files are already private and outside the shared
                 # tree. A later cleanup is preferable to rolling visibility
@@ -930,6 +987,18 @@ def _clone_to_temporary_sibling(
 _AFTER_FULL_COPY: ContextVar[Callable[[], None]] = ContextVar(
     "after_full_copy", default=lambda: None
 )
+_CONTROL: ContextVar[_SyncControl | None] = ContextVar("control", default=None)
+
+
+class _CopyDeferred(StorageSafetyError):
+    """Unwind the current storage transition and stop at this session."""
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    try:
+        os.link(src, dst, follow_symlinks=False)
+    except OSError:
+        _secure_copy_file(src, dst)
 
 
 def _secure_copy_file(
@@ -964,6 +1033,20 @@ def _secure_copy_file(
             _discard_temporary(clone)
             raise
         return
+    control = _CONTROL.get()
+    policy = (control.limits if control else SyncLimits.from_env()).disk
+    if policy.enabled:
+        floor = policy.min_free_bytes
+        snapshots = control._snapshots if control else list_local_snapshots()
+        if snapshots:
+            floor = max(floor, policy.min_free_with_snapshot_bytes)
+        size = size_limit if size_limit is not None else src.stat().st_size
+        if shutil.disk_usage(dst.parent).free < size + floor:
+            if not control:
+                raise _CopyDeferred("Full copy would breach the free-space floor")
+            control.stop_reason = "full copy would drop below the free-space floor"
+            control._hard_stop = True
+            raise _CopyDeferred
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{dst.name}.", suffix=_CLONE_TEMP_SUFFIX, dir=dst.parent
     )
@@ -1138,6 +1221,20 @@ def _copy_session(src: Path, dst: Path) -> bool:
     return True
 
 
+def _check_storage_paths(*paths):
+    control = _CONTROL.get()
+    if not control:
+        return
+    # Two spellings can be one file, so names that differ only in case are one.
+    *wanted, own = (str(p).casefold() for p in paths)
+    if any(p != own and p in control.taken for p in wanted):
+        raise PermissionError("Another session owns this destination")
+    if control.gate.listed and control.gate.listed(*paths):
+        raise PermissionError("Hidden storage path")
+    if not control.gate.rules.allow(str(p) for p in paths if p):
+        raise PermissionError("Local rules keep this storage path closed")
+
+
 def _prepare_private_storage(
     *,
     src: Path,
@@ -1170,6 +1267,7 @@ def _prepare_private_storage(
         raise StorageSafetyError(
             f"Refusing to privatize transcript outside the configured shared tree: {existing_path}"
         )
+    _check_storage_paths(archive, desired_shared, existing_path)
     _validate_private_archive_file(archive, private_root)
 
     shared_candidates: list[Path] = []
@@ -1186,41 +1284,27 @@ def _prepare_private_storage(
 
     transition = PrivateStorageTransition(archive_path=archive)
     try:
-        if src.exists():
-            if _lexists(archive):
-                archive_backup = _temporary_sibling(archive, "rollback")
-                os.replace(archive, archive_backup)
-                transition.rollback_moves.append((archive_backup, archive))
-                transition.commit_unlinks.append(archive_backup)
-            _secure_copy_file(
-                src, archive, private_root=private_root, size_limit=size_limit
-            )
-            transition.rollback_unlinks.append(archive)
-            transition.changed = True
-
-            for shared_path in shared_candidates:
-                quarantine = _temporary_sibling(archive, "shared-rollback")
-                os.replace(shared_path, quarantine)
-                transition.rollback_moves.append((quarantine, shared_path))
-                transition.commit_unlinks.append(quarantine)
+        if (
+            existing_path
+            and _lexists(existing_path)
+            and not (src.exists() and _contains_copy(src, existing_path, size_limit))
+        ):
+            src, size_limit = existing_path, None
+        if src.exists() or _lexists(archive) or len(shared_candidates) == 1:
+            if not src.exists():
+                src = archive if _lexists(archive) else shared_candidates[0]
+            if src in shared_candidates and not _lexists(archive):
+                _link_or_copy(src, archive)
+                transition.rollback_unlinks.append(archive)
                 transition.changed = True
-        elif _lexists(archive):
-            for shared_path in shared_candidates:
-                quarantine = _temporary_sibling(archive, "shared-rollback")
-                os.replace(shared_path, quarantine)
-                transition.rollback_moves.append((quarantine, shared_path))
-                transition.commit_unlinks.append(quarantine)
-                transition.changed = True
-        elif len(shared_candidates) == 1:
-            shared_path = shared_candidates[0]
-            if shared_path.is_symlink():
-                raise StorageSafetyError(
-                    "Cannot preserve a source-pointing shared symlink after its source disappeared."
+            elif src != archive:
+                transition.install(
+                    src, existing_path, private_root=private_root, size_limit=size_limit
                 )
-            _secure_private_mkdir(archive.parent, private_root)
-            os.replace(shared_path, archive)
-            transition.rollback_moves.append((archive, shared_path))
-            transition.changed = True
+                transition.changed = True
+            for shared_path in shared_candidates:
+                transition.retire[shared_path] = private_root
+                transition.changed = True
         elif len(shared_candidates) > 1:
             raise StorageSafetyError(
                 "Refusing private transition with multiple surviving shared transcripts."
@@ -1288,6 +1372,7 @@ def _prepare_shared_storage(
             f"Refusing to publish transcript from outside managed storage: {existing}"
         )
 
+    _check_storage_paths(desired, existing)
     copy_src = src
     if existing and _is_within(existing, private_root):
         _validate_private_archive_file(existing, private_root)
@@ -1300,11 +1385,11 @@ def _prepare_shared_storage(
         raise StorageSafetyError(
             f"Refusing non-regular or unsafe shared transcript: {existing}"
         )
+    limit = expected[0] if expected else None
     if (
-        not copy_src.exists()
-        and existing
-        and _is_within(existing, private_root)
+        existing
         and _lexists(existing)
+        and (not src.exists() or not _contains_copy(src, existing, limit))
     ):
         copy_src = existing
     if not copy_src.exists():
@@ -1336,44 +1421,23 @@ def _prepare_shared_storage(
                 f"Managed shared transcript is not a regular file: {desired}"
             )
         if not same_lexical_path and not identical:
-            if _lexists(desired):
-                backup = _private_quarantine_path(
-                    private_root, desired, "publish-rollback"
-                )
-                os.replace(desired, backup)
-                transition.rollback_moves.append((backup, desired))
-                transition.commit_unlinks.append(backup)
-            _secure_copy_file(
+            transition.install(
                 copy_src,
-                desired,
+                existing,
                 shared_root=shared_dir,
                 size_limit=expected[0]
                 if expected is not None and copy_src == src
                 else None,
             )
-            transition.rollback_unlinks.append(desired)
             transition.changed = True
 
         if (
             existing
             and _lexical_path(existing) != _lexical_path(desired)
             and _lexists(existing)
+            and not existing.samefile(desired)  # Another spelling of the same name.
         ):
-            if _is_within(existing, private_root):
-                _validate_private_archive_file(existing, private_root)
-                quarantine = _temporary_sibling(existing, "publish-rollback")
-                os.replace(existing, quarantine)
-                transition.rollback_moves.append((quarantine, existing))
-                transition.commit_unlinks.append(quarantine)
-            else:
-                # A managed shared artifact being renamed within the shared
-                # tree should also remain reversible until the DB commits.
-                quarantine = _private_quarantine_path(
-                    private_root, existing, "shared-rollback"
-                )
-                os.replace(existing, quarantine)
-                transition.rollback_moves.append((quarantine, existing))
-                transition.commit_unlinks.append(quarantine)
+            transition.retire[existing] = private_root
             transition.changed = True
     except BaseException:
         transition.rollback()
@@ -1398,15 +1462,6 @@ def prepare_shared_session_storage(
         filename=filename,
         existing_shared_path=existing or None,
     )
-
-
-def _remove_shared_copy(path: Path | None) -> bool:
-    if path is None:
-        return False
-    if not path.exists() and not path.is_symlink():
-        return False
-    path.unlink()
-    return True
 
 
 def _desired_shared_path(
@@ -1507,6 +1562,8 @@ def _sync_shared_copy(
         transition.rollback()
         raise
     defer_storage_transition(conn, transition)
+    if control := _CONTROL.get():
+        control.taken.add(str(copied_path).casefold())
     return str(transition.archive_path), transition.changed
 
 
@@ -1519,6 +1576,7 @@ def _effective_storage_visibility(
     return resolved_visibility["visibility"]
 
 
+@storage_locked
 def reconcile_session_storage(
     conn,
     *,
@@ -1619,6 +1677,30 @@ def reconcile_session_storage(
     return updated
 
 
+def _clear_left_copies(existing, shared_dir: Path, owned: set, gate: Gate) -> None:
+    """Clear the copies a killed sync left behind after their sessions moved on."""
+    left = [p for p in shared_dir.glob("*/*/*/*.jsonl") if str(p) not in owned]
+    sessions = {}
+    for row in existing.values() if left else ():
+        for name in {row["session_id"], Path(row["source_path"]).stem}:
+            sessions.setdefault((row["username"], name), []).append(row)
+    for path in left:
+        same = sessions.get((path.parts[-4], path.stem), [])
+        own = [Path(row["shared_path"]) for row in same]
+        with suppress(OSError, StorageSafetyError):
+            if gate.closed_rows(same) or gate.hidden & {r["session_id"] for r in same}:
+                continue
+            if any(c.parent.samefile(path.parent) and c.samefile(path) for c in own):
+                continue  # The copy in force, under another spelling.
+            for copy, row in zip(own, same, strict=True):
+                _check_storage_paths(path, copy)
+                if _harden_managed_artifact(path, shared_dir) and (
+                    _contains_copy(copy, path) or row["visibility"] == "private"
+                ):
+                    retire = {path: _private_archive_root(shared_dir)}
+                    PrivateStorageTransition(copy, retire=retire).commit()
+
+
 def load_ignore_patterns(home: Path) -> list[str]:
     patterns = []
     for name in (".logpile-ignore", ".agentus-ignore"):
@@ -1688,12 +1770,11 @@ def _preflight_shared_copy_volume(
     ]
     if gate.rules.in_use:
         gate.learn_copies((found.path for found in transcripts), existing)
-        # These are read although their files haven't changed.
+        # Even an unchanged row opens its copy to repair permissions.
         gate.learn(
             (found.path, row)
             for found in transcripts
-            if (row := existing.get(found.path.stem)) is not None
-            and (row["visibility"] == "public" or _needs_structure_backfill(row))
+            if (row := existing.get(gate.key(found.path))) is not None
         )
     for discovered in transcripts:
         jsonl_path = discovered.path
@@ -1701,11 +1782,11 @@ def _preflight_shared_copy_volume(
         if session_key in seen_session_ids:
             continue
         seen_session_ids.add(session_key)
-        row = existing.get(jsonl_path.stem)
+        row = existing.get(gate.key(jsonl_path))
+        if row is not None and not gate.allows(jsonl_path, row):
+            continue
         preflight_source = None
         if row is not None and row["visibility"] == "public":
-            if not gate.allows(jsonl_path, row):
-                continue
             try:
                 source_stat = jsonl_path.stat()
                 if not gate.looks_open(jsonl_path, source_stat.st_size, row=row):
@@ -2307,9 +2388,12 @@ def _backfill_tokens_from_shared(
     """
     rows = conn.execute(
         """
-        SELECT session_id, source, source_path, shared_path,
+        SELECT session_id, source, source_path, shared_path, file_size,
+               sessions.file_hash, session_search_state.file_hash AS indexed_file_hash,
+               transcript_offset AS indexed_transcript_offset,
                workspace_root, worktree_root, repo_root
         FROM sessions
+        LEFT JOIN session_search_state USING (session_id)
         WHERE (
                 COALESCE(token_version, 0) < ?
                 OR COALESCE(identity_version, 0) < ?
@@ -2320,6 +2404,9 @@ def _backfill_tokens_from_shared(
     ).fetchall()
     backfilled = 0
     affected: set[str] = set()
+    if gate is not None:
+        excluded = gate.hidden | gate.refused
+        rows = [row for row in rows if row["session_id"] not in excluded]
     closed = gate.closed_rows(rows) if gate is not None else set()
     for row in rows:
         if control is not None and control.should_stop():
@@ -2338,6 +2425,14 @@ def _backfill_tokens_from_shared(
         )
         try:
             size = shared_file.stat().st_size
+            if not (
+                size >= (row["file_size"] or 0)
+                and holds_recorded_revision(row, shared_file)
+                and holds_indexed_text(row, shared_file, size, row["file_hash"])
+            ):
+                if gate is not None:
+                    gate.refused.add(row["session_id"])
+                continue
             if gate is not None and not gate.looks_open(shared_file, size, row=row):
                 continue
             info = parser(shared_file)
@@ -2529,12 +2624,17 @@ def _tighten_private_marker(
     fhash: str,
     file_stat,
     now: str,
-) -> None:
+) -> Path:
     storage_row = dict(existing_row)
     storage_row["source_path"] = str(jsonl_path)
-    transition = prepare_private_session_storage(
-        storage_row, shared_dir=shared_dir, size_limit=file_stat.st_size
-    )
+    try:
+        transition = prepare_private_session_storage(
+            storage_row, shared_dir=shared_dir, size_limit=file_stat.st_size
+        )
+    except _CopyDeferred:
+        if existing_row["shared_path"]:
+            _restrict_kept_session(conn, existing_row, jsonl_path, shared_dir)
+        raise
     try:
         if (
             not _harden_managed_artifact(
@@ -2577,6 +2677,7 @@ def _tighten_private_marker(
             storage_transition=transition,
         )
         _clear_copy_retry(conn, jsonl_path, existing_row["session_id"])
+        return transition.archive_path
     except OSError as exc:
         if transition.active:
             transition.rollback()
@@ -2653,7 +2754,7 @@ class _CopyMarkerCache:
 
 
 def _canonical_claude_copies(
-    paths: list[Path], patterns: list[str], markers: _CopyMarkerCache
+    paths: list[Path], patterns: list[str], markers: _CopyMarkerCache, alternatives
 ) -> dict[str, Path | None]:
     """For session ids with several transcript files, the one copy to sync.
 
@@ -2691,7 +2792,13 @@ def _canonical_claude_copies(
             )
             chosen[stem] = None
             continue
-        chosen[stem] = Path(max(ranked)[2])
+        ranked.sort(reverse=True)
+        chosen[stem] = Path(ranked[0][2])
+        if not ranked[0][0]:
+            # The next one has its turn if this one doesn't extend what is stored.
+            order = [Path(item[2]) for item in ranked]
+            for priority, (path, other) in enumerate(zip(order, [*order[1:], None])):
+                alternatives[path] = (priority, other)
     markers.save(
         {str(path) for copies in by_stem.values() if len(copies) > 1 for path in copies}
     )
@@ -2918,6 +3025,52 @@ class _ParseSlot:
             parsed.close()
 
 
+def _restrict_kept_session(conn, row, source: Path, shared_dir: Path) -> None:
+    """Let a file whose text isn't taken still make its session less visible."""
+    key = row["session_id"]
+    marker = None if row["visibility"] == "private" else find_private_marker(source)
+    if marker:
+        kept = {**dict(row), "source_path": row["shared_path"]}
+        transition = prepare_private_session_storage(kept, shared_dir=shared_dir)
+        try:
+            transition_session_visibility(
+                conn,
+                key,
+                "private",
+                shared_dir=shared_dir,
+                transition_source="marker",
+                reason=f"inline {marker}",
+                manage_storage=False,
+                storage_transition=transition,
+            )
+        except BaseException:
+            if transition.active:
+                transition.rollback()
+            raise
+    elif row["visibility"] == "public":
+        sql = "SELECT visibility FROM sessions WHERE session_id = ?"
+        if conn.execute(sql, (key,)).fetchone()[0] != "public":
+            return
+        reason = "source changed; publication revoked and requeued"
+        transition_session_visibility(
+            conn,
+            key,
+            "unlisted",
+            shared_dir=None,
+            transition_source="drift",
+            reason=reason,
+            manage_storage=False,
+        )
+        conn.execute(
+            "UPDATE sessions SET publication_state = 'source_drift' "
+            "WHERE session_id = ?",
+            (key,),
+        )
+    else:
+        return
+    conn.commit()
+
+
 def _collect_parse_states(conn, state_dir: Path, limits: SyncLimits) -> None:
     """Drop parse states for idle transcripts and files no row points at."""
     keep: set[str] = set()
@@ -2961,6 +3114,10 @@ def sync_sessions(
     Discover, parse, and copy sessions.
     Returns tuple-compatible counts plus a typed completion status.
 
+    A second hard link to a closed file cannot be recognized.
+    Known hidden descendants stay unopened. When only the transcript names
+    a hidden parent, sync can read it to learn that, but won't copy or index it.
+
     Holds an exclusive lock for the duration: a concurrent sync (e.g. the
     usage-tracker launchd job overlapping a manual run) returns a typed
     lock-contended result instead of interleaving copies onto shared files.
@@ -2984,6 +3141,7 @@ def sync_sessions(
             print(f"Deferred: {deferral}; sync did not start.", file=sys.stderr)
             return SyncDiskDeferred(deferral)
         token = _AFTER_FULL_COPY.set(control.look_at_disk_next)
+        copy_token = _CONTROL.set(control)
         try:
             with _graceful_termination(control):
                 return _sync_sessions(
@@ -2991,6 +3149,7 @@ def sync_sessions(
                 )
         finally:
             _AFTER_FULL_COPY.reset(token)
+            _CONTROL.reset(copy_token)
 
 
 def sync_lock_path(db_path: Path) -> Path:
@@ -3007,9 +3166,7 @@ def sync_lock(db_path: Path) -> Iterator[bool]:
     lock for mere contention.  sync and reclone-shared take this lock, so
     they never interleave.  Visibility transitions (``logpile private``,
     ``logpile visibility``, publish approval, visibility-rule recomputation)
-    do not: they move session files without it.  reclone-shared therefore
-    installs clones with apfs.rename_swap, which fails instead of recreating
-    a copy that such a transition moved away.
+    and reconciliation also hold it through database and storage cleanup.
     """
     lock_path = sync_lock_path(db_path)
     _secure_mkdir(lock_path.parent, harden_existing=False)
@@ -3057,6 +3214,7 @@ def _sync_sessions(
 ) -> SyncResult:
     """Locked body of sync_sessions."""
     limits = control.limits
+    hashes = hidden.read_list(db_path)
     init_db(db_path)
     _secure_shared_mkdir(shared_dir, shared_dir)
     patterns = load_ignore_patterns(home)
@@ -3083,6 +3241,7 @@ def _sync_sessions(
                 """
                 SELECT
                     session_id,
+                    thread_id,
                     username,
                     file_hash,
                     visibility,
@@ -3098,6 +3257,7 @@ def _sync_sessions(
                     origin_version,
                     token_version,
                     identity_version,
+                    reviewed_artifact_path,
                     workspace_root,
                     worktree_root,
                     repo_root,
@@ -3123,6 +3283,14 @@ def _sync_sessions(
             )
         }
         gate = Gate(load_local_rules(home, conn), conn, repository_roots())
+        control.gate = gate
+        gate.aliases = {r["source_path"]: k for k, r in existing.items()}
+        control.owned = {row["shared_path"] for row in existing.values()}
+        control.taken = {path.casefold() for path in control.owned}
+        if hashes:
+            gate.listed = hidden.matcher(hashes)
+            gate.hidden = hidden.hidden_sessions(conn, gate.listed)
+        listed = set(gate.hidden)  # Marked sessions join these during the passes.
         _planned_bytes, _planned_files, preflight_source_hashes = (
             _preflight_shared_copy_volume(
                 home=home,
@@ -3134,6 +3302,7 @@ def _sync_sessions(
                 gate=gate,
             )
         )
+        _clear_left_copies(existing, _lexical_path(shared_dir), control.owned, gate)
         processed_count = 0
         repo_metadata_cache: dict[str, dict[str, str | int | None]] = {}
         # Sessions whose native_* aggregates must be recomputed before this
@@ -3180,17 +3349,46 @@ def _sync_sessions(
                 conn.commit()
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
+        def refresh_agent(key):
+            if key.startswith("agent-"):
+                existing[key] = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (key,)
+                ).fetchone()
+
+        def loses_copy(row, path: Path, scan: TranscriptScan) -> bool:
+            stored = row and row["shared_path"]
+            if row and row["session_id"] != path.stem:
+                old = Path(row["source_path"])
+                if (
+                    old != path
+                    and old.exists()
+                    and (not stored or _contains_copy(old, Path(stored)))
+                ):
+                    gate.refused.add(row["session_id"])
+                    return True
+            if stored and not _contains_copy(path, Path(stored), scan.size):
+                gate.refused.add(row["session_id"])
+                _restrict_kept_session(conn, row, path, shared_dir)
+                refresh_agent(row["session_id"])
+                if existing[row["session_id"]]["visibility_source"] == "marker":
+                    gate.hidden.add(row["session_id"])
+                return True
+            return False
+
         def run_claude_pass() -> None:
             nonlocal new_count, updated_count, skipped_count, affected_native
             # ── Claude Code sessions ───────────────────────────────────────────────
             claude_root = claude_projects_root(home)
             if claude_root.exists():
                 claude_paths = sorted(claude_root.rglob("*.jsonl"))
+                alternatives = {}
                 canonical = _canonical_claude_copies(
                     [path for path in claude_paths if gate.may_count(path)],
                     patterns,
                     _CopyMarkerCache(state_dir),
+                    alternatives,
                 )
+                claude_paths.sort(key=lambda p: alternatives.get(p, (0, None))[0])
                 for jsonl_path in claude_paths:
                     parse_slot.release()
                     if control.should_stop():
@@ -3199,57 +3397,12 @@ def _sync_sessions(
                         skipped_count += 1
                         continue
 
-                    session_id = jsonl_path.stem
+                    session_id = gate.key(jsonl_path)
                     existing_row = existing.get(session_id)
                     if _is_claude_workflow_journal(jsonl_path):
-                        # Remove the one legacy stem-keyed progress row when this
-                        # exact journal created it. Full agent transcripts remain
-                        # indexed under agent-{agentId}; other journals with the
-                        # same filename cannot accidentally delete that row.
-                        if existing_row and existing_row["source_path"] == str(
-                            jsonl_path
-                        ):
-                            claim_keys = [
-                                row[0]
-                                for row in conn.execute(
-                                    "SELECT claim_key FROM message_claims "
-                                    "WHERE session_id = ?",
-                                    (session_id,),
-                                )
-                            ]
-                            for chunk in (
-                                claim_keys[start : start + 500]
-                                for start in range(0, len(claim_keys), 500)
-                            ):
-                                placeholders = ",".join("?" * len(chunk))
-                                affected_native.update(
-                                    row[0]
-                                    for row in conn.execute(
-                                        f"SELECT DISTINCT session_id FROM message_claims "
-                                        f"WHERE claim_key IN ({placeholders})",
-                                        chunk,
-                                    )
-                                )
-                            for table in (
-                                "message_claims",
-                                "tool_calls",
-                                "session_paths",
-                                "session_daily_usage",
-                            ):
-                                conn.execute(
-                                    f"DELETE FROM {table} WHERE session_id = ?",
-                                    (session_id,),
-                                )
-                            conn.execute(
-                                "DELETE FROM sessions WHERE session_id = ?",
-                                (session_id,),
-                            )
-                            updated_count += 1
-                            flush_if_needed()
-                        else:
-                            skipped_count += 1
+                        skipped_count += 1
                         continue
-                    if canonical.get(session_id, jsonl_path) != jsonl_path:
+                    if canonical.get(jsonl_path.stem, jsonl_path) != jsonl_path:
                         # Another copy of this session id is the one synced.
                         skipped_count += 1
                         continue
@@ -3263,6 +3416,7 @@ def _sync_sessions(
                     if (
                         existing_row
                         and not needs_structure_backfill
+                        and gate.allows(jsonl_path, existing_row)
                         and _unchanged_on_disk(
                             existing_row,
                             jsonl_path,
@@ -3293,6 +3447,12 @@ def _sync_sessions(
                         looks_open = gate.looks_open(
                             jsonl_path, scan.size, scan.sha256, existing_row
                         )
+                        if looks_open and loses_copy(existing_row, jsonl_path, scan):
+                            if other := alternatives.get(jsonl_path, (0, None))[1]:
+                                gate.refused.discard(session_id)
+                                canonical[jsonl_path.stem] = other
+                            skipped_count += 1
+                            continue
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3367,6 +3527,7 @@ def _sync_sessions(
                                     session_id,
                                 ),
                             )
+                            refresh_agent(session_id)
                             flush_if_needed()
                             updated_count += 1
                         else:
@@ -3377,18 +3538,32 @@ def _sync_sessions(
                         parsed = _parse_for_sync(
                             "claudecode", jsonl_path, transcript, state_dir, limits
                         )
+                        parse_slot.hold(parsed)
+                        info = parsed.info
+                        if isinstance(info, PrivateSessionMarker):
+                            key = session_id
+                            if existing_row is None:
+                                key = claude_session_id(jsonl_path, scan.size)
+                            info = replace(info, session_id=key)
+                        refused = info is None or gate.hides_lineage(info)
+                        if not refused and info.session_id != session_id:
+                            # The file's name isn't its session's id.
+                            session_id = info.session_id
+                            existing_row = existing.get(session_id)
+                            refused = not gate.allows(
+                                jsonl_path, existing_row
+                            ) or loses_copy(existing_row, jsonl_path, scan)
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
                         _report_rotation_skip(jsonl_path, exc, verbose)
                         skipped_count += 1
                         continue
-                    parse_slot.hold(parsed)
-                    info = parsed.info
-                    if info is None:
+                    if refused:
                         skipped_count += 1
                         continue
                     if isinstance(info, PrivateSessionMarker):
+                        gate.hidden.add(session_id)
                         _record_parse_checkpoint(
                             conn,
                             jsonl_path=jsonl_path,
@@ -3400,7 +3575,7 @@ def _sync_sessions(
                         )
                         if existing_row:
                             try:
-                                _tighten_private_marker(
+                                copy = _tighten_private_marker(
                                     conn,
                                     existing_row=existing_row,
                                     jsonl_path=jsonl_path,
@@ -3416,6 +3591,7 @@ def _sync_sessions(
                                 _report_rotation_skip(jsonl_path, exc, verbose)
                                 skipped_count += 1
                                 continue
+                            refresh_session_search(session_id, copy, scan)
                             flush_if_needed()
                             updated_count += 1
                         else:
@@ -3585,10 +3761,11 @@ def _sync_sessions(
                         now=now,
                     )
                     _stamp_structure(conn, info.session_id)
+                    refresh_agent(info.session_id)
                     refresh_session_search(info.session_id, Path(shared_path), scan)
                     flush_if_needed()
 
-                    action = "Updated" if session_id in existing else "Added"
+                    action = "Updated" if existing_row else "Added"
                     if existing_row:
                         updated_count += 1
                     else:
@@ -3602,8 +3779,12 @@ def _sync_sessions(
             nonlocal new_count, updated_count, skipped_count, affected_native
             # ── Codex sessions ─────────────────────────────────────────────────────
             seen_codex_stems: set[str] = set()
-            for codex_root in codex_session_roots(home):
-                for jsonl_path in sorted(codex_root.rglob("*.jsonl")):
+            threads = (r["thread_id"] for r in existing.values())
+            parents = dict.fromkeys(threads) if gate.listed else {}
+            deferred = []
+            for codex_root in (*codex_session_roots(home), None):
+                paths = sorted(codex_root.rglob("*.jsonl")) if codex_root else deferred
+                for jsonl_path in paths:
                     parse_slot.release()
                     if control.should_stop():
                         return
@@ -3612,10 +3793,11 @@ def _sync_sessions(
                         continue
 
                     session_id = jsonl_path.stem  # full filename stem as unique ID
-                    if session_id in seen_codex_stems:
+                    if codex_root and session_id in seen_codex_stems:
                         skipped_count += 1
                         continue
                     seen_codex_stems.add(session_id)
+                    gate.refused.discard(session_id)
                     existing_row = existing.get(session_id)
                     needs_structure_backfill = _needs_structure_backfill(existing_row)
 
@@ -3630,6 +3812,7 @@ def _sync_sessions(
                     if (
                         existing_row
                         and not needs_structure_backfill
+                        and gate.allows(jsonl_path, existing_row)
                         and _unchanged_on_disk(
                             existing_row,
                             jsonl_path,
@@ -3659,6 +3842,11 @@ def _sync_sessions(
                         looks_open = gate.looks_open(
                             jsonl_path, scan.size, scan.sha256, existing_row
                         )
+                        if looks_open and loses_copy(existing_row, jsonl_path, scan):
+                            if not find_private_marker(jsonl_path):
+                                seen_codex_stems.discard(session_id)
+                            skipped_count += 1
+                            continue
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3777,7 +3965,7 @@ def _sync_sessions(
                         )
                         if existing_row:
                             try:
-                                _tighten_private_marker(
+                                copy = _tighten_private_marker(
                                     conn,
                                     existing_row=existing_row,
                                     jsonl_path=jsonl_path,
@@ -3794,12 +3982,28 @@ def _sync_sessions(
                                 seen_codex_stems.discard(session_id)
                                 skipped_count += 1
                                 continue
+                            refresh_session_search(session_id, copy, scan)
                             flush_if_needed()
                             updated_count += 1
                         else:
                             skipped_count += 1
                         continue
 
+                    if gate.hides_lineage(info):
+                        skipped_count += 1
+                        continue
+                    if gate.listed and not existing_row:
+                        parent = parents[info.thread_id] = info.parent_thread_id
+                        trail = set()
+                        while parent and parent in parents and parent not in trail:
+                            trail.add(parent)
+                            parent = parents[parent]
+                        if parent in gate.hidden:
+                            skipped_count += 1
+                            continue
+                        if codex_root and parent and parent not in trail:
+                            deferred.append(jsonl_path)
+                            continue
                     # Use leaf of cwd as project name
                     project = (
                         Path(info.project).name
@@ -3997,12 +4201,15 @@ def _sync_sessions(
                 if control.stop_reason is not None:
                     interrupted_pass = pass_name
                     break
+        except _CopyDeferred:
+            interrupted_pass = pass_name
         finally:
             parse_slot.release()
         next_first = "codex" if interrupted_pass == "claudecode" else "claudecode"
         if (get_meta(conn, "sync_first_pass") or "claudecode") != next_first:
             set_meta(conn, "sync_first_pass", next_first)
 
+        gate.hidden = listed
         backfilled, backfill_affected = _backfill_tokens_from_shared(
             conn, verbose=verbose, control=control, gate=gate
         )
@@ -4079,6 +4286,11 @@ def _sync_sessions(
         conn.commit()
         _collect_parse_states(conn, state_dir, control.limits)
 
+    if gate.refused:
+        print(
+            f"Kept stored data for {len(gate.refused)} session(s) with shorter or different transcripts.",
+            file=sys.stderr,
+        )
     stop_reason = control.stop_reason
     if stop_reason is None and (native_backlog or search_backfill.deferred):
         stop_reason = "wall-clock budget exhausted during end-of-run passes"
