@@ -159,11 +159,12 @@ still reads each changed transcript to prove its prefix is unchanged):
 
 Scans `~/.claude/projects/**/*.jsonl` plus every Codex rollout root —
 `~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.codex-2/sessions`,
-`~/.codex-3/sessions`, and OpenClaw codex homes
-(`~/.openclaw/agents/*/agent/codex-home/sessions`) — extracts repo metadata,
-activity counts, narrative fields, and origin classification, then writes to
-SQLite. If a rollout stem exists in more than one root (mid-archive race),
-the live `sessions/` copy wins. Unchanged files are skipped on a size+mtime
+`~/.codex-3/sessions`, OpenClaw codex homes
+(`~/.openclaw/agents/*/agent/codex-home/sessions`), and Subfleet's Codex lanes
+(`~/.subfleet/lanes/*/sessions`) — extracts repo metadata, activity counts,
+narrative fields, and origin classification, then writes to SQLite. If a
+rollout stem exists in more than one root (mid-archive race), the live
+`sessions/` copy wins. Unchanged files are skipped on a size+mtime
 fast path, so multi-GB immutable archives are hashed once, not every sync.
 Logpile intentionally keeps archival shared copies. Before copying, sync prints
 the planned copy count/volume and available free space; it refuses an

@@ -729,13 +729,25 @@ def test_a_public_session_goes_on_in_its_next_file_if_one_cannot_be_read(world):
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
-@pytest.mark.parametrize("closed", [".codex", ".openclaw", ".openclaw/agents/a"])
+@pytest.mark.parametrize(
+    "closed",
+    [
+        ".codex",
+        ".openclaw",
+        ".openclaw/agents/a",
+        ".subfleet",
+        ".subfleet/lanes/codex-1",
+    ],
+)
 def test_a_folder_that_cannot_be_looked_into_is_not_a_missing_one(world, closed):
     path = world.codex("one", "applesauce")
     other = world.home / ".openclaw/agents/a/agent/codex-home/sessions/two.jsonl"
     other.parent.mkdir(parents=True)
     other.write_text(path.read_text())
-    assert set(every_transcript_file(world.home)) == {path, other}
+    lane = world.home / ".subfleet/lanes/codex-1/sessions/three.jsonl"
+    lane.parent.mkdir(parents=True)
+    lane.write_text(path.read_text())
+    assert set(every_transcript_file(world.home)) == {path, other, lane}
     around = world.home / closed
     around.chmod(0)
     try:
@@ -743,6 +755,18 @@ def test_a_folder_that_cannot_be_looked_into_is_not_a_missing_one(world, closed)
             list(every_transcript_file(world.home))
     finally:
         around.chmod(0o700)
+
+
+def test_a_closed_lane_log_is_not_opened(world):
+    log = world.codex("one", "applesauce")
+    for lane in ("closed", "codex-1"):
+        path = world.home / ".subfleet/lanes" / lane / f"sessions/{lane}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(log.read_text())
+        _tells(path, f"{lane}bread")
+    world.use("def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n")
+    assert world.sync() == {"one", "codex-1"} == world.rows()
+    assert world.finds("codex-1bread") and not world.finds("closedbread")
 
 
 BROKEN = {

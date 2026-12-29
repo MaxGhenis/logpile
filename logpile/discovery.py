@@ -52,6 +52,13 @@ def transcript_roots(home: Path) -> tuple[TranscriptRoot, ...]:
             TranscriptRoot(path, "codex")
             for path in sorted(openclaw_agents.glob("*/agent/codex-home/sessions"))
         )
+    # Subfleet gives each of its Codex accounts a home of its own.
+    subfleet_lanes = home / ".subfleet" / "lanes"
+    if subfleet_lanes.exists():
+        roots.extend(
+            TranscriptRoot(path, "codex")
+            for path in sorted(subfleet_lanes.glob("*/sessions"))
+        )
     return tuple(roots)
 
 
@@ -197,6 +204,9 @@ def every_transcript_file(home: Path) -> Iterator[Path]:
     with contextlib.suppress(*missing):  # Among the roots only if it can be read.
         for agent in (Path(home) / ".openclaw" / "agents").iterdir():
             roots.add(agent / "agent" / "codex-home" / "sessions")
+    with contextlib.suppress(*missing):
+        for lane in (Path(home) / ".subfleet" / "lanes").iterdir():
+            roots.add(lane / "sessions")
     for root in sorted(roots):
         try:
             root.stat()  # exists() may take a closed folder for a missing one.
