@@ -19,6 +19,7 @@ import errno
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -247,6 +248,7 @@ class Gate:
         self._conn = conn if remember else None
         self._roots_of = roots_of
         self._copies: set[str] = set()
+        self._places: dict[str, str] = {}  # A folder, and where it really is.
         self._folders: dict[str, set[str]] = {}
         # The size at the last look, and whether the file has a privacy marker.
         self._unnamed: dict[str, tuple[int, bool]] = {}
@@ -270,18 +272,27 @@ class Gate:
     def _names(self, path: Path | None, row: Any) -> list[str]:
         """All that is known of a session: its files and its folders."""
 
-        names, ids = [], []
+        files, folders, ids = [], [], []
         if path is not None:
-            names, ids = [str(path)], [path.stem]
-            if path.is_symlink():
-                names.append(_resolved(str(path)))
+            files, ids = [str(path)], [path.stem]
         if row is not None:
-            columns = ("source_path", "shared_path", *_FOLDER_COLUMNS)
-            names += [row[column] for column in columns if row[column]]
-            if "reviewed_artifact_path" in row.keys() and row["reviewed_artifact_path"]:
-                names.append(row["reviewed_artifact_path"])
+            columns = ("source_path", "shared_path", "reviewed_artifact_path")
+            files += [row[c] for c in columns if c in row.keys() and row[c]]
+            folders = [row[column] for column in _FOLDER_COLUMNS if row[column]]
             ids.append(row["session_id"])
-        return [*names, *(f for i in ids for f in sorted(self._folders.get(i, ())))]
+        folders += [f for i in ids for f in sorted(self._folders.get(i, ()))]
+        real = map(self._real, files) if self.rules.in_use else ()
+        return [*dict.fromkeys((*files, *real)), *folders]
+
+    def _real(self, file: str) -> str:
+        """Where a file really is. It, or a folder above it, can be a link."""
+
+        if os.path.islink(file):
+            return _resolved(file)
+        folder, name = os.path.split(file)
+        if folder not in self._places:
+            self._places[folder] = _resolved(folder)
+        return os.path.join(self._places[folder], name)
 
     def learn(self, files: Iterable[tuple[Path, Any]]) -> None:
         """Ask about these files, with their rows, at once."""

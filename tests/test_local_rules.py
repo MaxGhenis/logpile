@@ -766,7 +766,7 @@ def test_a_closed_lane_log_is_not_opened(world):
         path.parent.mkdir(parents=True)
         path.write_text(log.read_text())
         _tells(path, f"{lane}bread")
-    world.use("def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n")
+    world.use(IN_CLOSED)
     assert world.sync() == {"one", "codex-1"} == world.rows()
     assert world.finds("codex-1bread") and not world.finds("closedbread")
 
@@ -781,11 +781,47 @@ def test_a_lane_behind_a_link_is_not_opened(world, link):
     at = world.home / ".subfleet" / link
     at.parent.mkdir(parents=True, exist_ok=True)
     at.symlink_to(away)
-    world.use("def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n")
+    world.use(IN_CLOSED)
     with pytest.warns(UserWarning, match="is a link"):
         assert world.sync() == {"one"} == world.rows()
     with pytest.raises(OSError, match="is a link"):
         list(every_transcript_file(world.home))
+
+
+IN_CLOSED = "def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n"
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_a_folder_that_became_a_link_is_judged_by_where_it_leads(world, again):
+    path = world.codex("one", "applesauce")
+    if again:  # Its stored path is known then.
+        world.sync()
+    top = world.home / ".codex"
+    top.rename(world.home / "closed")
+    top.symlink_to(world.home / "closed")
+    _tells(path, "bananabread")
+    world.use(IN_CLOSED)
+    assert world.sync() == set()
+    assert not world.finds("bananabread")
+
+
+def test_a_stored_path_in_a_lane_that_became_a_link_is_not_opened(world):
+    log = world.codex("one", "applesauce")
+    lane = world.home / ".subfleet/lanes/a"
+    path = lane / "sessions/two.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(log.read_text())
+    world.sync()
+    lane.rename(world.home / "closed")
+    lane.symlink_to(world.home / "closed")
+    with contextlib.closing(sqlite3.connect(world.db)) as conn:
+        for (copy,) in conn.execute("SELECT shared_path FROM sessions"):
+            Path(copy).unlink()
+        conn.execute("UPDATE session_search_state SET search_version = 0")
+        conn.commit()
+    world.use(IN_CLOSED)
+    with pytest.warns(UserWarning, match="is a link"):
+        assert "two" not in world.sync()
 
 
 BROKEN = {

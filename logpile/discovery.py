@@ -62,10 +62,9 @@ def _transcripts_below(root: Path, *, strict: bool) -> Iterator[Path]:
 def _lane_roots(home: Path, *, strict: bool) -> Iterator[Path]:
     """The sessions folders of Subfleet's lanes, each a Codex home of its own.
 
-    A lane that can't be looked into isn't a missing one. Nor is one behind a
-    link followed: a machine's own rules go by a file's path, and would be asked
-    about the link's name only. ``strict`` raises for both; else a warning tells
-    of the lane and the others are still read.
+    A lane that can't be looked into isn't a missing one, and one behind a link
+    isn't followed. ``strict`` raises for both; else a warning tells of the lane
+    and the others are still read.
     """
 
     def look(folder: Path) -> list[str]:

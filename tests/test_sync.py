@@ -3177,6 +3177,31 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                 rows = conn.execute("SELECT session_id FROM sessions").fetchall()
             self.assertEqual([row["session_id"] for row in rows], ["rollout-codex-2"])
 
+    def test_a_shorter_lane_copy_never_replaces_a_stored_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            log = self._write_codex_rollout(
+                home, root=".codex/sessions/2026/04/10", session_id="rollout-both"
+            )
+            whole = log.read_bytes()
+            lane = home / ".subfleet/lanes/codex-1/sessions" / log.name
+            lane.parent.mkdir(parents=True)
+            lane.write_bytes(b"".join(whole.splitlines(True)[:-1]))
+            shared, db_path = root / "shared", root / "logpile.db"
+            sync_sessions(shared, db_path, "alice", "m1", home)
+            log.unlink()
+
+            for _ in range(2):
+                sync_sessions(shared, db_path, "alice", "m1", home)
+                with open_sqlite(db_path) as conn:
+                    rows = conn.execute(
+                        "SELECT shared_path FROM sessions "
+                        "WHERE session_id = 'rollout-both'"
+                    ).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(Path(rows[0]["shared_path"]).read_bytes(), whole)
+
     def test_sync_knows_a_log_again_after_its_home_became_a_lane(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
