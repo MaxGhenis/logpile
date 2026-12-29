@@ -7,11 +7,13 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
+from logpile import apfs
 from logpile.backup import discover_raw_paths
 from logpile.cli import cli
 from logpile.db import init_db
@@ -268,6 +270,331 @@ def test_no_page_shows_a_hidden_session(place):
         assert code == (404 if hidden else 200), url
 
 
+@contextlib.contextmanager
+def unopened(paths, monkeypatch):
+    watched = {str(path) for path in paths}
+    opened = []
+    clone = apfs.clonefile
+
+    def audit(event, args):
+        if watched and event == "open" and args[0] in watched:
+            opened.append(args[0])
+
+    def cloning(src, dst):
+        if str(src) in watched:
+            opened.append(str(src))
+        return clone(src, dst)
+
+    sys.addaudithook(audit)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(apfs, "clonefile", cloning)
+            yield
+    finally:
+        watched.clear()
+    assert not opened
+
+
+def test_hidden_paths_and_descendants_stay_unopened(tmp_path, monkeypatch):
+    db = build(tmp_path)
+    close(db)
+    home = tmp_path / "home"
+    late = home / ".claude/projects/-made-up" / CLOSED / "subagents/agent-a6.jsonl"
+    late.write_text(transcript("agent-a6", SECRET))
+    alias = home / ".claude/projects/demo/alias.jsonl"
+    alias.parent.mkdir()
+    alias.symlink_to(home / f".claude/projects/-made-up/{CLOSED}.jsonl")
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        pairs = conn.execute(
+            "SELECT session_id, source_path, shared_path FROM sessions"
+        )
+        watched = [p for key, *paths in pairs if key in HIDDEN for p in paths]
+        conn.execute("UPDATE sessions SET token_version = 0")
+        conn.execute("UPDATE session_search_state SET last_error = 'retry'")
+        conn.execute(
+            "UPDATE sessions SET workspace_root = NULL, worktree_root = NULL, "
+            "repo_root = NULL WHERE session_id = ?",
+            (OPEN,),
+        )
+    # This descendant is known only by ancestry. Its copy needs both backfills.
+    next(home.rglob(f"{CODEX[3]}.jsonl")).unlink()
+    next(home.rglob(f"{OPEN}.jsonl")).unlink()
+    with unopened([*watched, late, alias], monkeypatch):
+        sync_sessions(
+            shared_dir=db.parent / "shared",
+            db_path=db,
+            username="trial",
+            machine="x",
+            home=home,
+            limits=SyncLimits.unlimited(),
+        )
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert {
+            i for (i,) in conn.execute("SELECT session_id FROM sessions")
+        } == HIDDEN | SHOWN
+        assert conn.execute(
+            "SELECT last_error FROM session_search_state WHERE session_id = ?",
+            (CODEX[3],),
+        ).fetchone() == ("retry",)
+        # A list of hidden sessions closes no other, even one that names no folder.
+        assert conn.execute(
+            "SELECT last_error FROM session_search_state WHERE session_id = ?", (OPEN,)
+        ).fetchone() == (None,)
+
+
+def test_new_descendants_of_hidden_children_are_not_stored(tmp_path, monkeypatch):
+    db = build(tmp_path)
+    close(db)
+    home = tmp_path / "home"
+    shared = db.parent / "shared"
+    late = home / ".claude/projects/demo" / BELOW / "subagents/agent-late.jsonl"
+    late.parent.mkdir(parents=True)
+    late.write_text(transcript("agent-late", SECRET))
+    day = home / ".codex/sessions"
+    child = day / "rollout-late.jsonl"
+    child.write_text(rollout(child.stem, SECRET, above=CODEX[1]))
+    fork = day / "rollout-later.jsonl"
+    fork.write_text(rollout(fork.stem, SECRET, fork=child.stem))
+    with unopened([late], monkeypatch):
+        sync_sessions(
+            shared_dir=shared, db_path=db, username="trial", machine="x", home=home
+        )
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert {
+            r[0] for r in conn.execute("SELECT session_id FROM sessions")
+        } == HIDDEN | SHOWN
+    for path in (late, child, fork):
+        assert not list(shared.rglob(path.name))
+
+
+def test_new_codex_forks_before_hidden_parents_wait_once(tmp_path, monkeypatch):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    day = home / ".codex/sessions"
+    root, child, deeper, fork, orphan = CODEX
+    day.mkdir(parents=True)
+    (day / f"{root}.jsonl").write_text(rollout(root, SECRET))
+
+    def sync():
+        return sync_sessions(shared, db, "trial", "x", home)
+
+    sync()
+    Path(f"{db}.hidden").write_text(digest(root))
+    for folder, name, above in (
+        ("a", fork, deeper),
+        ("b", deeper, child),
+        ("c", orphan, "unknown"),
+        ("z", child, root),
+    ):
+        path = day / folder / f"{name}.jsonl"
+        path.parent.mkdir()
+        path.write_text(rollout(name, SECRET, fork=above))
+
+    from logpile import sync as module
+
+    # Stop after the first three files, before their ancestry is settled.
+    with monkeypatch.context() as patch:
+        original = module._parse_for_sync
+
+        def stop_after_orphan(*args):
+            parsed = original(*args)
+            if args[1].stem == orphan:
+                module._CONTROL.get().signal_name = "SIGTERM"
+            return parsed
+
+        patch.setattr(module, "_parse_for_sync", stop_after_orphan)
+        assert sync().new == 0
+    assert sync().new == 1
+    sync()
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        hide(conn, db)
+        assert conn.execute("SELECT session_id FROM sessions").fetchall() == [(orphan,)]
+    assert {p.stem for p in shared.rglob("*.jsonl")} == {root, orphan}
+
+
+def test_closed_destination_and_link_target_stay_unopened(tmp_path, monkeypatch):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    project = home / ".claude/projects/-made-up"
+    project.mkdir(parents=True)
+    source = project / "fresh.jsonl"
+    source.write_text(transcript("fresh", "first"))
+    target = project / "closed.jsonl"
+    target.write_text(transcript("closed", SECRET))
+    alias = project / "alias.jsonl"
+    alias.symlink_to(target)
+    from logpile.sync import project_from_claude_path
+
+    stored = (
+        shared / "trial/claudecode" / project_from_claude_path(source) / source.name
+    )
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(b"previous")
+    rules = tmp_path / "rules.py"
+    closed = {str(stored), str(target)}
+    rules.write_text(f"def closed(paths):\n    return set(paths) & {closed!r}\n")
+    (home / ".logpile-rules").write_text(str(rules))
+    with unopened([target, alias, stored], monkeypatch):
+        sync_sessions(
+            shared_dir=shared, db_path=db, username="trial", machine="x", home=home
+        )
+    assert stored.read_bytes() == b"previous"
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert not conn.execute("SELECT session_id FROM sessions").fetchall()
+
+
+def test_hidden_storage_folder_keeps_destination_unopened(tmp_path, monkeypatch):
+    home, shared, db = tmp_path / "home", tmp_path / "vault", tmp_path / "test.db"
+    source = home / ".claude/projects/demo/fresh.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text(transcript("fresh", "first"))
+    copy = shared / "trial/claudecode/demo/fresh.jsonl"
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(b"previous")
+    Path(f"{db}.hidden").write_text(digest(shared.name))
+    with unopened([copy], monkeypatch):
+        sync_sessions(shared, db, "trial", "x", home)
+    assert copy.read_bytes() == b"previous"
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        assert not conn.execute("SELECT 1 FROM sessions").fetchone()
+
+
+@pytest.mark.parametrize("filtering", ["rules", "hidden"])
+def test_neither_backfill_follows_stored_links(tmp_path, monkeypatch, filtering):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    project = home / ".claude/projects/demo"
+    project.mkdir(parents=True)
+    for key in ("token", "search", "source"):
+        (project / f"{key}.jsonl").write_text(transcript(key, "first"))
+    sync_sessions(shared, db, "trial", "x", home)
+    target = tmp_path / "closed.jsonl"
+    target.write_text(transcript("closed", SECRET))
+    if filtering == "rules":
+        rules = tmp_path / "rules.py"
+        rules.write_text(
+            f"def closed(paths):\n    return set(paths) & {{{str(target)!r}}}\n"
+        )
+        (home / ".logpile-rules").write_text(str(rules))
+    else:
+        Path(f"{db}.hidden").write_text(digest(target.stem))
+    copies = list(shared.rglob("*.jsonl"))
+    assert len(copies) == 3
+    for copy in copies:
+        (project / copy.name).unlink()
+        copy.unlink()
+        link = project / copy.name if copy.stem == "source" else copy
+        link.symlink_to(target)
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE sessions SET token_version = 0 WHERE session_id = 'token'")
+        conn.execute(
+            "UPDATE session_search_state SET last_error = 'retry' WHERE session_id != 'token'"
+        )
+    links = [*copies, project / "source.jsonl"]
+    with unopened([target, *links], monkeypatch):
+        sync_sessions(shared, db, "trial", "x", home)
+
+
+def test_hidden_agent_alias_is_only_its_exact_path(tmp_path, monkeypatch):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+
+    def agent(key):
+        path = home / ".claude/projects" / key / "root/subagents/name.jsonl"
+        path.parent.mkdir(parents=True)
+        record = json.loads(transcript("root", key).splitlines()[0])
+        path.write_text(json.dumps({**record, "agentId": key}) + "\n")
+        return path
+
+    closed = agent("first")
+    sync_sessions(shared, db, "trial", "x", home)
+    Path(f"{db}.hidden").write_text(digest("agent-first"))
+    agent("second")
+    with unopened([closed], monkeypatch):
+        sync_sessions(shared, db, "trial", "x", home)
+        sync_sessions(shared, db, "trial", "x", home)
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        hide(conn, db)
+        assert conn.execute("SELECT session_id FROM sessions").fetchall() == [
+            ("agent-second",)
+        ]
+
+
+def test_agent_path_obeys_rules_on_its_stored_copy(tmp_path, monkeypatch):
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    source = home / ".claude/projects/demo/root/subagents/review.jsonl"
+    source.parent.mkdir(parents=True)
+    record = json.loads(transcript("root", "first").splitlines()[0])
+    source.write_text(json.dumps({**record, "agentId": "a"}) + "\n")
+    sync_sessions(
+        shared_dir=shared, db_path=db, username="trial", machine="x", home=home
+    )
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        key, copy = conn.execute(
+            "SELECT session_id, shared_path FROM sessions"
+        ).fetchone()
+    assert key == "agent-a"
+    rules = tmp_path / "rules.py"
+    rules.write_text(f"def closed(paths):\n    return set(paths) & {{{copy!r}}}\n")
+    (home / ".logpile-rules").write_text(str(rules))
+    source.write_text(source.read_text() * 2)
+    with unopened([source, copy], monkeypatch):
+        sync_sessions(
+            shared_dir=shared, db_path=db, username="trial", machine="x", home=home
+        )
+
+
+def test_unreadable_list_stops_sync_before_any_transcript(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    path = home / ".claude/projects/demo/trial.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(transcript("trial", "question"))
+    db = tmp_path / "trial.db"
+    Path(f"{db}.hidden").mkdir()
+    with unopened([path], monkeypatch), pytest.raises(HiddenListError):
+        sync_sessions(
+            shared_dir=tmp_path / "shared",
+            db_path=db,
+            username="trial",
+            machine="x",
+            home=home,
+            limits=SyncLimits.unlimited(),
+        )
+    assert not db.exists()
+
+
+def test_local_rules_precede_even_permission_repairs(tmp_path, monkeypatch):
+    from logpile.db import get_db, set_session_visibility
+
+    home, shared, db = tmp_path / "home", tmp_path / "shared", tmp_path / "test.db"
+    path = home / ".claude/projects/demo/trial.jsonl"
+    other = home / ".codex/sessions" / f"{CODEX[0]}.jsonl"
+    path.parent.mkdir(parents=True)
+    other.parent.mkdir(parents=True)
+    path.write_text(transcript("trial", "question"))
+    other.write_text(rollout(CODEX[0], "question"))
+
+    def sync():
+        sync_sessions(
+            shared_dir=shared,
+            db_path=db,
+            username="trial",
+            machine="x",
+            home=home,
+            limits=SyncLimits.unlimited(),
+        )
+
+    sync()
+    with get_db(db) as conn:
+        set_session_visibility(conn, "trial", "private", shared_dir=shared)
+        copies = [p for (p,) in conn.execute("SELECT shared_path FROM sessions")]
+    assert len(copies) == 2
+    rules = tmp_path / "rules.py"
+    rules.write_text(f"def closed(paths):\n    return set(paths) & {set(copies)!r}\n")
+    (home / ".logpile-rules").write_text(str(rules))
+    for copy in copies:
+        Path(copy).chmod(0o644)
+    with unopened([path, other, *copies], monkeypatch):
+        sync()
+    assert all(Path(p).stat().st_mode & 0o777 == 0o644 for p in copies)
+
+
 def test_nothing_is_deleted_and_a_sync_goes_on(tmp_path):
     place = build(tmp_path)
     close(place)
@@ -288,8 +615,8 @@ def test_nothing_is_deleted_and_a_sync_goes_on(tmp_path):
             "SELECT transcript_text FROM session_search_documents "
             "WHERE session_id = 'agent-a6' AND field_label = 'transcript_user'"
         ).fetchall()
-    assert kept == HIDDEN | SHOWN | {"agent-a6"}
-    assert text == [(f"question {SECRET}",)]
+    assert kept == HIDDEN | SHOWN  # The new one below a hidden session stays shut.
+    assert text == []
     found = run("search", SECRET, "--json", "--backend", "local", "--db", place)
     assert json.loads(found.output)["results"] == []
 

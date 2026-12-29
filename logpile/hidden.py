@@ -138,6 +138,13 @@ def matcher(hashes: frozenset[str]):
     return is_hidden
 
 
+def hidden_sessions(conn: sqlite3.Connection, listed) -> set[str]:
+    """Use hide's ancestry test without installing read-only views on a writer."""
+    conn.create_function("logpile_hidden", 6, listed, deterministic=True)
+    sql = f"SELECT session_id, thread_id FROM main.sessions own WHERE NOT ({SHOWN})"
+    return {name for names in conn.execute(sql) for name in names if name}
+
+
 def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:
     """Show no hidden session on this connection. Without a list it does nothing."""
 

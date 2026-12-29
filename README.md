@@ -155,7 +155,12 @@ still reads each changed transcript to prove its prefix is unchanged):
 - **One copy per session id.** When the same Claude session id has a
   transcript under several project directories, only the most recently
   modified copy is synced, so the session's row no longer flips between
-  copies (reparsing all of them) on every run.
+  copies (reparsing all of them) on every run. If that one doesn't extend the
+  stored copy, the next one is tried.
+- **Stored copies only grow.** A transcript replaces its stored copy only if it
+  begins with every byte of it. If it has become shorter or different, the
+  copy, the row, the search text and the usage stay as they are, and sync prints
+  how many sessions it left alone. A privacy marker in such a file still counts.
 
 Scans `~/.claude/projects/**/*.jsonl` plus every Codex rollout root —
 `~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.codex-2/sessions`,
@@ -716,12 +721,11 @@ changed by this; the publish review has its own check.
 show, one SHA-256 per line: `printf %s SESSION_ID | shasum -a 256`, with the id
 as `search` prints it. The name of a folder works too, such as a workflow run's.
 Everything below the name that the index can trace to it is hidden too: what lies
-in its folder, and sub-agents and Codex forks at any depth, also those that a
-later sync brings in. These need a line of their own: a branch or a resumed copy
-that Claude Code makes of the session, what a listed Claude sub-agent or an agent
-of a listed workflow run starts itself, and what lies below a session that isn't
-indexed. To change the list, write a new file and move it
-over the old one, so that nobody reads half of it.
+in its folder, and sub-agents and Codex forks at any depth. These need a line of
+their own: a branch or a resumed copy that Claude Code makes of the session, what
+a listed Claude sub-agent or an agent of a listed workflow run starts itself, and
+what lies below a session that isn't indexed. To change the list, write a new file
+and move it over the old one, so that nobody reads half of it.
 
 - `search` (also `--raw`), `show`, `status`, the publish commands and both web
   pages act as if these sessions weren't there. If the list is empty or can't be
@@ -730,9 +734,10 @@ over the old one, so that nobody reads half of it.
 - `backup plan`, `backup push` and searches in the cloud don't run while there is
   a list: not all of their files and rows can be traced to a session.
 - The encrypted archive (`logpile archive`) doesn't read this list: it has its own.
-- Nothing is deleted. A sync still reads and indexes these sessions;
-  `~/.logpile-ignore` stops that. Its messages can name their files, and so can
-  `reclone-shared -v`.
+- Nothing is deleted. A sync leaves these sessions as they are: it opens neither
+  their transcripts nor their stored copies, and takes no new ones below them. It
+  may read a new transcript that names a hidden parent only inside. If the list
+  can't be read, it stops. `reclone-shared -v` can name their files.
 - `stats` still counts them, under their projects' names. A session that quotes
   a hidden one is still shown.
 - It is a filter, not a lock: whoever opens the database file, a copy of it or

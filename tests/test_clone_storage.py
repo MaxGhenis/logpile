@@ -1430,8 +1430,7 @@ class RecloneSharedTests(_RecloneFixture):
         self.assertEqual(self._leftovers(), [])
 
     def test_private_transition_racing_the_swap_leaves_no_public_copy(self) -> None:
-        """A real `logpile private` landing between the identity check and
-        the install must not leave the transcript at the public shared path."""
+        """Privacy takes effect during the swap. A retry finishes the move."""
         _, shared = self._pair("secret")
         content = shared.read_bytes()
         conn = sqlite3.connect(self.db_path)
@@ -1443,25 +1442,31 @@ class RecloneSharedTests(_RecloneFixture):
             conn.close()
 
         def privatise_then_swap(first, second):
-            with get_db(self.db_path) as conn:
+            with (
+                get_db(self.db_path) as conn,
+                self.assertWarnsRegex(RuntimeWarning, "again after.*sync"),
+            ):
                 set_session_visibility(
                     conn, "session-1", "private", shared_dir=self.shared
                 )
+            with get_db(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT visibility, shared_path FROM sessions"
+                ).fetchone()
+                self.assertEqual(tuple(row), ("private", str(shared)))
+            self.assertEqual(shared.read_bytes(), content)
             portable_rename_swap(first, second)
 
         with simulated_clone(swap=privatise_then_swap):
-            report = self._run(apply=True)
+            self._run(apply=True)
 
-        self.assertEqual(report.skipped[reclone_module.SHARED_CHANGED], 1)
-        self.assertFalse(sync_module._lexists(shared))
-        conn = sqlite3.connect(self.db_path)
-        try:
+        self.assertEqual(shared.read_bytes(), content)
+        with get_db(self.db_path) as conn:
+            set_session_visibility(conn, "session-1", "private", shared_dir=self.shared)
             visibility, archived = conn.execute(
-                "SELECT visibility, shared_path FROM sessions WHERE session_id = ?",
-                ("session-1",),
+                "SELECT visibility, shared_path FROM sessions"
             ).fetchone()
-        finally:
-            conn.close()
+        self.assertFalse(sync_module._lexists(shared))
         self.assertEqual(visibility, "private")
         self.assertTrue(reclone_module._is_within(Path(archived), self.private_root))
         self.assertEqual(Path(archived).read_bytes(), content)

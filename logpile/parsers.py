@@ -2180,6 +2180,14 @@ def _claude_session_identity(
     )
 
 
+def claude_session_id(path: Path, size: int) -> str:
+    """The id of the session whose transcript the file's first bytes are."""
+    from .transcript_io import open_text_range
+
+    with open(path, "rb") as handle, open_text_range(handle, 0, size) as text:
+        return _claude_session_identity(path, _iter_jsonl(text))[0]
+
+
 def _claude_session_identity_from_observations(
     path: Path,
     *,
