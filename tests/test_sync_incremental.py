@@ -25,7 +25,7 @@ from test_incremental_parse import _serialize, claude_records, codex_records
 
 import logpile.sync as sync_module
 from logpile.diskguard import GIB, DiskGuardDecision, DiskGuardPolicy
-from logpile.search import replace_session_search_index
+from logpile.search import SearchTranscriptReadError, replace_session_search_index
 from logpile.sync import (
     SyncLimits,
     SyncStatus,
@@ -606,14 +606,73 @@ class RetentionTests(unittest.TestCase):
             _append(_claude_path(harness.home, "fork"), kept.read_bytes())
             harness.sync()
             with closing(sqlite3.connect(harness.db)) as conn:
+                claims = _rows(
+                    conn,
+                    "SELECT session_id, claim_key, output_tokens FROM message_claims "
+                    "ORDER BY 1, 2",
+                )
+                kept_claims = [row for row in claims if row[0] == "kept"]
+                # The fork has its claim too, on the message that it shares.
+                self.assertEqual(len(kept_claims), 3)
                 self.assertEqual(
-                    _rows(conn, "SELECT SUM(native_total_output_tokens) FROM sessions"),
+                    [row for row in claims if row[0] == "fork"],
+                    [("fork", *kept_claims[0][1:])],
+                )
+                self.assertEqual(
                     _rows(
                         conn,
-                        "SELECT SUM(output_tokens) FROM message_claims "
-                        "WHERE session_id = 'kept'",
+                        "SELECT session_id, native_total_output_tokens FROM sessions "
+                        "ORDER BY 1",
                     ),
+                    [
+                        ("fork", kept_claims[0][2]),
+                        ("kept", sum(row[2] for row in kept_claims[1:])),
+                    ],
                 )
+
+    def test_backfills_compare_with_the_revision_that_was_read(self):
+        first, second, other = (
+            _lines(_session_records(1, start=index)) for index in range(3)
+        )
+        cases = {
+            # The last line lacked its newline, or more, when it was read.
+            "no end": (first.rstrip(), b"\n" + second, True),
+            "half": (first + second[:-60], second[-60:], True),
+            # The index missed an update, and the copy isn't the row's any more.
+            "other copy": (first, second, False),
+        }
+        failure = SearchTranscriptReadError("busy")
+        for name, (start, rest, extends) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                harness = SyncHarness(Path(td), "lag")
+                source = _claude_path(harness.home, "sess")
+                _append(source, start)
+                harness.sync()
+                _append(source, rest)
+                with mock.patch(
+                    "logpile.search.iter_session_search_text", side_effect=failure
+                ):
+                    harness.sync()
+                source.unlink()
+                claims = "SELECT claim_key, output_tokens FROM message_claims"
+                with closing(sqlite3.connect(harness.db)) as conn, conn:
+                    before = _rows(conn, f"{claims} ORDER BY 1")
+                    self.assertEqual(len(before), 2)
+                    conn.execute("UPDATE sessions SET token_version = 0")
+                    [[copy]] = _rows(conn, "SELECT shared_path FROM sessions")
+                if not extends:
+                    Path(copy).write_bytes(first + other)
+                harness.sync()
+                with closing(sqlite3.connect(harness.db)) as conn:
+                    self.assertEqual(_rows(conn, f"{claims} ORDER BY 1"), before)
+                    self.assertEqual(
+                        _rows(
+                            conn,
+                            "SELECT token_version > 0, last_error IS NULL FROM sessions "
+                            "JOIN session_search_state USING (session_id)",
+                        ),
+                        [(int(extends), int(extends))],
+                    )
 
     def test_backfills_leave_short_copies_and_search_text_alone(self):
         with tempfile.TemporaryDirectory() as td:

@@ -1075,6 +1075,24 @@ def _recorded_sizes(row: Any, path: Path) -> Iterator[int | None]:
         yield found
 
 
+def holds_recorded_revision(row: Any, path: Path) -> bool:
+    """Whether the file begins with the revision that the session's row is of."""
+    recorded = row["file_hash"]
+    return not recorded or any(
+        _same_revision(recorded, scan_transcript(path, limit=size).sha256)
+        for size in _recorded_sizes(row, path)
+    )
+
+
+def holds_indexed_text(row: Any, path: Path, size: int, sha256: str | None) -> bool:
+    """Whether the first ``size`` bytes begin with what the index has text of."""
+    prior, line = row["indexed_file_hash"], row["indexed_transcript_offset"] or 0
+    end = 0
+    if prior and not _same_revision(prior, sha256):
+        end = find_revision(path, lambda found: _same_revision(prior, found), line)
+    return end is not None and max(end, line) <= size
+
+
 class _ClosedTranscript(Exception):
     """A look at the file showed that the local rules keep it closed."""
 
@@ -1091,7 +1109,6 @@ def _index_backfill_transcript(
     indexes such a file once it has recorded it.
     Returns None if its text would replace that of a revision it doesn't extend.
     """
-    prior = row["indexed_file_hash"]
     for limit in _recorded_sizes(row, path):
         with open(path, "rb") as handle:
             opened = os.fstat(handle.fileno())
@@ -1111,11 +1128,7 @@ def _index_backfill_transcript(
                     path, scan.size, scan.sha256, row
                 ):
                     raise _ClosedTranscript
-                end = 0
-                if prior and not _same_revision(prior, scan.sha256):
-                    end = find_revision(path, lambda h: _same_revision(prior, h))
-                known = row["indexed_transcript_offset"] or 0
-                if end is None or max(end, known) > scan.size:
+                if not holds_indexed_text(row, path, scan.size, scan.sha256):
                     return None
                 _update_session_search_documents(conn, row, handle=handle, scan=scan)
                 return True

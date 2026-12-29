@@ -122,11 +122,14 @@ def scan_transcript(
     )
 
 
-def find_revision(path: Path, matches: Callable[[str], bool]) -> int | None:
+def find_revision(
+    path: Path, matches: Callable[[str], bool], line: int | None = None
+) -> int | None:
     """How many of the file's first bytes are the revision ``matches`` accepts.
 
     For a transcript that has grown since its hash was recorded without a usable
-    size. Only the ends of its lines and of the file are tried.
+    size. Only the ends of its lines and of the file are tried, and in the line
+    that begins at ``line`` every byte: it may have been read half written.
     """
     seen = hashlib.sha256()
     position = 0
@@ -134,11 +137,15 @@ def find_revision(path: Path, matches: Callable[[str], bool]) -> int | None:
     with open(path, "rb") as handle:
         while chunk := handle.read(_READ_CHUNK):
             for piece in chunk.splitlines(keepends=True):
-                seen.update(piece)
-                position += len(piece)
-                ended = piece.endswith(b"\n")
-                if ended and matches(seen.hexdigest()):
-                    return position
+                inside = position == line
+                if inside and not piece.endswith(b"\n"):
+                    line += len(piece)
+                for part in map(bytes, zip(piece)) if inside else (piece,):
+                    seen.update(part)
+                    position += len(part)
+                    ended = part.endswith(b"\n")
+                    if (ended or inside) and matches(seen.hexdigest()):
+                        return position
     return position if not ended and matches(seen.hexdigest()) else None
 
 

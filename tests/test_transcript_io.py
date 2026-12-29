@@ -99,6 +99,21 @@ class TranscriptScanTests(unittest.TestCase):
             wanted = hashlib.sha256(data[:end]).hexdigest()
             self.assertEqual(find_revision(self.path, wanted.__eq__), end)
 
+    @given(data=blobs, cut=st.integers(min_value=1, max_value=250))
+    def test_a_half_written_last_line_is_found_from_its_start(self, data, cut):
+        self.path.write_bytes(data)
+        end = min(cut, len(data))
+        line = data[:end].rfind(b"\n") + 1
+        wanted = hashlib.sha256(data[:end]).hexdigest()
+        self.assertEqual(find_revision(self.path, wanted.__eq__, line), end or None)
+
+    def test_a_half_written_line_is_found_across_read_chunks(self):
+        self.path.write_bytes(b"first\n" + b"y" * (1024 * 1024 + 90) + b"\nlast\n")
+        for end in (7, 1024 * 1024, 1024 * 1024 + 9):
+            wanted = hashlib.sha256(self.path.read_bytes()[:end]).hexdigest()
+            self.assertEqual(find_revision(self.path, wanted.__eq__, 6), end)
+            self.assertIsNone(find_revision(self.path, wanted.__eq__, 5))
+
     def test_prefix_matches_requires_same_offset_and_digest(self):
         self.path.write_bytes(b'{"a":1}\n{"b":2}\n')
         scan = scan_transcript(self.path, prefix_offsets=[8])
