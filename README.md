@@ -170,10 +170,10 @@ Scans `~/.claude/projects/**/*.jsonl` plus every Codex rollout root —
 narrative fields, and origin classification, then writes to SQLite. If a
 rollout stem exists in more than one root (mid-archive race), the first root in
 this order wins, so `~/.codex/sessions` comes before its archive and the lanes
-come last, by name; a later one counts if only it extends the stored copy. A
-folder in any root that can't be read is left out with a warning; `logpile
-backup` stops there. Unchanged files are skipped on a size+mtime fast path, so
-multi-GB immutable archives are hashed once, not every sync.
+come last, by name; the next one counts if that one doesn't extend the stored
+copy. A folder in any root that can't be read is left out with a warning;
+`logpile backup` stops there. Unchanged files are skipped on a size+mtime fast
+path, so multi-GB immutable archives are hashed once, not every sync.
 Logpile intentionally keeps archival shared copies. Before copying, sync prints
 the planned copy count/volume and available free space; it refuses an
 insufficient-space plan. A source hash/mtime is committed only after the shared

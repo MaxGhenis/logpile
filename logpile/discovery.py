@@ -40,15 +40,16 @@ def _cannot_read(folder: Path, error: OSError, *, strict: bool) -> None:
     warnings.warn(f"No log below {folder} is read: {error.strerror}", stacklevel=3)
 
 
-def _is_there(root: Path, *, strict: bool) -> bool:
+def _mode(path: Path, *, strict: bool) -> int:
+    """What lies there, or 0 for nothing. exists() may take a closed one for that."""
+
     try:
-        root.stat()  # exists() may take a closed folder for a missing one.
+        return path.stat().st_mode
     except _MISSING:
-        return False
+        return 0
     except OSError as error:
-        _cannot_read(root, error, strict=strict)
-        return False
-    return True
+        _cannot_read(path, error, strict=strict)
+        return 0
 
 
 def _transcripts_below(root: Path, *, strict: bool) -> Iterator[Path]:
@@ -69,7 +70,7 @@ def _transcripts_below(root: Path, *, strict: bool) -> Iterator[Path]:
 
 
 def _homes(parent: Path, sessions: str, *, strict: bool) -> Iterator[Path]:
-    """The sessions folder of each Codex home in a folder, there or not."""
+    """The sessions folder of each Codex home in a folder, where there is one."""
 
     try:
         names = sorted(os.listdir(parent))
@@ -78,7 +79,11 @@ def _homes(parent: Path, sessions: str, *, strict: bool) -> Iterator[Path]:
     except OSError as error:
         _cannot_read(parent, error, strict=strict)
         return
-    yield from (parent / name / sessions for name in names)
+    for name in names:
+        if _mode(parent / name / sessions, strict=strict):
+            yield parent / name / sessions
+        elif strict:
+            (parent / name).stat()  # Raises if the home has gone away meanwhile.
 
 
 def transcript_roots(home: Path, *, strict: bool = False) -> tuple[TranscriptRoot, ...]:
@@ -246,7 +251,7 @@ def every_transcript_file(home: Path) -> Iterator[Path]:
     """Every native transcript's path. Raises if a folder can't be listed."""
 
     for root in sorted({root.path for root in transcript_roots(home, strict=True)}):
-        if _is_there(root, strict=True):
+        if _mode(root, strict=True):
             yield from _transcripts_below(root, strict=True)
 
 
@@ -264,12 +269,12 @@ def discover_transcripts(
 
     seen_paths: set[Path] = set()
     for root in transcript_roots(home, strict=strict):
-        if not _is_there(root.path, strict=strict):
+        if not _mode(root.path, strict=strict):
             continue
         for path in sorted(
             candidate
             for candidate in _transcripts_below(root.path, strict=strict)
-            if candidate.is_file()
+            if stat.S_ISREG(_mode(candidate, strict=strict))
         ):
             absolute = _absolute(path)
             if absolute in seen_paths:
