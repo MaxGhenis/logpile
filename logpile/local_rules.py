@@ -60,7 +60,7 @@ class LocalRules:
     def learn(self, paths: Iterable[str]) -> None:
         """Ask about all of these at once. Each call reads the rules' lists."""
 
-        asked = sorted(set(paths) - self._open.keys() - {""})
+        asked = sorted({p for p in paths if p and p not in self._open})
         if self._closed is None or not asked:
             return
         try:
