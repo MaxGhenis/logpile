@@ -301,12 +301,14 @@ class Gate:
             return
         paths = list(paths)
         times = Counter(path.stem for path in paths)
-        copies = [path for path in paths if times[path.stem] > 1]
-        self.learn((path, rows.get(path.stem)) for path in copies)
+        copies = [
+            (path, rows.get(self.key(path))) for path in paths if times[path.stem] > 1
+        ]
+        self.learn(copies)
         self._copies |= {
             path.stem
-            for path in copies
-            if not self.rules.allow(self._names(path, rows.get(path.stem)))
+            for path, row in copies
+            if not self.rules.allow(self._names(path, row))
         }
 
     def is_hidden(self, path: Path) -> bool:

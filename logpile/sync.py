@@ -24,6 +24,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
+from itertools import chain
 from pathlib import Path
 
 from . import apfs, hidden
@@ -3792,8 +3793,21 @@ def _sync_sessions(
             threads = (r["thread_id"] for r in existing.values())
             parents = dict.fromkeys(threads) if gate.listed else {}
             deferred = []
-            for codex_root in (*codex_session_roots(home), None):
-                paths = sorted(codex_root.rglob("*.jsonl")) if codex_root else deferred
+            roots = codex_session_roots(home)
+            found = {root: sorted(root.rglob("*.jsonl")) for root in roots}
+            for codex_root in (*roots, None):
+                paths = deferred
+                if codex_root:
+                    paths = found[codex_root] = sorted(codex_root.rglob("*.jsonl"))
+                    # As above. A file under another root closes its session too.
+                    gate.learn_copies(
+                        (
+                            path
+                            for path in chain.from_iterable(found.values())
+                            if not should_ignore(path, patterns)
+                        ),
+                        existing,
+                    )
                 for jsonl_path in paths:
                     parse_slot.release()
                     if control.should_stop():

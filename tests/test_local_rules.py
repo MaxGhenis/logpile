@@ -193,24 +193,61 @@ def test_with_one_copy_closed_no_copy_is_opened(world):
     assert world.sync() == {"two"} == world.rows()
 
 
+def comes_late(world, path):
+    """Sync with this file coming in right after the rules were first asked."""
+
+    aside = path.rename(world.home / "aside")
+    ask = Gate.learn_copies
+
+    def then_it_comes(gate, paths, rows):
+        ask(gate, paths, rows)
+        if aside.exists():
+            aside.rename(path)
+
+    with mock.patch.object(Gate, "learn_copies", then_it_comes):
+        world.sync()
+    assert path.exists()
+
+
 def test_a_closed_copy_that_comes_while_a_sync_runs_is_not_opened(world):
     world.use()
     late = world.claude("one", "cherrypie", folder="closed")
-    aside = late.rename(world.home / "aside")
     world.claude("one", "applesauce", folder="a")
     world.claude("two", "bananabread", folder="a")
-    ask = Gate.learn_copies
-
-    def then_one_comes(gate, paths, rows):
-        ask(gate, paths, rows)
-        if aside.exists():
-            aside.rename(late)
-
-    with mock.patch.object(Gate, "learn_copies", then_one_comes):
-        world.sync()
-    assert late.exists() and str(late) not in world.places
-    assert world.rows() == {"two"}
+    comes_late(world, late)
+    assert str(late) not in world.places and world.rows() == {"two"}
     assert not world.holds("cherrypie") and not world.holds("closed/one")
+
+
+@pytest.mark.parametrize("folder", ["sessions/closed", "archived_sessions/closed"])
+def test_a_closed_codex_file_that_comes_while_a_sync_runs_counts(world, folder):
+    world.use()
+    late = world.codex("one", "cherrypie", folder=f"../{folder}")
+    world.codex("one", "applesauce", folder="a")
+    world.codex("two", "bananabread", folder="a")
+    comes_late(world, late)
+    assert set(world.opened) == {"two"} == world.rows()
+    assert not world.holds("applesauce") and not world.holds("cherrypie")
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_copy_of_an_agent_from_a_closed_folder_is_not_opened(world, late):
+    """The index has an agent's session under another name than its file's."""
+
+    def agent(folder, ran_in):
+        path = world.claude("name", "applesauce", folder=folder, ran_in=ran_in)
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        lines = [{**line, "isSidechain": True} for line in lines]
+        return world._write(path, lines)
+
+    agent("a", "/closed/a")
+    world.sync()
+    assert world.rows() == {"agent-name"}
+    world.use()
+    second = agent("b", "/open/b")
+    world.claude("two", "bananabread", folder="a")
+    comes_late(world, second) if late else world.sync()
+    assert set(world.opened) == {"two"} and world.rows() == {"agent-name", "two"}
 
 
 def test_an_ignored_copy_closes_nothing(world):
