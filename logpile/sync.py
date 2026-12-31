@@ -56,7 +56,12 @@ from .db import (
     transition_session_visibility,
     upsert_session,
 )
-from .discovery import claude_projects_root, codex_session_roots, discover_transcripts
+from .discovery import (
+    claude_projects_root,
+    codex_session_roots,
+    discover_transcripts,
+    transcripts_under,
+)
 from .diskguard import DiskGuardPolicy, check_disk_space, list_local_snapshots
 from .local_rules import Gate, load_local_rules
 from .objectives import SESSION_OBJECTIVE_VERSION, derive_session_objective
@@ -3381,7 +3386,7 @@ def _sync_sessions(
             # ── Claude Code sessions ───────────────────────────────────────────────
             claude_root = claude_projects_root(home)
             if claude_root.exists():
-                claude_paths = sorted(claude_root.rglob("*.jsonl"))
+                claude_paths = transcripts_under(claude_root)
                 # A file may have come since the rules were asked.
                 gate.learn_copies(
                     (
@@ -3794,20 +3799,19 @@ def _sync_sessions(
             parents = dict.fromkeys(threads) if gate.listed else {}
             deferred = []
             roots = codex_session_roots(home)
-            found = {root: sorted(root.rglob("*.jsonl")) for root in roots}
+            came: set[Path] = set()
+            counted: list[Path] = []
             for codex_root in (*roots, None):
-                paths = deferred
-                if codex_root:
-                    paths = found[codex_root] = sorted(codex_root.rglob("*.jsonl"))
-                    # As above. A file under another root closes its session too.
-                    gate.learn_copies(
-                        (
-                            path
-                            for path in chain.from_iterable(found.values())
-                            if not should_ignore(path, patterns)
-                        ),
-                        existing,
-                    )
+                paths = transcripts_under(codex_root) if codex_root else deferred
+                if codex_root and gate.rules.in_use:
+                    # As above. A file under another root closes its session too,
+                    # and one may have come there while the last root was read.
+                    others = (transcripts_under(r) for r in roots if r != codex_root)
+                    new = set(chain(paths, *others)) - came
+                    came |= new
+                    if new := [p for p in new if not should_ignore(p, patterns)]:
+                        counted += new
+                        gate.learn_copies(counted, existing)
                 for jsonl_path in paths:
                     parse_slot.release()
                     if control.should_stop():

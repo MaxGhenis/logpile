@@ -431,6 +431,8 @@ class Gate:
             row["session_id"]
             for row in rows
             if row["session_id"] in self._copies
+            # An agent's session has another name than its file.
+            or Path(row["source_path"]).stem in self._copies
             or Path(row["source_path"]).is_symlink()
             or (row["shared_path"] and Path(row["shared_path"]).is_symlink())
             or (self.rules.in_use and not any(row[c] for c in _FOLDER_COLUMNS))

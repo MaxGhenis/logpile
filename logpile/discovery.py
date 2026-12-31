@@ -208,6 +208,17 @@ def every_transcript_file(home: Path) -> Iterator[Path]:
                     yield Path(folder) / name
 
 
+def transcripts_under(root: Path) -> list[Path]:
+    """The transcript files below a root, in order. A folder is never one."""
+
+    return sorted(
+        Path(folder) / name
+        for folder, _folders, names in os.walk(root)
+        for name in names
+        if name.endswith(".jsonl")
+    )
+
+
 def discover_transcripts(
     home: Path,
     *,

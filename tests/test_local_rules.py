@@ -193,15 +193,17 @@ def test_with_one_copy_closed_no_copy_is_opened(world):
     assert world.sync() == {"two"} == world.rows()
 
 
-def comes_late(world, path):
-    """Sync with this file coming in right after the rules were first asked."""
+def comes_late(world, path, after=1):
+    """Sync with this file coming in once the rules were asked so many times."""
 
     aside = path.rename(world.home / "aside")
     ask = Gate.learn_copies
+    asked = []
 
     def then_it_comes(gate, paths, rows):
         ask(gate, paths, rows)
-        if aside.exists():
+        asked.append(gate)
+        if len(asked) == after:
             aside.rename(path)
 
     with mock.patch.object(Gate, "learn_copies", then_it_comes):
@@ -230,21 +232,51 @@ def test_a_closed_codex_file_that_comes_while_a_sync_runs_counts(world, folder):
     assert not world.holds("applesauce") and not world.holds("cherrypie")
 
 
+def test_a_closed_codex_file_that_comes_to_a_folder_already_listed_counts(world):
+    world.use()
+    late = world.codex("one", "cherrypie", folder="closed")
+    world.codex("one", "applesauce", folder="../archived_sessions/a")
+    world.codex("two", "bananabread", folder="a")
+    comes_late(world, late, after=2)
+    assert set(world.opened) == {"two"} == world.rows()
+
+
+@pytest.mark.parametrize("archive", ["sessions", "archived_sessions"])
+def test_a_folder_with_the_name_of_a_transcript_closes_nothing(world, archive):
+    world.use()
+    world.codex("one", "applesauce", folder="a")
+    world.claude("two", "bananabread", folder="a")
+    (world.home / ".codex" / archive / "closed" / "one.jsonl").mkdir(parents=True)
+    (world.home / ".claude/projects/closed/two.jsonl").mkdir(parents=True)
+    assert world.sync() == {"one", "two"} == world.rows()
+
+
+def agent(world, folder, ran_in="/open/a"):
+    """An agent's file. The index has its session under another name."""
+
+    path = world.claude("name", "applesauce", folder=folder, ran_in=ran_in)
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    return world._write(path, [{**line, "isSidechain": True} for line in lines])
+
+
+def test_a_search_repair_opens_no_agent_with_a_closed_copy(world):
+    agent(world, "a")
+    world.sync()
+    world.use()
+    agent(world, "closed")
+    with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+        conn.execute("DELETE FROM session_search_documents")
+        conn.execute("DELETE FROM session_search_state")
+    assert world.sync() == set() and world.rows() == {"agent-name"}
+
+
 @pytest.mark.parametrize("late", [False, True])
 def test_a_copy_of_an_agent_from_a_closed_folder_is_not_opened(world, late):
-    """The index has an agent's session under another name than its file's."""
-
-    def agent(folder, ran_in):
-        path = world.claude("name", "applesauce", folder=folder, ran_in=ran_in)
-        lines = [json.loads(line) for line in path.read_text().splitlines()]
-        lines = [{**line, "isSidechain": True} for line in lines]
-        return world._write(path, lines)
-
-    agent("a", "/closed/a")
+    agent(world, "a", "/closed/a")
     world.sync()
     assert world.rows() == {"agent-name"}
     world.use()
-    second = agent("b", "/open/b")
+    second = agent(world, "b", "/open/b")
     world.claude("two", "bananabread", folder="a")
     comes_late(world, second) if late else world.sync()
     assert set(world.opened) == {"two"} and world.rows() == {"agent-name", "two"}
