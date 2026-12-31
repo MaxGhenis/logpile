@@ -40,6 +40,7 @@ from .db import (
     get_meta,
     get_transcript_checkpoint,
     get_user_by_identifier,
+    heed_marker,
     init_db,
     insert_session_daily_usage,
     insert_session_paths,
@@ -52,6 +53,7 @@ from .db import (
     refresh_session_publication_metadata,
     resolve_session_visibility,
     set_meta,
+    settled_visibility,
     storage_locked,
     transition_session_visibility,
     upsert_session,
@@ -1573,15 +1575,6 @@ def _sync_shared_copy(
     return str(transition.archive_path), transition.changed
 
 
-def _effective_storage_visibility(
-    existing_row,
-    resolved_visibility: dict[str, str | int | None],
-) -> str:
-    if existing_row and (existing_row["visibility_source"] or "default") == "manual":
-        return existing_row["visibility"] or resolved_visibility["visibility"]
-    return resolved_visibility["visibility"]
-
-
 @storage_locked
 def reconcile_session_storage(
     conn,
@@ -2633,14 +2626,9 @@ def _tighten_private_marker(
 ) -> Path:
     storage_row = dict(existing_row)
     storage_row["source_path"] = str(jsonl_path)
-    try:
-        transition = prepare_private_session_storage(
-            storage_row, shared_dir=shared_dir, size_limit=file_stat.st_size
-        )
-    except _CopyDeferred:
-        if existing_row["shared_path"]:
-            _restrict_kept_session(conn, existing_row, jsonl_path, shared_dir)
-        raise
+    transition = prepare_private_session_storage(
+        storage_row, shared_dir=shared_dir, size_limit=file_stat.st_size
+    )
     try:
         if (
             not _harden_managed_artifact(
@@ -2730,20 +2718,37 @@ class _CopyMarkerCache:
         except (OSError, ValueError):
             self.entries = {}
         self.dirty = False
+        self.used: set[str] = set()
 
-    def marker(self, path: Path) -> str | None:
+    def _look(self, path: Path) -> tuple[list, list | None]:
         info = path.stat()
         identity = [info.st_dev, info.st_ino, info.st_size, info.st_mtime]
         cached = self.entries.get(str(path))
         if isinstance(cached, list) and len(cached) == 5 and cached[:4] == identity:
+            return identity, cached
+        return identity, None
+
+    def knows(self, path: Path) -> bool:
+        """Whether the file is as it was when it was read."""
+        return self._look(path)[1] is not None
+
+    def marker(self, path: Path) -> str | None:
+        identity, cached = self._look(path)
+        self.used.add(str(path))
+        if cached:
             return cached[4]
         marker = find_private_marker(path)
         self.entries[str(path)] = [*identity, marker]
         self.dirty = True
         return marker
 
-    def save(self, keep: set[str]) -> None:
-        stale = set(self.entries) - keep
+    def state(self, path: Path) -> tuple[int, float]:
+        """The size and time of the file as it was when it was read."""
+        return tuple(self.entries[str(path)][2:4])
+
+    def save(self, *, complete: bool) -> None:
+        """Write what was learned. After a complete sync, forget all other files."""
+        stale = set(self.entries) - self.used if complete else set()
         for key in stale:
             del self.entries[key]
         if not (self.dirty or stale):
@@ -2805,9 +2810,6 @@ def _canonical_claude_copies(
             order = [Path(item[2]) for item in ranked]
             for priority, (path, other) in enumerate(zip(order, [*order[1:], None])):
                 alternatives[path] = (priority, other)
-    markers.save(
-        {str(path) for copies in by_stem.values() if len(copies) > 1 for path in copies}
-    )
     return chosen
 
 
@@ -3031,50 +3033,64 @@ class _ParseSlot:
             parsed.close()
 
 
-def _restrict_kept_session(conn, row, source: Path, shared_dir: Path) -> None:
-    """Let a file whose text isn't taken still make its session less visible."""
-    key = row["session_id"]
-    marker = None if row["visibility"] == "private" else find_private_marker(source)
-    if marker:
-        kept = {**dict(row), "source_path": row["shared_path"]}
-        transition = prepare_private_session_storage(kept, shared_dir=shared_dir)
-        try:
-            transition_session_visibility(
-                conn,
-                key,
-                "private",
-                shared_dir=shared_dir,
-                transition_source="marker",
-                reason=f"inline {marker}",
-                manage_storage=False,
-                storage_transition=transition,
-            )
-        except BaseException:
-            if transition.active:
-                transition.rollback()
-            raise
-    elif row["visibility"] == "public":
-        sql = "SELECT visibility FROM sessions WHERE session_id = ?"
-        if conn.execute(sql, (key,)).fetchone()[0] != "public":
-            return
-        reason = "source changed; publication revoked and requeued"
-        transition_session_visibility(
-            conn,
-            key,
-            "unlisted",
-            shared_dir=None,
-            transition_source="drift",
-            reason=reason,
-            manage_storage=False,
-        )
-        conn.execute(
-            "UPDATE sessions SET publication_state = 'source_drift' "
-            "WHERE session_id = ?",
-            (key,),
-        )
-    else:
+def _revoke_kept_publication(conn, session_id: str) -> None:
+    """Unpublish a session whose file has other text than was reviewed."""
+    sql = "SELECT visibility FROM sessions WHERE session_id = ?"
+    if conn.execute(sql, (session_id,)).fetchone()[0] != "public":
         return
+    transition_session_visibility(
+        conn,
+        session_id,
+        "unlisted",
+        shared_dir=None,
+        transition_source="drift",
+        reason="source changed; publication revoked and requeued",
+        manage_storage=False,
+    )
+    conn.execute(
+        "UPDATE sessions SET publication_state = 'source_drift' WHERE session_id = ?",
+        (session_id,),
+    )
     conn.commit()
+
+
+def _move_private_copies(conn, shared_dir: Path, gate: Gate, looked_at: set) -> None:
+    """Move the private sessions' copies out of the shared folder.
+
+    A session gets private in the index first, so a move that fails or a sync that
+    is killed leaves only this to do, whether or not the session has a file yet.
+    The copies of closed sessions stay, but for the ``looked_at``.
+    """
+    sql = "SELECT * FROM sessions WHERE visibility = 'private' AND shared_path != ''"
+    rows = [
+        row
+        for row in conn.execute(sql).fetchall()
+        if _is_within(Path(row["shared_path"]), shared_dir)
+        and _lexists(Path(row["shared_path"]))
+    ]
+    closed = gate.closed_rows(rows) - looked_at if rows else ()
+    failed = 0
+    for row in rows:
+        if row["session_id"] in closed:
+            continue
+        # What is stored goes there, whatever the file holds now.
+        kept = {**dict(row), "source_path": row["shared_path"]}
+        try:
+            transition = prepare_private_session_storage(kept, shared_dir=shared_dir)
+        except (OSError, StorageSafetyError):
+            failed += 1
+            continue
+        conn.execute(
+            "UPDATE sessions SET shared_path = ? WHERE session_id = ?",
+            (str(transition.archive_path), row["session_id"]),
+        )
+        defer_storage_transition(conn, transition)
+    if failed:
+        print(
+            f"Warning: the copies of {failed} private session(s) are still in the "
+            "shared folder. The next sync tries again.",
+            file=sys.stderr,
+        )
 
 
 def _collect_parse_states(conn, state_dir: Path, limits: SyncLimits) -> None:
@@ -3326,6 +3342,7 @@ def _sync_sessions(
         state_dir = parse_state_dir(db_path)
         _secure_mkdir(state_dir)
         parse_slot = _ParseSlot()
+        markers = _CopyMarkerCache(state_dir)
 
         def refresh_session_search(
             session_id: str, path: Path, scan: TranscriptScan
@@ -3361,7 +3378,26 @@ def _sync_sessions(
                     "SELECT * FROM sessions WHERE session_id = ?", (key,)
                 ).fetchone()
 
-        def loses_copy(row, path: Path, scan: TranscriptScan) -> bool:
+        def heed(session_id: str, path: Path, marker: str, state) -> None:
+            size, mtime = state
+            if heed_marker(
+                conn,
+                session_id,
+                marker,
+                source_path=str(path),
+                size=size,
+                mtime=mtime,
+            ):
+                existing[session_id] = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+
+        def heed_unread() -> None:
+            """Files that say nothing of where they belong aren't taken, but count."""
+            for session_id, path, size in sorted(gate.marked):
+                heed(session_id, Path(path), "marker", (size, 0.0))
+
+        def loses_copy(row, path: Path, scan: TranscriptScan, info=None) -> bool:
             stored = row and row["shared_path"]
             if row and row["session_id"] != path.stem:
                 old = Path(row["source_path"])
@@ -3371,13 +3407,19 @@ def _sync_sessions(
                     and (not stored or _contains_copy(old, Path(stored)))
                 ):
                     gate.refused.add(row["session_id"])
+                    if isinstance(info, PrivateSessionMarker):
+                        state = (scan.size, path.stat().st_mtime)
+                        heed(row["session_id"], path, info.marker, state)
                     return True
             if stored and not _contains_copy(path, Path(stored), scan.size):
-                gate.refused.add(row["session_id"])
-                _restrict_kept_session(conn, row, path, shared_dir)
-                refresh_agent(row["session_id"])
-                if existing[row["session_id"]]["visibility_source"] == "marker":
-                    gate.hidden.add(row["session_id"])
+                key = row["session_id"]
+                gate.refused.add(key)
+                if marker := markers.marker(path):
+                    heed(key, path, marker, markers.state(path))
+                _revoke_kept_publication(conn, key)
+                refresh_agent(key)
+                if existing[key]["visibility_source"] == "marker":
+                    gate.hidden.add(key)
                 return True
             return False
 
@@ -3401,7 +3443,7 @@ def _sync_sessions(
                 canonical = _canonical_claude_copies(
                     [path for path in claude_paths if gate.may_count(path)],
                     patterns,
-                    _CopyMarkerCache(state_dir),
+                    markers,
                     alternatives,
                 )
                 claude_paths.sort(key=lambda p: alternatives.get(p, (0, None))[0])
@@ -3568,7 +3610,7 @@ def _sync_sessions(
                             existing_row = existing.get(session_id)
                             refused = not gate.allows(
                                 jsonl_path, existing_row
-                            ) or loses_copy(existing_row, jsonl_path, scan)
+                            ) or loses_copy(existing_row, jsonl_path, scan, info)
                     except OSError as exc:
                         if exc.errno == errno.ENOSPC:
                             raise
@@ -3589,6 +3631,8 @@ def _sync_sessions(
                             parsed=parsed,
                             now=now,
                         )
+                        state = (file_stat.st_size, file_stat.st_mtime)
+                        heed(session_id, jsonl_path, info.marker, state)
                         if existing_row:
                             try:
                                 copy = _tighten_private_marker(
@@ -3665,9 +3709,8 @@ def _sync_sessions(
                             "username": canonical_username,
                         },
                     )
-                    storage_visibility = _effective_storage_visibility(
-                        existing_row, visibility
-                    )
+                    # The copy goes where the session's visibility says.
+                    visibility = settled_visibility(conn, info.session_id, visibility)
                     try:
                         shared_path, _ = _sync_shared_copy(
                             conn=conn,
@@ -3677,7 +3720,7 @@ def _sync_sessions(
                             source="claudecode",
                             project=project,
                             filename=jsonl_path.name,
-                            visibility=storage_visibility,
+                            visibility=str(visibility["visibility"]),
                             expected_sha256=fhash,
                             expected_size=scan.size,
                             existing_shared_path=existing_row["shared_path"]
@@ -3791,6 +3834,22 @@ def _sync_sessions(
                         print(f"  {action}: {session_id[:12]}… ({project})")
             parse_slot.release()
 
+        def look_for_marker(path: Path, session_id: str) -> None:
+            """Let a file that isn't the one that counts still say it's private."""
+            row = existing.get(session_id)
+            try:
+                if not gate.allows(path, row) or not (
+                    markers.knows(path)
+                    or gate.looks_open(path, path.stat().st_size, row=row)
+                ):
+                    return
+                if marker := markers.marker(path):
+                    heed(session_id, path, marker, markers.state(path))
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise
+                _report_rotation_skip(path, exc, verbose)
+
         def run_codex_pass() -> None:
             nonlocal new_count, updated_count, skipped_count, affected_native
             # ── Codex sessions ─────────────────────────────────────────────────────
@@ -3800,18 +3859,28 @@ def _sync_sessions(
             deferred = []
             roots = codex_session_roots(home)
             came: set[Path] = set()
-            counted: list[Path] = []
+            by_stem: dict[str, list[Path]] = {}
             for codex_root in (*roots, None):
                 paths = transcripts_under(codex_root) if codex_root else deferred
-                if codex_root and gate.rules.in_use:
+                if codex_root:
                     # As above. A file under another root closes its session too,
                     # and one may have come there while the last root was read.
-                    others = (transcripts_under(r) for r in roots if r != codex_root)
+                    again = roots if gate.rules.in_use or not came else ()
+                    others = (transcripts_under(r) for r in again if r != codex_root)
                     new = set(chain(paths, *others)) - came
                     came |= new
-                    counted += [p for p in new if not should_ignore(p, patterns)]
+                    new = sorted(p for p in new if not should_ignore(p, patterns))
+                    for path in new:
+                        by_stem.setdefault(path.stem, []).append(path)
                     # Even with nothing new: a link may lead elsewhere by now.
-                    gate.learn_copies(counted, existing)
+                    gate.learn_copies(chain(*by_stem.values()), existing)
+                    # Every file of a session has its say before anything is copied.
+                    for session_id in dict.fromkeys(path.stem for path in new):
+                        copies = by_stem[session_id]
+                        for path in copies if len(copies) > 1 else ():
+                            if control.should_stop():
+                                return
+                            look_for_marker(path, session_id)
                 for jsonl_path in paths:
                     parse_slot.release()
                     if control.should_stop():
@@ -3822,6 +3891,7 @@ def _sync_sessions(
 
                     session_id = jsonl_path.stem  # full filename stem as unique ID
                     if codex_root and session_id in seen_codex_stems:
+                        look_for_marker(jsonl_path, session_id)
                         skipped_count += 1
                         continue
                     seen_codex_stems.add(session_id)
@@ -3871,7 +3941,7 @@ def _sync_sessions(
                             jsonl_path, scan.size, scan.sha256, existing_row
                         )
                         if looks_open and loses_copy(existing_row, jsonl_path, scan):
-                            if not find_private_marker(jsonl_path):
+                            if not markers.marker(jsonl_path):
                                 seen_codex_stems.discard(session_id)
                             skipped_count += 1
                             continue
@@ -3991,6 +4061,8 @@ def _sync_sessions(
                             parsed=parsed,
                             now=now,
                         )
+                        state = (file_stat.st_size, file_stat.st_mtime)
+                        heed(session_id, jsonl_path, info.marker, state)
                         if existing_row:
                             try:
                                 copy = _tighten_private_marker(
@@ -4088,9 +4160,8 @@ def _sync_sessions(
                             "username": canonical_username,
                         },
                     )
-                    storage_visibility = _effective_storage_visibility(
-                        existing_row, visibility
-                    )
+                    # The copy goes where the session's visibility says.
+                    visibility = settled_visibility(conn, session_id, visibility)
                     try:
                         shared_path, _ = _sync_shared_copy(
                             conn=conn,
@@ -4100,7 +4171,7 @@ def _sync_sessions(
                             source="codex",
                             project=project,
                             filename=jsonl_path.name,
-                            visibility=storage_visibility,
+                            visibility=str(visibility["visibility"]),
                             expected_sha256=fhash,
                             expected_size=scan.size,
                             existing_shared_path=existing_row["shared_path"]
@@ -4223,6 +4294,7 @@ def _sync_sessions(
         if get_meta(conn, "sync_first_pass") == "codex":
             order.reverse()
         interrupted_pass = None
+        heed_unread()
         try:
             for pass_name in order:
                 passes[pass_name]()
@@ -4233,6 +4305,10 @@ def _sync_sessions(
             interrupted_pass = pass_name
         finally:
             parse_slot.release()
+        heed_unread()
+        looked_at = {session_id for session_id, _path, _size in gate.marked}
+        _move_private_copies(conn, _lexical_path(shared_dir), gate, looked_at)
+        markers.save(complete=interrupted_pass is None)
         next_first = "codex" if interrupted_pass == "claudecode" else "claudecode"
         if (get_meta(conn, "sync_first_pass") or "claudecode") != next_first:
             set_meta(conn, "sync_first_pass", next_first)

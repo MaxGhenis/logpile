@@ -32,6 +32,7 @@ from .parsers import (
     _extract_text,
     _malformed_record_field,
     _normalize_codex_record,
+    claude_session_id,
     find_private_marker,
 )
 
@@ -250,6 +251,8 @@ class Gate:
         self._folders: dict[str, set[str]] = {}
         # The size at the last look, and whether the file has a privacy marker.
         self._unnamed: dict[str, tuple[int, bool]] = {}
+        # Those that have one: the session, the file and its size.
+        self.marked: set[tuple[str, str, int]] = set()
         if rules.in_use:
             for known in conn.execute(
                 "SELECT source_path, session_id, folder, size, marked "
@@ -266,6 +269,8 @@ class Gate:
             self._folders.setdefault(session_id, set()).add(folder)
         else:
             self._unnamed[path] = (size, bool(marked))
+            if marked:
+                self.marked.add((session_id, path, size))
 
     def _names(self, path: Path | None, row: Any) -> list[str]:
         """All that is known of a session: its files and its folders."""
@@ -409,6 +414,8 @@ class Gate:
         session_id = path.stem if row is None else row["session_id"]
         for folder in folders:
             marked = not folder and find_private_marker(path) is not None
+            if marked and row is None:  # Its name may not be the session's id.
+                session_id = claude_session_id(path, size)
             known = (str(path), session_id, _storable(folder), size, int(marked))
             self._note(*known)
             if self._conn is not None:

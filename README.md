@@ -647,6 +647,11 @@ Plus matching profile visibility at `/u/<username>`.
 2. **Rules** — per-user patterns matched by `project`, `source_path`, `first_user_message`, `model`, `machine`, or `username`. See below.
 3. **Default** — user's `default_session_visibility`, applied to any session without a manual setting or matching rule.
 
+Once private, a session stays private until you change that by hand. No sync makes it
+visible again, and neither does a changed or deleted rule or default. To release one
+session, run `logpile visibility <id> unlisted`. To let the rules and defaults decide
+about all sessions that they made private, run `logpile rules apply --include-private`.
+
 ### Visibility rules
 
 ```bash
@@ -700,6 +705,9 @@ stops if the setting is gone. Write `none` into it to sync without rules again.
 ```
 
 Or add `# logpile:private` (or `# agentus:private`, `# ccshare:private`) anywhere in the first user message of a session to mark it private at sync time.
+If a session has several files, a marker in any of them counts, and it still counts
+when that file is gone. After you have made such a session visible by hand, its marker
+counts again only when the file with it changes.
 
 ### Keys and passwords are masked
 

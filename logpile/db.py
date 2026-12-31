@@ -253,6 +253,17 @@ CREATE TABLE IF NOT EXISTS closed_transcripts (
     PRIMARY KEY (source_path, folder)
 );
 
+-- The privacy markers seen, with the state of the file that each was in. A
+-- session that isn't in the index yet comes in private.
+CREATE TABLE IF NOT EXISTS private_marks (
+    session_id TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (session_id, source_path)
+);
+
 -- Usage bucketed by UTC day of the underlying events. Sessions can span
 -- weeks, so date-bucketed rollups must come from here, not from attributing
 -- whole-session totals to first_timestamp.
@@ -1235,6 +1246,7 @@ def transition_session_visibility(
     manage_storage: bool = True,
     storage_transition=None,
     warning: str | None = None,
+    release_private: bool = False,
 ) -> VisibilityTransitionResult:
     """Apply one guarded, audited session-visibility transition.
 
@@ -1242,6 +1254,9 @@ def transition_session_visibility(
     through this function.  ``public`` is fail-closed unless a successful
     review is bound to the current source hash.  Automated defaults/rules may
     ask to fall back to local-only ``unlisted`` instead of aborting sync.
+
+    Only the owner makes a private session visible. Everything else leaves it as
+    it is, unless the owner asked for that with ``release_private``.
     """
     normalized = _normalize_visibility(visibility, SESSION_VISIBILITIES)
     normalized_source = (transition_source or "").strip().lower()
@@ -1275,6 +1290,9 @@ def transition_session_visibility(
         # never let a typo become publishable.
         current = "private"
         invalid_current = True
+    by_hand = normalized_source in ("manual", "review") or release_private
+    if current == "private" and normalized != "private" and not by_hand:
+        return VisibilityTransitionResult(0, session_id, current, current)
     review = None
     if normalized == "public":
         review = _successful_publication_review(conn, session_id, publication_review_id)
@@ -1543,6 +1561,91 @@ def delete_visibility_rule(
     return cur.rowcount, updated
 
 
+def settled_visibility(
+    conn: sqlite3.Connection,
+    session_id: str,
+    resolved: dict[str, str | int | None],
+) -> dict[str, str | int | None]:
+    """What a session's visibility is after a sync that resolved ``resolved``.
+
+    A sync undoes nothing that was set by hand and makes no private session
+    visible. Such a session keeps its reason too.
+    """
+
+    row = conn.execute(
+        "SELECT visibility, visibility_source, visibility_rule_id, visibility_reason "
+        "FROM sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        mark = conn.execute(
+            "SELECT reason FROM private_marks WHERE session_id = ? LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if mark is None:
+            return resolved
+        return {
+            "visibility": "private",
+            "visibility_source": "marker",
+            "visibility_rule_id": None,
+            "visibility_reason": mark["reason"],
+        }
+    source = (row["visibility_source"] or "").strip().lower() or "default"
+    if source != "manual" and row["visibility"] != "private":
+        return resolved
+    return {**dict(row), "visibility_source": source}
+
+
+def heed_marker(
+    conn: sqlite3.Connection,
+    session_id: str,
+    marker: str,
+    *,
+    source_path: str,
+    size: int,
+    mtime: float,
+) -> bool:
+    """Make a session private for a marker in one of its files.
+
+    Each state of the file counts once, as only the owner can have undone it
+    since. Only the index changes here, so that no failed move can lose the
+    marker: the end of a sync moves the copy. Returns whether the session was
+    changed.
+    """
+
+    seen = conn.execute(
+        "SELECT 1 FROM private_marks "
+        "WHERE session_id = ? AND source_path = ? AND size = ? AND mtime = ?",
+        (session_id, source_path, size, mtime),
+    ).fetchone()
+    if seen:
+        return False
+    reason = f"inline {marker}"
+    row = conn.execute(
+        "SELECT visibility, visibility_source FROM sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    changes = row is not None and not (
+        row["visibility"] == "private"
+        and row["visibility_source"] in ("manual", "marker")
+    )
+    if changes:
+        transition_session_visibility(
+            conn,
+            session_id,
+            "private",
+            shared_dir=None,
+            transition_source="marker",
+            reason=reason,
+            manage_storage=False,
+        )
+    conn.execute(
+        "INSERT OR REPLACE INTO private_marks VALUES (?, ?, ?, ?, ?)",
+        (session_id, source_path, size, mtime, reason),
+    )
+    return changes
+
+
 def _session_rule_context(data: dict) -> dict[str, str]:
     return {
         "project": data.get("project") or "",
@@ -1607,6 +1710,14 @@ def resolve_session_visibility(
     }
 
 
+def _private_by_marker(row) -> bool:
+    """Whether the owner said it of this one session, or an upgrade closed it."""
+    return row["visibility"] == "private" and row["visibility_source"] in (
+        "marker",
+        "migration",
+    )
+
+
 def recompute_session_visibility(
     conn: sqlite3.Connection,
     *,
@@ -1614,7 +1725,14 @@ def recompute_session_visibility(
     identifier: str | None = None,
     session_id_prefix: str | None = None,
     include_manual: bool = False,
+    include_private: bool = False,
 ) -> int:
+    """Apply the rules and defaults, and return how many sessions they set.
+
+    They leave a private session private, unless ``include_private`` says that
+    they may make it visible. What a marker made private is never theirs.
+    """
+
     clauses: list[str] = []
     params: list[str] = []
 
@@ -1642,9 +1760,11 @@ def recompute_session_visibility(
         params,
     ).fetchall()
 
-    updated = 0
+    updated = kept = 0
     for row in rows:
         if row["visibility_source"] == "manual" and not include_manual:
+            continue
+        if _private_by_marker(row):
             continue
 
         decision = resolve_session_visibility(
@@ -1663,10 +1783,19 @@ def recompute_session_visibility(
             reason=str(decision["visibility_reason"]),
             visibility_rule_id=decision["visibility_rule_id"],
             public_without_review="unlisted",
+            release_private=include_private,
         )
         if result.warning:
             warnings.warn(result.warning, RuntimeWarning, stacklevel=2)
         updated += result.count
+        kept += not result.count
+    if kept:
+        warnings.warn(
+            f"{kept} session(s) stay private. To let the rules make them visible, "
+            "run `logpile rules apply --include-private`.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     if rows:
         from .sync import reconcile_session_storage
@@ -1706,6 +1835,10 @@ def preview_session_visibility(conn: sqlite3.Connection, session_id_prefix: str)
         default_visibility=row["default_session_visibility"],
         session_data=dict(row),
     )
+    if _private_by_marker(row) or (
+        row["visibility"] == "private" and decision["visibility"] != "private"
+    ):
+        decision = row  # The rules leave it as it is.
     return {"session": row, "decision": decision}
 
 
@@ -2673,6 +2806,7 @@ def migrate_db(conn: sqlite3.Connection) -> None:
             transition_source="migration",
             reason="legacy schema lacked an explicit visibility value",
             manage_storage=False,
+            release_private=True,  # Private only by the new column's default.
         )
     _guarded_update(
         conn,
@@ -3038,6 +3172,7 @@ def upsert_session(conn, data: dict):
     }
     if payload.get("username"):
         payload["username"] = normalize_username(str(payload["username"]))
+    payload.update(settled_visibility(conn, payload["session_id"], payload))
     desired_visibility = _normalize_visibility(
         payload.get("visibility"), SESSION_VISIBILITIES
     )
@@ -3296,6 +3431,7 @@ def upsert_session(conn, data: dict):
             visibility_rule_id=desired_rule_id,
             public_without_review="unlisted",
             manage_storage=False,
+            release_private=existing_visibility is None,  # The guard it came in with.
         )
         if result.warning and desired_visibility == "public":
             warnings.warn(result.warning, RuntimeWarning, stacklevel=2)

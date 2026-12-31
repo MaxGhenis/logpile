@@ -262,7 +262,9 @@ def test_a_link_that_leads_to_a_closed_file_while_a_sync_runs_counts(world):
         link.symlink_to(world.home / "closed" / "x.jsonl")
 
     sync_and(world, leads_elsewhere, after=2)
-    assert set(world.opened) == {"two"} == world.rows()
+    # The other file may have been asked for its marker until the next list.
+    assert world.rows() == {"two"} and not world.holds("applesauce")
+    assert str(link) not in world.places
 
 
 @pytest.mark.parametrize("archive", ["sessions", "archived_sessions"])
@@ -517,6 +519,79 @@ def test_a_marker_in_a_copy_without_a_folder_still_holds(world, write):
     for _ in range(3):
         world.sync()
         assert world.rows() == set() and not world.holds("applesauce")
+
+
+def _archived(world, name, text, **options):
+    """A second file of a Codex session, among the finished ones."""
+    path = world.codex(name, text, folder="aside", **options)
+    archived = world.home / ".codex" / "archived_sessions" / path.name
+    archived.parent.mkdir(exist_ok=True)
+    return path.rename(archived)
+
+
+def test_a_closed_second_file_is_not_opened_for_its_marker(world):
+    world.use("def closed(paths):\n    return {p for p in paths if '/arch' in p}\n")
+    second = _archived(world, "one", "logpile:private")
+    world.codex("one", "applesauce")
+    with mock.patch.object(Gate, "learn_copies"):  # It came after the rules' answer.
+        for _ in range(2):
+            world.sync()
+            assert str(second) not in world.places
+
+
+def test_a_second_file_from_a_closed_folder_gives_no_marker(world):
+    world.use()
+    second = _archived(world, "one", "logpile:private", ran_in="/closed/a")
+    world.codex("one", "applesauce")
+    with mock.patch("logpile.sync.find_private_marker", return_value=None) as asked:
+        world.sync()
+    assert mock.call(second) not in asked.call_args_list
+    assert world.rows() == set()  # A session is open only if all its files are.
+
+
+def test_a_marker_in_a_second_file_without_a_folder_counts_in_the_index(world):
+    world.use()
+    world.codex("one", "applesauce")
+    world.sync()
+    _archived(world, "one", "logpile:private", ran_in=None)
+    for _ in range(2):
+        world.sync()
+        with contextlib.closing(sqlite3.connect(world.db)) as conn:
+            [(level,)] = conn.execute("SELECT visibility FROM sessions")
+        assert level == "private"
+
+
+@pytest.mark.parametrize("write", ["claude", "codex"])
+def test_a_marker_without_a_folder_counts_for_the_session_it_is_of(world, write):
+    if write == "claude":  # An agent's session goes by the id in the file.
+        one = world.claude("a", "applesauce")
+        two = world.claude("b", "logpile:private", ran_in=None)
+        for path in (one, two):
+            lines = [json.loads(line) for line in path.read_text().splitlines()]
+            world._write(path, [{**line, "agentId": "one"} for line in lines])
+        world.use()
+        world.sync()
+    else:  # It was in the index before there were rules.
+        path = world.codex("one", "applesauce", ran_in=None)
+        world.sync()
+        world.use()
+        with path.open("a") as handle:
+            handle.write(path.read_text().replace("applesauce", "logpile:private"))
+    for _ in range(2):
+        world.sync()
+        with contextlib.closing(sqlite3.connect(world.db)) as conn:
+            [(level,)] = conn.execute("SELECT visibility FROM sessions")
+        assert level == "private" and not list(world.shared.rglob("*.jsonl"))
+
+
+def test_unchanged_second_files_are_read_once(world):
+    world.use()
+    second = _archived(world, "one", "applesauce")
+    world.codex("one", "applesauce")
+    world.sync()
+    assert str(second) in world.places
+    world.sync()
+    assert world.places == []
 
 
 def test_public_sessions_get_their_look_too(world):
