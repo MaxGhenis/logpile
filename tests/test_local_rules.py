@@ -193,6 +193,34 @@ def test_with_one_copy_closed_no_copy_is_opened(world):
     assert world.sync() == {"two"} == world.rows()
 
 
+def test_a_closed_copy_that_comes_while_a_sync_runs_is_not_opened(world):
+    world.use()
+    late = world.claude("one", "cherrypie", folder="closed")
+    aside = late.rename(world.home / "aside")
+    world.claude("one", "applesauce", folder="a")
+    world.claude("two", "bananabread", folder="a")
+    ask = Gate.learn_copies
+
+    def then_one_comes(gate, paths, rows):
+        ask(gate, paths, rows)
+        if aside.exists():
+            aside.rename(late)
+
+    with mock.patch.object(Gate, "learn_copies", then_one_comes):
+        world.sync()
+    assert late.exists() and str(late) not in world.places
+    assert world.rows() == {"two"}
+    assert not world.holds("cherrypie") and not world.holds("closed/one")
+
+
+def test_an_ignored_copy_closes_nothing(world):
+    world.use()
+    (world.home / ".logpile-ignore").write_text("*/closed/*\n")
+    world.claude("one", "applesauce", folder="a")
+    world.claude("one", "applesauce", folder="closed")
+    assert world.sync() == {"one"} == world.rows()
+
+
 def test_a_closed_public_session_is_not_even_hashed(world):
     """A sync hashes public sessions to see whether they changed."""
     path = world.claude("one", "applesauce")

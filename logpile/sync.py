@@ -3381,6 +3381,16 @@ def _sync_sessions(
             claude_root = claude_projects_root(home)
             if claude_root.exists():
                 claude_paths = sorted(claude_root.rglob("*.jsonl"))
+                # A file may have come since the rules were asked.
+                gate.learn_copies(
+                    (
+                        path
+                        for path in claude_paths
+                        if not should_ignore(path, patterns)
+                        and not _is_claude_workflow_journal(path)
+                    ),
+                    existing,
+                )
                 alternatives = {}
                 canonical = _canonical_claude_copies(
                     [path for path in claude_paths if gate.may_count(path)],
