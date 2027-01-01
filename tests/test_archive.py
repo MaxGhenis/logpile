@@ -27,6 +27,7 @@ from hypothesis import strategies as st
 from logpile import agents, archive, archive_cli
 from logpile import archive_policy as policy
 from logpile.archive import ArchiveError, Catalog, IntegrityError, OneTimeKey
+from logpile.archive_gate import Keeper
 from logpile.backup import discover_raw_paths
 from logpile.db import init_db
 
@@ -38,6 +39,10 @@ if not all(shutil.which(tool) for tool in ("age", "age-keygen", "zstd")):
 CLASSIC = "age1" + "q" * 58  # Selects the key kind that every age version has.
 ARMOR = b"-----BEGIN AGE ENCRYPTED FILE-----\n"
 OLD_NS = time.time_ns() - 40 * 86_400 * 10**9 + 123_456_789
+
+
+# Nothing is closed or hidden on this machine.
+OPEN = mock.Mock(**{"kept.return_value": set()})
 
 
 class MemoryStore:
@@ -173,7 +178,8 @@ class World:
     def choose(self):
         conn = policy.open_index(self.db)
         try:
-            return policy.select(conn, policy.load_rules(self.policy))
+            rules = policy.load_rules(self.policy)
+            return policy.select(conn, rules, Keeper(self.db, self.home))
         finally:
             conn.close()
 
@@ -1111,7 +1117,7 @@ def test_a_marker_newer_than_the_last_sync_keeps_a_session_here(world, place):
             world.add(session_id="agent-a", path=agent, records=[marked])
     assert world.push().counts == {
         "uploaded": 1,
-        "left out after its text was checked (excluded)": 1,
+        "left out for a privacy marker": 1,
     }
 
 
@@ -2011,7 +2017,7 @@ def _live_through(root, steps, ending):
         return machines[-1]
 
     def push(new_trial):
-        chosen = policy.Selection(list(units), Counter(), rules, frozenset())
+        chosen = policy.Selection(list(units), Counter(), rules, frozenset(), OPEN)
         with mac.opened() as catalog:
             listing = archive.check_ready(store, catalog, "made-up")
             patience = archive.Patience(store)
@@ -2345,7 +2351,7 @@ def test_one_excluded_session_keeps_its_whole_family_home(parents, bad):
         patch.setattr(policy, "load_sessions", lambda conn: rows)
         patch.setattr(policy, "touched_paths", lambda conn, session_id: [])
         patch.setattr(policy, "used_tools", lambda conn, session_id: set())
-        chosen = policy.select(None, rules)
+        chosen = policy.select(None, rules, OPEN)
     assert {unit.main.session_id for unit in chosen.allowed} == expected
 
 

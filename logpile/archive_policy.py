@@ -48,12 +48,16 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Protocol
 
-from .parsers import _private_marker
+from .parsers import _PRIVATE_MARKERS, _private_marker
 
 ALLOW = "allow"
 EXCLUDED = "excluded"
 UNSURE = "unsure"
+KEPT = "kept"  # By this machine's own rules (archive_gate.py).
+MARKED = "marked"  # By a privacy marker in its text.
+_RANK = {ALLOW: 0, UNSURE: 1, MARKED: 2, KEPT: 3, EXCLUDED: 4}
 
 _SESSION_COLUMNS = (
     "session_id",
@@ -72,6 +76,7 @@ _SESSION_COLUMNS = (
     "file_hash",
     "file_size",
     "visibility",
+    "visibility_source",
 )
 _FOLDER_COLUMNS = ("workspace_root", "worktree_root", "repo_root")
 _TEXT_COLUMNS = (
@@ -120,7 +125,7 @@ _CONNECTED = re.compile(
 )
 _SCAN_LIMIT = 256 * 1024 * 1024
 # Raise this when the rules below change, so no older answer is used again.
-_RULES_VERSION = b"4"
+_RULES_VERSION = b"5"
 
 
 class PolicyError(RuntimeError):
@@ -364,12 +369,23 @@ class Unit:
         return [self.main, *self.children]
 
 
+class Asked(Protocol):
+    """Whoever asks this machine's own rules (archive_gate.Keeper)."""
+
+    def kept(self, conn, sessions: Iterable[IndexedSession]) -> set[str]: ...
+
+    def may_read(self, unit: Unit, members: list) -> bool: ...
+
+    def may_send(self, unit: Unit, members: list, hashes: dict[str, str]) -> bool: ...
+
+
 @dataclass
 class Selection:
     allowed: list[Unit]
     counts: Counter
     rules: Rules
     excluded_ids: frozenset[str]
+    keeper: Asked
 
 
 def open_index(db_path: Path) -> sqlite3.Connection:
@@ -564,9 +580,21 @@ def _all_records(name: str, text: bytes) -> bool:
         return False
 
 
-def _says_private(text: bytes) -> bool:
-    """Whether a record carries a privacy marker, as a sync would find it."""
+def worst(*verdicts: str) -> str:
+    """The one that weighs most."""
 
+    return max(verdicts, key=_RANK.__getitem__)
+
+
+def _says_private(name: str, text: bytes) -> bool:
+    """Whether a transcript carries a privacy marker, as a sync would find it.
+
+    Any other file, such as a tool's long answer, is text without records, so
+    there the marker counts wherever it stands.
+    """
+
+    if not name.endswith(".jsonl"):
+        return any(marker.encode() in text for marker in _PRIVATE_MARKERS)
     if b"private" not in text and b"\\u00" not in text:
         return False
     for line in text.split(b"\n"):
@@ -601,8 +629,8 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
         return EXCLUDED
     if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
         return EXCLUDED
-    if name.endswith(".jsonl") and _says_private(text):
-        return EXCLUDED
+    if _says_private(name, text):
+        return MARKED
     folders, certain = _named_folders(text)
     # Every transcript names its folder; a workflow's journal of results doesn't.
     transcript = name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
@@ -665,10 +693,7 @@ def main_transcript(source_path: str) -> str:
     return f"{head}.jsonl" if marker else source_path
 
 
-_RANK = {ALLOW: 0, UNSURE: 1, EXCLUDED: 2}
-
-
-def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
+def select(conn: sqlite3.Connection, rules: Rules, keeper: Asked) -> Selection:
     """Choose the sessions that may go up; count the rest by reason."""
 
     sessions = load_sessions(conn)
@@ -716,6 +741,12 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
                 for name in tools
             ):
                 worsen(session, UNSURE)  # It may have read a connected account.
+    # Last, as this machine's rules take a while for many sessions.
+    left = [s for s in sessions if verdicts[family_of[s.session_id]] == ALLOW]
+    kept = keeper.kept(conn, left)
+    for session in left:
+        if session.session_id in kept:
+            worsen(session, KEPT)
 
     counts: Counter = Counter()
     units: dict[str, Unit] = {}
@@ -745,4 +776,5 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
             if session[name]
             for match in _UUID.findall(str(session[name]).lower().encode())
         ),
+        keeper=keeper,
     )

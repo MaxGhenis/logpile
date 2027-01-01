@@ -16,7 +16,8 @@ Every connection that shows sessions calls ``hide``. It puts filtered views in
 front of ``sessions`` and ``session_catalog``, for that connection only. A copy
 of the database takes the list along. Readable uploads and searches in the cloud
 don't run while there is a list, since their files and rows can't all be traced
-to a session. This is a filter for Logpile's own commands and pages: whoever
+to a session. ``logpile archive`` keeps hidden sessions on this machine
+(archive_gate.py). This is a filter for Logpile's own commands and pages: whoever
 opens the database file or the shared copies directly goes around it.
 """
 

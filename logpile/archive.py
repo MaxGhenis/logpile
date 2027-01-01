@@ -54,7 +54,16 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Protocol
 
-from .archive_policy import ALLOW, EXCLUDED, Selection, Unit, scan
+from .archive_policy import (
+    ALLOW,
+    EXCLUDED,
+    MARKED,
+    PolicyError,
+    Selection,
+    Unit,
+    scan,
+    worst,
+)
 
 PREFIX = "archive/v1/"
 SESSION_PREFIX = f"{PREFIX}sessions/"
@@ -1135,7 +1144,7 @@ def scan_members(
         hashes[member.name] = reader.digest.hexdigest()
         if found == EXCLUDED:
             return EXCLUDED, hashes
-        verdict = found if found != ALLOW else verdict
+        verdict = worst(verdict, found)
     return verdict, hashes
 
 
@@ -1286,6 +1295,8 @@ def upload_session(
     members = session_members(unit)
     if max(m.mtime_ns for m in members) > settled_ns:
         return "not settled"
+    if not selection.keeper.may_read(unit, members):
+        return KEPT_HERE
     hashes = hash_members(members)
     main = Path(str(unit.main["source_path"]))
     _check_copies(unit, members, hashes)
@@ -1297,10 +1308,18 @@ def upload_session(
     if _still_there(store, catalog, same, listing, patience):
         return "already archived"
     verdict, scanned = scan_members(selection, members)
+    if verdict == MARKED:
+        by_hand = any(s["visibility_source"] == "manual" for s in unit.members)
+        return RELEASED if by_hand else "left out for a privacy marker"
     if verdict != ALLOW:
         return f"left out after its text was checked ({verdict})"
     if scanned != hashes:
         raise SourceChanged("A session file is still changing.")
+    try:
+        if not selection.keeper.may_send(unit, members, hashes):
+            return KEPT_HERE
+    except OSError:
+        raise SourceChanged("A session file is still changing.") from None
 
     meta = {
         "format": FORMAT,
@@ -1341,6 +1360,8 @@ def upload_session(
     return UPLOADED
 
 
+KEPT_HERE = "left out by this machine's own rules"
+RELEASED = "left out for a privacy marker, though its owner made it visible"
 TIRED = "three uploads in a row failed"
 
 
@@ -1449,8 +1470,12 @@ def choose_trial(
             members = session_members(unit)
             if max(m.mtime_ns for m in members) > settled_ns:
                 continue
+            if not selection.keeper.may_read(unit, members):
+                continue
             verdict, hashes = scan_members(selection, members)
             if verdict != ALLOW:
+                continue
+            if not selection.keeper.may_send(unit, members, hashes):
                 continue
             _check_copies(unit, members, hashes)
         except (SourceChanged, OSError):
@@ -1512,7 +1537,7 @@ def push(
             )
         except SourceChanged:
             outcome = UNREAD
-        except (IntegrityError, Silence, sqlite3.Error):
+        except (IntegrityError, Silence, PolicyError, sqlite3.Error):
             raise
         except Exception:
             outcome = "failed"
