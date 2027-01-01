@@ -54,7 +54,16 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Protocol
 
-from .archive_policy import ALLOW, EXCLUDED, Selection, Unit, scan
+from .archive_policy import (
+    ALLOW,
+    MARKED,
+    PolicyError,
+    Selection,
+    Unit,
+    is_transcript,
+    scan,
+    worst,
+)
 
 PREFIX = "archive/v1/"
 SESSION_PREFIX = f"{PREFIX}sessions/"
@@ -1122,10 +1131,14 @@ def hash_members(members: list[Member]) -> dict[str, str]:
 
 def scan_members(
     selection: Selection, members: list[Member]
-) -> tuple[str, dict[str, str]]:
-    """Judge the session by its own text, before anything is sent; hash it too."""
+) -> tuple[str, dict[str, str], list[Member]]:
+    """Judge the session by its own text, before anything is sent; hash it too.
 
-    verdict, hashes = ALLOW, {}
+    Returns also the files with a privacy marker. So each file is read, even if
+    an earlier one keeps the session here.
+    """
+
+    verdict, hashes, marked = ALLOW, {}, []
     for member in members:
         with _open_source(member) as handle:
             reader = _HashingReader(handle)
@@ -1133,10 +1146,19 @@ def scan_members(
             while reader.read(_CHUNK):
                 pass
         hashes[member.name] = reader.digest.hexdigest()
-        if found == EXCLUDED:
-            return EXCLUDED, hashes
-        verdict = found if found != ALLOW else verdict
-    return verdict, hashes
+        if found == MARKED:
+            marked.append(member)
+        verdict = worst(verdict, found)
+    return verdict, hashes, marked
+
+
+def _asked(question: Callable[..., bool], *about) -> bool:
+    """Ask this machine's rules about a session's files as they are now."""
+
+    try:
+        return question(*about)
+    except OSError:
+        raise SourceChanged("A session changed after it was chosen.") from None
 
 
 def _came(store: Store, name: str) -> tuple[str, int]:
@@ -1286,6 +1308,8 @@ def upload_session(
     members = session_members(unit)
     if max(m.mtime_ns for m in members) > settled_ns:
         return "not settled"
+    if not _asked(selection.keeper.may_read, unit, members):
+        return KEPT_HERE
     hashes = hash_members(members)
     main = Path(str(unit.main["source_path"]))
     _check_copies(unit, members, hashes)
@@ -1296,11 +1320,16 @@ def upload_session(
     same = [version for version in known if _covers(version, files)]
     if _still_there(store, catalog, same, listing, patience):
         return "already archived"
-    verdict, scanned = scan_members(selection, members)
+    verdict, scanned, marked = scan_members(selection, members)
+    if verdict == MARKED:
+        by_hand = any(_released(unit, member) for member in marked)
+        return RELEASED if by_hand else "left out for a privacy marker"
     if verdict != ALLOW:
         return f"left out after its text was checked ({verdict})"
     if scanned != hashes:
         raise SourceChanged("A session file is still changing.")
+    if not _asked(selection.keeper.may_send, unit, members, hashes):
+        return KEPT_HERE
 
     meta = {
         "format": FORMAT,
@@ -1341,6 +1370,21 @@ def upload_session(
     return UPLOADED
 
 
+def _released(unit: Unit, member: Member) -> bool:
+    """Whether its owner made the session that this file belongs to visible.
+
+    Nobody did that for a transcript that the index doesn't know. Any other file
+    is a part of the main session.
+    """
+
+    owner = unit.session_of(member.path, member.from_copy)
+    if owner is None and not is_transcript(member.name):
+        owner = unit.main
+    return owner is not None and owner["visibility_source"] == "manual"
+
+
+KEPT_HERE = "left out by this machine's own rules"
+RELEASED = "left out for a privacy marker, though its owner made it visible"
 TIRED = "three uploads in a row failed"
 
 
@@ -1449,8 +1493,12 @@ def choose_trial(
             members = session_members(unit)
             if max(m.mtime_ns for m in members) > settled_ns:
                 continue
-            verdict, hashes = scan_members(selection, members)
+            if not selection.keeper.may_read(unit, members):
+                continue
+            verdict, hashes, _ = scan_members(selection, members)
             if verdict != ALLOW:
+                continue
+            if not selection.keeper.may_send(unit, members, hashes):
                 continue
             _check_copies(unit, members, hashes)
         except (SourceChanged, OSError):
@@ -1512,7 +1560,7 @@ def push(
             )
         except SourceChanged:
             outcome = UNREAD
-        except (IntegrityError, Silence, sqlite3.Error):
+        except (IntegrityError, Silence, PolicyError, sqlite3.Error):
             raise
         except Exception:
             outcome = "failed"

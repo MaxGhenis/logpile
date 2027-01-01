@@ -48,12 +48,16 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Protocol
 
 from .parsers import _PRIVATE_MARKERS, _malformed_record_field, _private_marker
 
 ALLOW = "allow"
 EXCLUDED = "excluded"
 UNSURE = "unsure"
+KEPT = "kept"  # By this machine's own rules (archive_gate.py).
+MARKED = "marked"  # By a privacy marker in its text, whatever else it holds.
+_RANK = {ALLOW: 0, UNSURE: 1, KEPT: 2, EXCLUDED: 3, MARKED: 4}
 
 _SESSION_COLUMNS = (
     "session_id",
@@ -72,6 +76,8 @@ _SESSION_COLUMNS = (
     "file_hash",
     "file_size",
     "visibility",
+    "visibility_source",
+    "reviewed_artifact_path",
 )
 _FOLDER_COLUMNS = ("workspace_root", "worktree_root", "repo_root")
 _TEXT_COLUMNS = (
@@ -120,7 +126,7 @@ _CONNECTED = re.compile(
 )
 _SCAN_LIMIT = 256 * 1024 * 1024
 # Raise this when the rules below change, so no older answer is used again.
-_RULES_VERSION = b"4"
+_RULES_VERSION = b"5"
 
 
 class PolicyError(RuntimeError):
@@ -363,6 +369,22 @@ class Unit:
     def members(self) -> list[IndexedSession]:
         return [self.main, *self.children]
 
+    def session_of(self, path: Path, from_copy: bool) -> IndexedSession | None:
+        """Whose transcript, or stored copy, this is. The index may not know it."""
+
+        column = "shared_path" if from_copy else "source_path"
+        return next((s for s in self.members if s[column] == str(path)), None)
+
+
+class Asked(Protocol):
+    """Whoever asks this machine's own rules (archive_gate.Keeper)."""
+
+    def kept(self, conn, sessions: Iterable[IndexedSession]) -> set[str]: ...
+
+    def may_read(self, unit: Unit, members: list) -> bool: ...
+
+    def may_send(self, unit: Unit, members: list, hashes: dict[str, str]) -> bool: ...
+
 
 @dataclass
 class Selection:
@@ -370,6 +392,7 @@ class Selection:
     counts: Counter
     rules: Rules
     excluded_ids: frozenset[str]
+    keeper: Asked
 
 
 def open_index(db_path: Path) -> sqlite3.Connection:
@@ -381,15 +404,17 @@ def open_index(db_path: Path) -> sqlite3.Connection:
     caller compares ``index_stamp`` before and after to rule out a writer.
     """
 
+    db_path = db_path.resolve()  # SQLite writes beside the real file.
     wal = Path(f"{db_path}-wal")
     suffix = "?mode=ro" if wal.exists() else "?mode=ro&immutable=1"
-    conn = sqlite3.connect(db_path.resolve().as_uri() + suffix, uri=True)
+    conn = sqlite3.connect(db_path.as_uri() + suffix, uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("BEGIN")  # Every later read sees the index as it is now.
     return conn
 
 
 def index_stamp(db_path: Path) -> tuple:
+    db_path = db_path.resolve()
     stat = db_path.stat()
     return (
         stat.st_ino,
@@ -564,13 +589,28 @@ def _all_records(name: str, text: bytes) -> bool:
         return False
 
 
-def _says_private(text: bytes) -> bool:
-    """Whether a record carries a privacy marker, as a sync would find it.
+def is_transcript(name: str) -> bool:
+    """Every transcript names its folder; a workflow's journal of results doesn't."""
 
-    A sync passes over a record of an unknown shape. Here the marker counts
-    wherever it stands in one.
+    return name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
+
+
+def worst(*verdicts: str) -> str:
+    """The one that weighs most."""
+
+    return max(verdicts, key=_RANK.__getitem__)
+
+
+def _says_private(name: str, text: bytes) -> bool:
+    """Whether a transcript carries a privacy marker, as a sync would find it.
+
+    Any other file, such as a tool's long answer or a workflow's results, holds
+    no messages, so there the marker counts wherever it stands. So it does in a
+    record of an unknown shape, which a sync passes over.
     """
 
+    if not is_transcript(name):
+        return any(marker.encode() in text for marker in _PRIVATE_MARKERS)
     if b"private" not in text and b"\\u00" not in text:
         return False
     for line in text.split(b"\n"):
@@ -602,6 +642,8 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     text = _read_whole(handle)
     if text is None:
         return UNSURE
+    if _says_private(name, text):
+        return MARKED
     exact, words, doubts, home_paths = _text_patterns(rules)
     plain = _ESCAPED.sub(
         lambda run: json.loads(f'"{run[0]}"'), text.decode("utf-8", "replace")
@@ -611,11 +653,8 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
         return EXCLUDED
     if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
         return EXCLUDED
-    if name.endswith(".jsonl") and _says_private(text):
-        return EXCLUDED
     folders, certain = _named_folders(text)
-    # Every transcript names its folder; a workflow's journal of results doesn't.
-    transcript = name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
+    transcript = is_transcript(name)
     certain = (
         certain
         and (any(_CWD.findall(text)) or not transcript)
@@ -638,7 +677,7 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     return ALLOW if certain else UNSURE
 
 
-def _families(sessions: list[IndexedSession]) -> dict[str, str]:
+def families(sessions: list[IndexedSession]) -> dict[str, str]:
     """Map each session to its family: parents, children and shared folders."""
 
     root: dict[str, str] = {}
@@ -675,10 +714,7 @@ def main_transcript(source_path: str) -> str:
     return f"{head}.jsonl" if marker else source_path
 
 
-_RANK = {ALLOW: 0, UNSURE: 1, EXCLUDED: 2}
-
-
-def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
+def select(conn: sqlite3.Connection, rules: Rules, keeper: Asked) -> Selection:
     """Choose the sessions that may go up; count the rest by reason."""
 
     sessions = load_sessions(conn)
@@ -689,7 +725,7 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
         rules,
         foreign=tuple(sorted(r for r in known_roots if not rules.allows_repo(r))),
     )
-    family_of = _families(sessions)
+    family_of = families(sessions)
     threads = {str(s["thread_id"]) for s in sessions if s["thread_id"]}
     present = {s.session_id for s in sessions}
     paths = Counter(str(s["source_path"]) for s in sessions)
@@ -726,6 +762,12 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
                 for name in tools
             ):
                 worsen(session, UNSURE)  # It may have read a connected account.
+    # Last, as this machine's rules take a while for many sessions.
+    left = [s for s in sessions if verdicts[family_of[s.session_id]] == ALLOW]
+    kept = keeper.kept(conn, left)
+    for session in left:
+        if session.session_id in kept:
+            worsen(session, KEPT)
 
     counts: Counter = Counter()
     units: dict[str, Unit] = {}
@@ -755,4 +797,5 @@ def select(conn: sqlite3.Connection, rules: Rules) -> Selection:
             if session[name]
             for match in _UUID.findall(str(session[name]).lower().encode())
         ),
+        keeper=keeper,
     )

@@ -459,11 +459,14 @@ Each file has one entry per line. Excluded lines take the forms
 pinned as `FILE@SHA256`. A missing, empty or unreadable list stops the run. A
 session is also left out when it, a parent or a subagent used a folder that is
 not allowed, or when its text names an excluded folder or session, any path in
-the home folder that is not allowed, or an unsure word. A privacy marker in one
-of its files keeps it here too, even if you made the session visible again.
-Sessions that hold pictures or binary files, or that used an MCP server or
-another connected account, are left out too, because their content cannot be
-judged by its text.
+the home folder that is not allowed, or an unsure word. Sessions that hold
+pictures or binary files, or that used an MCP server or another connected
+account, are left out too, because their content cannot be judged by its text.
+A session goes up with its whole folder, and one file is enough to keep it here:
+one that carries a privacy marker, or that the local rules or the list of hidden
+sessions close (both are described below, and asked again right before each
+session is read and sent). If you made a session with a marker visible again, it
+stays here as well, and `push` counts these sessions by themselves.
 A session goes up only if every value these rules need was read whole; one that
 is cut, missing or can't be parsed keeps the session here.
 What such a session says in plain words without a name, path or tool on these
@@ -698,7 +701,9 @@ stops if the setting is gone. Write `none` into it to sync without rules again.
   worktree the rule file must know the worktree's own path.
 - If one of a session's several files names no folder, another one may count for it.
 - What is in the index already stays there, and stays searchable.
-- `logpile may-move` asks the rules too. `logpile show`, `logpile search --raw`,
+- `logpile may-move`, `logpile archive plan` and `logpile archive push` ask the
+  rules too, and a push asks about every file in a session's folder.
+  `logpile show`, `logpile search --raw`,
   `logpile publish`, `logpile reclone-shared` and the web page don't. A cloud sync
   and `logpile backup plan` and `push`, a dry run too, would read every file, so
   they don't run where there are rules, nor in a Claude Code, Codex or Gemini
@@ -749,7 +754,8 @@ and move it over the old one, so that nobody reads half of it.
 - `db-backup` puts the list beside the copy, which still holds everything.
 - `backup plan`, `backup push` and searches in the cloud don't run while there is
   a list: not all of their files and rows can be traced to a session.
-- The encrypted archive (`logpile archive`) doesn't read this list: it has its own.
+- The encrypted archive (`logpile archive`) leaves out these sessions, each one that
+  has a file with such a name in its folder, and all that its own lists exclude.
 - Nothing is deleted. A sync leaves these sessions as they are: it opens neither
   their transcripts nor their stored copies, and takes no new ones below them. It
   may read a new transcript that names a hidden parent only inside. If the list

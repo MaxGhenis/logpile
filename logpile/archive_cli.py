@@ -16,6 +16,7 @@ from pathlib import Path
 import click
 
 from .agents import agent_session
+from .archive_gate import Keeper
 from .archive_policy import (
     PolicyError,
     index_stamp,
@@ -143,7 +144,7 @@ def _choose(policy: Path, db: Path):
     before = index_stamp(db)
     conn = open_index(db)
     try:
-        chosen = select(conn, rules)
+        chosen = select(conn, rules, Keeper(db, Path.home()))
     finally:
         conn.close()
     if index_stamp(db) != before:
@@ -152,8 +153,12 @@ def _choose(policy: Path, db: Path):
 
 
 def _show(counts: Counter) -> None:
-    for name in ("allow", "excluded", "unsure"):
-        label = {"allow": "may go up", "excluded": "excluded", "unsure": "unsure"}[name]
+    for name, label in (
+        ("allow", "may go up"),
+        ("excluded", "excluded"),
+        ("kept", "kept here by this machine's own rules"),
+        ("unsure", "unsure"),
+    ):
         click.echo(
             f"{label}: {counts[f'{name}_sessions']} sessions, "
             f"{counts[f'{name}_bytes'] / 1e9:.1f} GB before compression"

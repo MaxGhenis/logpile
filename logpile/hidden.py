@@ -16,7 +16,8 @@ Every connection that shows sessions calls ``hide``. It puts filtered views in
 front of ``sessions`` and ``session_catalog``, for that connection only. A copy
 of the database takes the list along. Readable uploads and searches in the cloud
 don't run while there is a list, since their files and rows can't all be traced
-to a session. This is a filter for Logpile's own commands and pages: whoever
+to a session. ``logpile archive`` keeps hidden sessions on this machine
+(archive_gate.py). This is a filter for Logpile's own commands and pages: whoever
 opens the database file or the shared copies directly goes around it.
 """
 
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -80,7 +82,13 @@ def _list_paths(db_path: Path | str) -> list[str]:
 
 
 def read_list(db_path: Path | str) -> frozenset[str]:
-    hashes: set[str] = set()
+    return frozenset().union(*read_lists(db_path).values())
+
+
+def read_lists(db_path: Path | str) -> dict[str, frozenset[str]]:
+    """What each list holds, by the path it was read from."""
+
+    lists: dict[str, frozenset[str]] = {}
     for path in _list_paths(db_path):
         if not os.path.lexists(path):
             continue
@@ -93,14 +101,14 @@ def read_list(db_path: Path | str) -> frozenset[str]:
         else:
             matches = [_LINE.fullmatch(x) for x in lines if x and x[0] != "#"]
             if matches and all(matches):
-                hashes.update(match[1] for match in matches)
+                lists[path] = frozenset(match[1] for match in matches)
                 continue
             problem = "has a line that is no SHA-256" if matches else "is empty"
         raise HiddenListError(
             f"Nothing is shown, because the list of hidden sessions {problem}: "
             f"{path}. Repair the list, or remove it if nothing is to be hidden."
         )
-    return frozenset(hashes)
+    return lists
 
 
 def matcher(hashes: frozenset[str]):
@@ -138,11 +146,19 @@ def matcher(hashes: frozenset[str]):
     return is_hidden
 
 
-def hidden_sessions(conn: sqlite3.Connection, listed) -> set[str]:
-    """Use hide's ancestry test without installing read-only views on a writer."""
+def hidden_sessions(conn: sqlite3.Connection, listed, among=None) -> set[str]:
+    """Use hide's ancestry test without installing read-only views on a writer.
+
+    ``among`` are the only sessions to ask about, by id.
+    """
     conn.create_function("logpile_hidden", 6, listed, deterministic=True)
     sql = f"SELECT session_id, thread_id FROM main.sessions own WHERE NOT ({SHOWN})"
-    return {name for names in conn.execute(sql) for name in names if name}
+    if among is None:
+        rows = conn.execute(sql)
+    else:
+        sql += " AND own.session_id IN (SELECT value FROM json_each(?))"
+        rows = conn.execute(sql, (json.dumps(list(among)),))
+    return {name for names in rows for name in names if name}
 
 
 def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:
