@@ -6,8 +6,10 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from click.testing import CliRunner
 
 from logpile import db, sync
+from logpile.cli import cli
 from logpile.sync import sync_sessions
 
 pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
@@ -135,6 +137,28 @@ def test_a_private_rule_holds_until_the_owner_releases_it(sessions, kind):
     assert sessions.row()["visibility"] == "private"
     sessions.apply_rules(include_private=True)
     assert why(sessions.row())[:2] == ("unlisted", "default")
+
+
+def test_rules_apply_says_how_many_sessions_are_private(sessions):
+    def apply(*options) -> str:
+        files = ["--db", str(sessions.db), "--shared", str(sessions.shared)]
+        result = CliRunner().invoke(cli, ["rules", "apply", *files, *options])
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    sessions.default("private")
+    sessions.rule("ruled")
+    for name in ("ruled-1", "ruled-2", "other-1", "other-2"):
+        sessions.write("codex", "sessions", "hello", name=name)
+    sessions.sync()
+    assert "Recomputed 4 session(s). Private now: 4." in apply()
+
+    # The rule still asks for two of them. The other two stay private as well.
+    sessions.default("unlisted")
+    with pytest.warns(RuntimeWarning, match="make 2 private session"):
+        assert "Recomputed 2 session(s). Private now: 4." in apply()
+    assert "Private now: 1." in apply("--session", "ruled-1")
+    assert "Private now: 2." in apply("--include-private", "--user", "alice")
 
 
 def test_no_other_rule_default_or_user_makes_it_visible(sessions):

@@ -1791,7 +1791,8 @@ def recompute_session_visibility(
         kept += not result.count
     if kept:
         warnings.warn(
-            f"{kept} session(s) stay private. To let the rules make them visible, "
+            f"The rules and defaults would make {kept} private session(s) visible, "
+            "but those stay private. To release them, "
             "run `logpile rules apply --include-private`.",
             RuntimeWarning,
             stacklevel=2,

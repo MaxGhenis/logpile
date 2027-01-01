@@ -1618,7 +1618,12 @@ def rules_apply(
             include_manual=include_manual,
             include_private=include_private,
         )
-        click.echo(f"Recomputed {updated} session(s).")
+        [(private,)] = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE visibility = 'private' "
+            "AND username = COALESCE(?, username) AND session_id LIKE ?",
+            (user["username"] if user else None, f"{session_id_prefix or ''}%"),
+        ).fetchall()
+        click.echo(f"Recomputed {updated} session(s). Private now: {private}.")
 
 
 @rules_group.command("test")
