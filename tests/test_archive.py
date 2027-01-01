@@ -27,6 +27,7 @@ from hypothesis import strategies as st
 from logpile import agents, archive, archive_cli
 from logpile import archive_policy as policy
 from logpile.archive import ArchiveError, Catalog, IntegrityError, OneTimeKey
+from logpile.backup import discover_raw_paths
 from logpile.db import init_db
 
 if not all(shutil.which(tool) for tool in ("age", "age-keygen", "zstd")):
@@ -1051,6 +1052,80 @@ def test_a_stale_copy_never_stands_in_for_the_original(world, tmp_path):
     for _ in range(2):
         assert world.push().counts == {archive.UNREAD: 1}
         os.utime(copy, ns=(OLD_NS + 5, OLD_NS + 5))
+
+
+def test_an_upload_takes_only_the_copies_that_the_index_names(world, monkeypatch):
+    shared = world.home / "logpile" / "shared" / "someone" / "claudecode"
+    folder = shared / "open-repo"
+    folder.mkdir(parents=True)
+    _, here = world.add(side=world.side)
+    lone, gone = world.add(shared_path=str(folder / "in-the-index.jsonl"))
+    copy = gone.rename(folder / "in-the-index.jsonl")
+    # Copies that a stopped or failed change left behind, whatever their names.
+    for left in (
+        folder / here.name,
+        folder / gone.name,
+        shared / "other-repo" / copy.name,
+        folder / "agent-a.jsonl",
+    ):
+        left.parent.mkdir(exist_ok=True)
+        left.write_bytes(here.read_bytes() + b'{"text": "left behind"}\n')
+        os.utime(left, ns=(OLD_NS, OLD_NS))
+
+    opened, real = set(), os.open
+
+    def spy(path, *args, **kwargs):
+        opened.add(Path(os.fspath(path)))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    assert world.push().counts == {"uploaded": 2}
+    assert {path for path in opened if path.is_relative_to(shared)} == {copy}
+    [version] = world.catalog.find(lone)
+    assert [file["sha256"] for file in version.facts["files"]] == [
+        hashlib.sha256(copy.read_bytes()).hexdigest()
+    ]
+    found = discover_raw_paths(
+        world.home, db_path=world.db, shared_dir=shared.parents[1]
+    )
+    assert {path for path in found if path.is_relative_to(shared)} == {copy}
+
+
+@pytest.mark.parametrize("place", ["main", "agent in the index", "agent"])
+def test_a_marker_newer_than_the_last_sync_keeps_a_session_here(world, place):
+    def record(text):
+        message = {"role": "user", "content": text}
+        return {"type": "user", "cwd": str(world.repo), "message": message}
+
+    plain = [record("logpile, private")]
+    other, _ = world.add(records=plain)
+    marked, path = world.add(records=plain)
+    if place != "main":
+        path = path.with_suffix("") / "subagents" / "agent-a.jsonl"
+        if place == "agent":
+            path.parent.mkdir(parents=True)
+        else:
+            world.add(session_id="agent-a", path=path, records=plain)
+    # The index knows nothing of this line.
+    with path.open("a") as transcript:
+        transcript.write(json.dumps(record("# logpile:private")) + "\n")
+    os.utime(path, ns=(OLD_NS, OLD_NS))
+    assert world.push().counts == {
+        "uploaded": 1,
+        "left out after its text was checked (excluded)": 1,
+    }
+    assert world.catalog.find(other) and not world.catalog.find(marked)
+
+
+@pytest.mark.parametrize("field", ["message", "payload"])
+def test_a_record_of_an_unknown_shape_is_judged_by_its_text(world, field):
+    for text in ("private files", ["private"], "logpile, private"):
+        world.add(records=[{"cwd": str(world.repo), field: text}])
+    world.add(records=[{"cwd": str(world.repo), field: ["# logpile:private"]}])
+    assert world.push().counts == {
+        "uploaded": 3,
+        "left out after its text was checked (excluded)": 1,
+    }
 
 
 def test_a_damaged_local_catalog_stops_everything(tmp_path):

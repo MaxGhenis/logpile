@@ -273,6 +273,15 @@ CREATE TABLE IF NOT EXISTS other_texts (
     kept TEXT NOT NULL
 );
 
+-- Stored copies that gave way to another one, which is ``kept``. Each is noted
+-- with the change that replaces it and cleared after that. What is still there
+-- when the next sync begins is cleared then.
+CREATE TABLE IF NOT EXISTS replaced_copies (
+    path TEXT PRIMARY KEY,
+    kept TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_replaced_copies_kept ON replaced_copies(kept);
+
 -- Usage bucketed by UTC day of the underlying events. Sessions can span
 -- weeks, so date-bucketed rollups must come from here, not from attributing
 -- whole-session totals to first_timestamp.
@@ -1341,7 +1350,7 @@ def transition_session_visibility(
             from .sync import prepare_private_session_storage
 
             transition = prepare_private_session_storage(
-                row, shared_dir=Path(shared_dir)
+                row, shared_dir=Path(shared_dir), as_stored=True
             )
         elif current == "private":
             from .sync import prepare_shared_session_storage
@@ -3054,6 +3063,15 @@ def defer_storage_transitions(
     """
     if not transitions:
         return
+    for transition in transitions:
+        for path in transition.retire:
+            old, new = str(path), str(transition.archive_path)
+            conn.execute(
+                "UPDATE replaced_copies SET kept = ? WHERE kept = ?", (new, old)
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO replaced_copies VALUES (?, ?)", (old, new)
+            )
     defer = getattr(conn, "defer_storage_transition", None)
     if defer is not None:
         for transition in transitions:

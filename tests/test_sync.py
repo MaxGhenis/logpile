@@ -444,7 +444,7 @@ class SyncTests(unittest.TestCase):
                 with _sync_module.sync_lock(db) as acquired:
                     self.assertTrue(acquired)
                 path = first.execute("SELECT shared_path FROM sessions").fetchone()[0]
-                self.assertEqual(Path(path).read_bytes(), original + b"\n")
+                self.assertEqual(Path(path).read_bytes(), original)
 
     def test_visibility_and_reconciliation_keep_displaced_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -621,13 +621,18 @@ class SyncTests(unittest.TestCase):
                 ),
                 get_db(db) as conn,
             ):
-                with self.assertRaisesRegex(
-                    _sync_module.StorageSafetyError, "free-space"
-                ):
-                    _sync_module.reconcile_session_storage(conn, shared_dir=shared)
+                # What is stored is where it belongs, so this copies nothing.
+                _sync_module.reconcile_session_storage(conn, shared_dir=shared)
                 for path in (source, unchanged):
                     set_session_visibility(
                         conn, path.stem, "private", shared_dir=shared
+                    )
+                conn.commit()
+                with self.assertRaisesRegex(
+                    _sync_module.StorageSafetyError, "free-space"
+                ):
+                    set_session_visibility(
+                        conn, source.stem, "unlisted", shared_dir=shared
                     )
                 rows = conn.execute(
                     "SELECT session_id, visibility, shared_path FROM sessions"
