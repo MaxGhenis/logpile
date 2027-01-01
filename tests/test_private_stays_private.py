@@ -265,6 +265,38 @@ def test_an_old_index_keeps_its_private_sessions_private(sessions):
 
 
 @pytest.mark.parametrize("kind", KINDS)
+def test_a_move_takes_what_the_index_describes(sessions, kind):
+    folder, _ = folders(kind)
+    sessions.write(kind, folder, "hello")
+    sessions.sync()
+    stored = sessions.row()
+    text = Path(stored["shared_path"]).read_bytes()
+
+    def same(row) -> None:
+        kept = ("file_size", "file_hash")
+        assert [row[key] for key in kept] == [stored[key] for key in kept]
+        assert Path(row["shared_path"]).read_bytes() == text
+        assert row["source_path"] == stored["source_path"]
+
+    # The file goes on. Only the next sync takes its new line.
+    path = sessions.write(kind, folder, "hello", "more")
+    for level in ("private", "unlisted"):
+        sessions.by_hand(level)
+        same(sessions.row())
+    rule = sessions.rule("one.jsonl")
+    sessions.apply_rules(include_manual=True)
+    same(sessions.row())
+    sessions.delete_rule(rule)
+    sessions.apply_rules(include_private=True)
+    same(sessions.row())
+
+    sessions.sync()
+    row = sessions.row()
+    assert row["file_size"] == path.stat().st_size
+    assert Path(row["shared_path"]).read_bytes() == path.read_bytes()
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_a_marker_holds_until_the_owner_decides(sessions, kind):
     folder, _ = folders(kind)
     sessions.write(kind, folder, "hello")
