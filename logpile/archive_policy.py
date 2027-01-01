@@ -36,6 +36,7 @@ empty list, or a directive this module does not know, stops the run.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -47,6 +48,8 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from .parsers import _private_marker
 
 ALLOW = "allow"
 EXCLUDED = "excluded"
@@ -117,7 +120,7 @@ _CONNECTED = re.compile(
 )
 _SCAN_LIMIT = 256 * 1024 * 1024
 # Raise this when the rules below change, so no older answer is used again.
-_RULES_VERSION = b"3"
+_RULES_VERSION = b"4"
 
 
 class PolicyError(RuntimeError):
@@ -561,13 +564,27 @@ def _all_records(name: str, text: bytes) -> bool:
         return False
 
 
+def _says_private(text: bytes) -> bool:
+    """Whether a record carries a privacy marker, as a sync would find it."""
+
+    if b"private" not in text and b"\\u00" not in text:
+        return False
+    for line in text.split(b"\n"):
+        with contextlib.suppress(ValueError, RecursionError):
+            record = json.loads(line)
+            if isinstance(record, dict) and _private_marker([record]):
+                return True
+    return False
+
+
 def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     """Judge an already allowed file by its own text, on this machine only.
 
     The index knows a session's first working folder but not later ones, does
     not know every fork, and does not see what a shell command read. This looks
-    for any excluded path, name or session id, and for any working folder or
-    path in the home folder that lies outside the allowed ones. What it cannot
+    for any excluded path, name or session id, for a privacy marker, which may be
+    newer than the last sync, and for any working folder or path in the home
+    folder that lies outside the allowed ones. What it cannot
     read whole (long, broken or binary files, pictures) or place (connected
     accounts) is unsure.
     """
@@ -583,6 +600,8 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     if any(item in folded for item in exact) or (words and words.search(folded)):
         return EXCLUDED
     if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
+        return EXCLUDED
+    if name.endswith(".jsonl") and _says_private(text):
         return EXCLUDED
     folders, certain = _named_folders(text)
     # Every transcript names its folder; a workflow's journal of results doesn't.

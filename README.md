@@ -453,9 +453,11 @@ Each file has one entry per line. Excluded lines take the forms
 pinned as `FILE@SHA256`. A missing, empty or unreadable list stops the run. A
 session is also left out when it, a parent or a subagent used a folder that is
 not allowed, or when its text names an excluded folder or session, any path in
-the home folder that is not allowed, or an unsure word. Sessions that hold
-pictures or binary files, or that used an MCP server or another connected
-account, are left out too, because their content cannot be judged by its text.
+the home folder that is not allowed, or an unsure word. A privacy marker in one
+of its files keeps it here too, even if you made the session visible again.
+Sessions that hold pictures or binary files, or that used an MCP server or
+another connected account, are left out too, because their content cannot be
+judged by its text.
 A session goes up only if every value these rules need was read whole; one that
 is cut, missing or can't be parsed keeps the session here.
 What such a session says in plain words without a name, path or tool on these
