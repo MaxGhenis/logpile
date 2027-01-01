@@ -1109,6 +1109,16 @@ def _file_state(path: Path) -> list[int]:
     return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def _start_hash(path: Path, size: int) -> str:
+    """The SHA-256 of a file's first bytes, as a scan of so many gives it."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while size > 0 and (chunk := handle.read(min(1024 * 1024, size))):
+            digest.update(chunk)
+            size -= len(chunk)
+    return digest.hexdigest()
+
+
 def _keep_other_text(
     conn, path: Path, scan: TranscriptScan, stored: Path, shared_dir: Path
 ) -> Path | None:
@@ -1119,54 +1129,67 @@ def _keep_other_text(
     the transcript parts from it too, the next one gets its own file. Returns
     the file that holds the transcript's text, or None if the copy itself does.
     """
-
-    def state(kept: str) -> str:
-        files = [path for path in (str(stored), kept) if path]
-        return json.dumps([scan.sha256, *([f, *_file_state(Path(f))] for f in files)])
-
-    def ask(kept: Path) -> None:
-        try:
-            _check_storage_paths(kept, stored)
-        except PermissionError as exc:
-            raise StorageSafetyError(str(exc)) from None
-
-    def remember(kept: str) -> None:
-        conn.execute(
-            "INSERT OR REPLACE INTO other_texts VALUES (?, ?, ?)",
-            (str(path), state(kept), kept),
-        )
-
-    known = conn.execute(
-        "SELECT state, kept FROM other_texts WHERE source_path = ?", (str(path),)
-    ).fetchone()
-    if known:
-        kept = Path(known["kept"]) if known["kept"] else None
-        if kept:
-            ask(kept)
-        with suppress(FileNotFoundError):
-            if known["state"] == state(known["kept"]):
-                return kept
-    if _same_start(path, stored, scan.size):
-        remember("")
-        return None
     shared_dir = _lexical_path(shared_dir)
     private_root = _private_archive_root(shared_dir)
     roots = [r for r in (private_root, shared_dir) if _is_within(stored, r)]
     if not roots:
         raise StorageSafetyError(f"Stored copy outside the managed folders: {stored}")
+
+    def check(file: Path, root: Path) -> None:
+        """Ask the rules first, then see that no link leads to another place."""
+        try:
+            _check_storage_paths(file, stored)
+        except PermissionError as exc:
+            raise StorageSafetyError(str(exc)) from None
+        _secure_managed_mkdir(file.parent, root, label="storage")
+        if _lexists(file) and not stat.S_ISREG(file.lstat().st_mode):
+            raise StorageSafetyError(f"Refusing what isn't a plain file: {file}")
+
+    def state(kept: str) -> str:
+        files = [file for file in (str(stored), kept) if file]
+        return json.dumps([scan.sha256, *([f, *_file_state(Path(f))] for f in files)])
+
+    def holds(file: Path) -> bool:
+        """Whether a file begins with the whole transcript, as it was scanned.
+
+        A yes is remembered if nothing has changed while the file was read.
+        """
+        if file.lstat().st_size < scan.size:
+            return False
+        kept = "" if file == stored else str(file)
+        before = state(kept)
+        if _start_hash(file, scan.size) != scan.sha256:
+            return False
+        if state(kept) == before:
+            conn.execute(
+                "INSERT OR REPLACE INTO other_texts VALUES (?, ?, ?)",
+                (str(path), before, kept),
+            )
+        return True
+
+    check(stored, roots[0])
+    known = conn.execute(
+        "SELECT state, kept FROM other_texts WHERE source_path = ?", (str(path),)
+    ).fetchone()
+    if known and (not known["kept"] or _is_within(Path(known["kept"]), private_root)):
+        kept = Path(known["kept"]) if known["kept"] else None
+        if kept:
+            check(kept, private_root)
+        with suppress(FileNotFoundError):
+            if known["state"] == state(known["kept"]):
+                return kept
+    if holds(stored):
+        return None
     folder = private_root / _OTHER_TEXTS / stored.relative_to(roots[0]).parent
-    _secure_private_mkdir(folder, private_root)
     for number in itertools.count(1):
         kept = folder / f"{stored.stem}.{number}.jsonl"
-        ask(kept)
-        _validate_private_archive_file(kept, private_root)
+        check(kept, private_root)
         if _lexists(kept):
-            size = kept.lstat().st_size
-            if not _same_start(path, kept, min(size, scan.size)):
-                continue
-            if size >= scan.size:
-                remember(str(kept))
+            if holds(kept):
                 return kept
+            size = kept.lstat().st_size
+            if size >= scan.size or not _same_start(kept, path, size):
+                continue
         transition = PrivateStorageTransition(kept)
         try:
             # An older file under this name is deleted only after the commit, and
@@ -1178,7 +1201,6 @@ def _keep_other_text(
                 private_root=private_root,
                 size_limit=scan.size,
             )
-            remember(str(kept))
         except BaseException:
             transition.rollback()
             raise

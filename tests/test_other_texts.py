@@ -263,20 +263,87 @@ def test_what_has_not_changed_is_not_read_again(world, kind):
     for said in (["APPLE", "pear"], ["apple"]):  # Another text, a shorter one.
         world.write(kind, here, *said)
         world.sync()
+        world.sync()  # This one reads what was stored, and remembers it.
         with (
             mock.patch.object(sync, "_same_start", wraps=sync._same_start) as compared,
             mock.patch.object(sync, "file_hash", wraps=sync.file_hash) as hashed,
+            mock.patch.object(sync, "_start_hash", wraps=sync._start_hash) as begun,
         ):
             world.sync()
-        read = [
-            str(a) for call in compared.mock_calls + hashed.mock_calls for a in call[1]
-        ]
-        assert not [path for path in read if ".other-texts" in path]
         # At most the one comparison that finds the two texts different.
-        assert len(compared.mock_calls) <= 1 and not hashed.mock_calls
+        assert len(compared.mock_calls) <= 1
+        assert ".other-texts" not in str(compared.mock_calls)
+        assert not hashed.mock_calls and not begun.mock_calls
     [kept] = other_files(world)
     world.write(kind, here, "APPLE", "pear")
     world.sync()
     kept.write_bytes(b"somebody else's")  # This is noticed.
     world.sync()
     assert len(world.others()) == 2
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_only_what_stayed_the_same_while_it_was_read_is_remembered(world, kind):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    text = world.write(kind, here, "APPLE", "pear").read_bytes()
+    world.sync()
+    [kept] = other_files(world)
+    begin = sync._start_hash
+
+    def read_then_change(path, size):
+        found = begin(path, size)
+        if path == kept:
+            kept.write_bytes(b"somebody else's")
+        return found
+
+    with mock.patch.object(sync, "_start_hash", read_then_change):
+        world.sync()
+    assert world.others() == [b"somebody else's"]
+    world.sync()
+    assert text in world.others()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_nothing_is_made_in_a_closed_place(world, kind):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    rules = world.home / "rules.py"
+    rules.write_text(
+        "def closed(paths):\n    return [p for p in paths if '.other-texts' in p]\n"
+    )
+    (world.home / ".logpile-rules").write_text(f"{rules}\n")
+    world.write(kind, here, "APPLE")
+    assert "its other text isn't stored" in world.loud()
+    assert not (world.shared.parent / ".shared-private" / ".other-texts").exists()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_remembered_copy_behind_a_link_is_no_copy(world, kind, tmp_path):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    world.write(kind, here, "APPLE")
+    for _ in range(3):
+        world.sync()
+    folder = world.shared.parent / ".shared-private" / ".other-texts"
+    folder.rename(tmp_path / "elsewhere")
+    folder.symlink_to(tmp_path / "elsewhere")
+    assert "its other text isn't stored" in world.loud()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_link_in_the_place_of_the_stored_copy_holds_nothing(world, kind, tmp_path):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    path = world.write(kind, here, "APPLE", "pear")
+    stored = Path(world.row()["shared_path"])
+    stored.unlink()
+    (tmp_path / "target").write_bytes(path.read_bytes())
+    stored.symlink_to(tmp_path / "target")
+    for text in (path.read_bytes(), b"something else"):
+        (tmp_path / "target").write_bytes(text)
+        assert "its other text isn't stored" in world.loud()
