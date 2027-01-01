@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import hashlib
 import io
 import os
 import sqlite3
@@ -388,3 +389,40 @@ def test_no_backup_takes_another_text(world, kind):
     )
     assert Path(world.row()["source_path"]) in found
     assert other not in found and other.resolve() not in found
+
+
+@pytest.mark.parametrize("marked", [False, True])
+@pytest.mark.parametrize("above", ["hidden", "unknown", "known"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_text_that_names_a_new_parent_is_kept_only_if_that_is_open(
+    world, kind, above, marked
+):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    if above == "known":  # Any session that the index knows and nothing hides.
+        with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
+            conn.execute("CREATE TEMP TABLE new AS SELECT * FROM sessions")
+            conn.execute(
+                "UPDATE new SET session_id = 'mother', thread_id = 'mother', "
+                "parent_thread_id = NULL, parent_session_id = NULL, "
+                "source_path = '/gone/mother.jsonl', shared_path = ''"
+            )
+            conn.execute("INSERT INTO sessions SELECT * FROM new")
+    name = "mother" if above == "hidden" else "somebody"
+    listed = hashlib.sha256(name.encode()).hexdigest()
+    Path(f"{world.db}.hidden").write_text(f"{listed}\n")
+    said = ["APPLE", "# logpile:private"] if marked else ["APPLE"]
+    path = world.write(kind, here, *said)
+    if kind == "claude":
+        text = path.read_text().replace('"sessionId": "root"', '"sessionId": "mother"')
+    else:
+        text = path.read_text().replace(
+            '"id": "one"', '"id": "one", "parent_thread_id": "mother"'
+        )
+    path.write_text(text)
+    for _ in range(2):
+        loud = world.loud()
+        assert "mother" not in loud
+        kept = [text.encode()] if above == "known" else []
+        assert world.others() == kept

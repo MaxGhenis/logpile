@@ -2180,6 +2180,45 @@ def _claude_session_identity(
     )
 
 
+def _codex_parent(payload: dict) -> str | None:
+    """The session that a Codex session's first record says it came from."""
+    spawn = payload.get("source")
+    for name in ("subagent", "thread_spawn"):
+        spawn = spawn.get(name) if isinstance(spawn, dict) else None
+    spawn = spawn if isinstance(spawn, dict) else {}
+    return (
+        _string_id(payload.get("parent_thread_id"))
+        or _string_id(spawn.get("parent_thread_id"))
+        or _string_id(payload.get("forked_from_id"))
+    )
+
+
+def transcript_lineage(source: str, path: Path, size: int) -> tuple[set[str], set[str]]:
+    """The ids of the session that the file's first bytes are, and its parents'.
+
+    As a parse gives them, but also for a session with a privacy marker, of which
+    a parse says nothing else.
+    """
+    from .transcript_io import open_text_range
+
+    own: set[str | None] = {path.stem}
+    above: set[str | None] = set()
+    with open(path, "rb") as handle, open_text_range(handle, 0, size) as text:
+        records = _iter_jsonl(text)
+        if source == "claudecode":
+            session_id, thread_id, *parents, _ = _claude_session_identity(path, records)
+            own |= {session_id, thread_id}
+            above |= set(parents)
+        else:
+            for record in records:
+                kind, payload, _ = _normalize_codex_record(record)
+                if kind == "session_meta":
+                    own.add(_string_id(payload.get("id")))
+                    above.add(_codex_parent(payload))
+                    break
+    return {i for i in own if i}, {i for i in above if i}
+
+
 def claude_session_id(path: Path, size: int) -> str:
     """The id of the session whose transcript the file's first bytes are."""
     from .transcript_io import open_text_range
@@ -2685,21 +2724,14 @@ class _CodexStream:
             self.meta_first_timestamp = (
                 payload.get("timestamp") or timestamp or self.meta_first_timestamp
             )
-            top_level_parent = _string_id(payload.get("parent_thread_id"))
-            nested_parent = None
             source = payload.get("source")
             if isinstance(source, dict):
                 subagent = source.get("subagent", {})
                 if isinstance(subagent, dict):
                     thread_spawn = subagent.get("thread_spawn", {})
                     if isinstance(thread_spawn, dict):
-                        nested_parent = _string_id(thread_spawn.get("parent_thread_id"))
                         self.spawn_depth = int(thread_spawn.get("depth", 0) or 0)
-            self.parent_thread_id = (
-                top_level_parent
-                or nested_parent
-                or _string_id(payload.get("forked_from_id"))
-            )
+            self.parent_thread_id = _codex_parent(payload)
             self.parent_session_id = self.parent_thread_id
         if record_type == "turn_context" and payload.get("model") and not self.model:
             self.model = payload["model"]

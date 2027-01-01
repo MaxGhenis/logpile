@@ -78,6 +78,7 @@ from .parsers import (
     parse_codex_session,
     parse_transcript,
     remove_parse_state,
+    transcript_lineage,
 )
 from .search import (
     SearchTranscriptReadError,
@@ -1120,7 +1121,12 @@ def _start_hash(path: Path, size: int) -> str:
 
 
 def _keep_other_text(
-    conn, path: Path, scan: TranscriptScan, stored: Path, shared_dir: Path
+    conn,
+    path: Path,
+    scan: TranscriptScan,
+    stored: Path,
+    shared_dir: Path,
+    check_lineage: Callable[[], None],
 ) -> Path | None:
     """Store a transcript that its session's copy doesn't hold beside that copy.
 
@@ -1128,6 +1134,8 @@ def _keep_other_text(
     only kept, always in private storage, and grows as the transcript does. If
     the transcript parts from it too, the next one gets its own file. Returns
     the file that holds the transcript's text, or None if the copy itself does.
+    ``check_lineage`` stops a text that may not be kept. It is called only before
+    something is stored, as it reads the transcript.
     """
     shared_dir = _lexical_path(shared_dir)
     private_root = _private_archive_root(shared_dir)
@@ -1194,6 +1202,7 @@ def _keep_other_text(
             size = kept.lstat().st_size
             if size >= scan.size or not _same_start(kept, path, size):
                 continue
+        check_lineage()
         transition = PrivateStorageTransition(kept)
         try:
             # An older file under this name is deleted only after the commit, and
@@ -3600,6 +3609,23 @@ def _sync_sessions(
         # What became of the text of each session that is left as it is stored.
         other_texts: dict[str, str] = {}
 
+        def check_lineage(row, path: Path, size: int) -> None:
+            """The text may name other parents than the index knows."""
+            if not gate.listed:
+                return
+            own, above = transcript_lineage(row["source"], path, size)
+            # The session itself is among the hidden ones too if it has a marker.
+            others = (own | above) - {row["session_id"]}
+            if gate.listed(*own, *above) or not gate.hidden.isdisjoint(others):
+                raise StorageSafetyError("its family isn't open")
+            for parent in above:
+                if not conn.execute(
+                    "SELECT 1 FROM sessions WHERE ?1 IN (session_id, thread_id) OR "
+                    "session_id = ?2 AND ?1 IN (parent_thread_id, parent_session_id)",
+                    (parent, row["session_id"]),
+                ).fetchone():
+                    raise StorageSafetyError("its family isn't known")
+
         def loses_copy(row, path: Path, scan: TranscriptScan, info=None) -> bool:
             stored = row and row["shared_path"]
             if row and row["session_id"] != path.stem:
@@ -3624,7 +3650,10 @@ def _sync_sessions(
                 if existing[key]["visibility_source"] == "marker":
                     gate.hidden.add(key)
                 try:
-                    kept = _keep_other_text(conn, path, scan, Path(stored), shared_dir)
+                    kept = _keep_other_text(
+                        *(conn, path, scan, Path(stored), shared_dir),
+                        lambda: check_lineage(row, path, scan.size),
+                    )
                     other_texts[key] = f"its other text is in {kept}" if kept else ""
                 except StorageSafetyError as exc:
                     other_texts[key] = f"its other text isn't stored: {exc}"
