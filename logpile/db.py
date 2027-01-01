@@ -264,6 +264,15 @@ CREATE TABLE IF NOT EXISTS private_marks (
     PRIMARY KEY (session_id, source_path)
 );
 
+-- Where the text of a transcript is kept that its session's copy doesn't hold,
+-- or '' if the copy holds all of it. ``state`` says which text was compared with
+-- which files, so that a sync reads none of them again while they are the same.
+CREATE TABLE IF NOT EXISTS other_texts (
+    source_path TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    kept TEXT NOT NULL
+);
+
 -- Stored copies that gave way to another one, which is ``kept``. Each is noted
 -- with the change that replaces it and cleared after that. What is still there
 -- when the next sync begins is cleared then.

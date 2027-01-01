@@ -4,6 +4,7 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -387,10 +388,17 @@ def _contains_copy(path: Path, stored: Path, limit: int | None = None) -> bool:
         return True
     if not stat.S_ISREG(old.st_mode) or (limit is not None and old.st_size > limit):
         return False
-    with stored.open("rb") as before, path.open("rb") as after:
-        while chunk := before.read(1024 * 1024):
-            if after.read(len(chunk)) != chunk:
+    return _same_start(stored, path, old.st_size)
+
+
+def _same_start(first: Path, second: Path, size: int) -> bool:
+    """Whether both files have these first bytes, and the same ones."""
+    with first.open("rb") as one, second.open("rb") as other:
+        while size > 0:
+            chunk = one.read(min(1024 * 1024, size))
+            if not chunk or other.read(len(chunk)) != chunk:
                 return False
+            size -= len(chunk)
     return True
 
 
@@ -407,8 +415,11 @@ class PrivateStorageTransition:
     rollback_quarantine_root: Path | None = None
     active: bool = True
 
-    def install(self, src, stored, **options):
-        """Rename a new copy over the old one, which keeps a second name."""
+    def install(self, src, stored, *, sha256: str | None = None, **options):
+        """Rename a new copy over the old one, which keeps a second name.
+
+        With ``sha256``, a copy of other bytes never gets the name.
+        """
         dst = self.archive_path
         # A name that ``reclone-shared`` clears if a killed run leaves it behind.
         staged = dst.with_name(
@@ -421,6 +432,8 @@ class PrivateStorageTransition:
                 if not stored or "private_root" not in options or _CONTROL.get():
                     raise
                 os.link(stored, staged, follow_symlinks=False)
+            if sha256 and file_hash(staged) != sha256:
+                raise OSError(errno.EIO, "the transcript changed while it was copied")
             if stored and not _contains_copy(staged, stored):
                 raise OSError(errno.EIO, "archival copy hash mismatch")
             if _lexists(dst) and stat.S_ISREG(dst.lstat().st_mode):
@@ -750,6 +763,8 @@ def _private_quarantine_path(private_root: Path, original: Path, suffix: str) ->
     return _temporary_sibling(quarantine_dir / original.name, suffix)
 
 
+# Below private storage: transcripts that became different from their stored copy.
+_OTHER_TEXTS = ".other-texts"
 _CLONE_TEMP_SUFFIX = ".tmp-sync"
 _CLONE_NAME_ATTEMPTS = 100
 # Staging files beside a managed copy: ".{name}.{16 hex}.tmp-sync" from the
@@ -1086,6 +1101,115 @@ def _secure_copy_file(
         except OSError:
             pass
         raise
+
+
+def _file_state(path: Path) -> list[int]:
+    """Changes with every change of the file, even one that puts its time back."""
+    info = path.lstat()
+    return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _start_hash(path: Path, size: int) -> str:
+    """The SHA-256 of a file's first bytes, as a scan of so many gives it."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while size > 0 and (chunk := handle.read(min(1024 * 1024, size))):
+            digest.update(chunk)
+            size -= len(chunk)
+    return digest.hexdigest()
+
+
+def _keep_other_text(
+    conn, path: Path, scan: TranscriptScan, stored: Path, shared_dir: Path
+) -> Path | None:
+    """Store a transcript that its session's copy doesn't hold beside that copy.
+
+    The copy, the index and search go on with the text they have. This one is
+    only kept, always in private storage, and grows as the transcript does. If
+    the transcript parts from it too, the next one gets its own file. Returns
+    the file that holds the transcript's text, or None if the copy itself does.
+    """
+    shared_dir = _lexical_path(shared_dir)
+    private_root = _private_archive_root(shared_dir)
+    roots = [r for r in (private_root, shared_dir) if _is_within(stored, r)]
+    if not roots:
+        raise StorageSafetyError(f"Stored copy outside the managed folders: {stored}")
+
+    def check(file: Path, root: Path) -> None:
+        """Ask the rules first, then see that no link leads to another place."""
+        try:
+            _check_storage_paths(file, stored)
+        except PermissionError as exc:
+            raise StorageSafetyError(str(exc)) from None
+        _secure_managed_mkdir(file.parent, root, label="storage")
+        if _lexists(file) and not stat.S_ISREG(file.lstat().st_mode):
+            raise StorageSafetyError(f"Refusing what isn't a plain file: {file}")
+
+    def state(kept: str) -> str:
+        files = [file for file in (str(stored), kept) if file]
+        return json.dumps([scan.sha256, *([f, *_file_state(Path(f))] for f in files)])
+
+    def holds(file: Path) -> bool:
+        """Whether a file begins with the whole transcript, as it was scanned.
+
+        A yes is remembered if nothing has changed while the file was read.
+        """
+        if file.lstat().st_size < scan.size:
+            return False
+        kept = "" if file == stored else str(file)
+        before = state(kept)
+        if _start_hash(file, scan.size) != scan.sha256:
+            return False
+        if state(kept) == before:
+            conn.execute(
+                "INSERT OR REPLACE INTO other_texts VALUES (?, ?, ?)",
+                (str(path), before, kept),
+            )
+        return True
+
+    check(stored, roots[0])
+    known = conn.execute(
+        "SELECT state, kept FROM other_texts WHERE source_path = ?", (str(path),)
+    ).fetchone()
+    if (
+        known  # What was noted of an earlier text says nothing of this one.
+        and json.loads(known["state"])[0] == scan.sha256
+        and (not known["kept"] or _is_within(Path(known["kept"]), private_root))
+    ):
+        kept = Path(known["kept"]) if known["kept"] else None
+        if kept:
+            check(kept, private_root)
+        with suppress(FileNotFoundError):
+            if known["state"] == state(known["kept"]):
+                return kept
+    if holds(stored):
+        return None
+    folder = private_root / _OTHER_TEXTS / stored.relative_to(roots[0]).parent
+    for number in itertools.count(1):
+        kept = folder / f"{stored.stem}.{number}.jsonl"
+        check(kept, private_root)
+        if _lexists(kept):
+            if holds(kept):
+                return kept
+            size = kept.lstat().st_size
+            if size >= scan.size or not _same_start(kept, path, size):
+                continue
+        transition = PrivateStorageTransition(kept)
+        try:
+            # An older file under this name is deleted only after the commit, and
+            # only if this one holds all of it.
+            transition.install(
+                path,
+                None,
+                sha256=scan.sha256,
+                private_root=private_root,
+                size_limit=scan.size,
+            )
+        except BaseException:
+            transition.rollback()
+            raise
+        defer_storage_transition(conn, transition)
+        return kept
 
 
 def _unchanged_on_disk(
@@ -1687,6 +1811,26 @@ def reconcile_session_storage(
 
     defer_storage_transitions(conn, transitions)
     return updated
+
+
+def _name_kept_sessions(gate: Gate, existing, other_texts: dict[str, str]) -> None:
+    """Say which sessions a sync left as they are stored. Private ones stay unnamed."""
+    rows = [existing[key] for key in sorted(gate.refused) if existing.get(key)]
+    unnamed = gate.closed_rows(rows) | gate.hidden
+    named = [
+        row
+        for row in rows
+        if row["visibility"] != "private" and row["session_id"] not in unnamed
+    ]
+    for row in named:
+        more = other_texts.get(row["session_id"])
+        print(
+            f"  Left as stored: {row['session_id']} ({row['project']})"
+            + (f"; {more}" if more else ""),
+            file=sys.stderr,
+        )
+    if left := len(gate.refused) - len(named):
+        print(f"  {left} more are private, hidden or closed.", file=sys.stderr)
 
 
 def _clear_replaced_copies(conn, existing, shared_dir: Path) -> None:
@@ -3453,6 +3597,9 @@ def _sync_sessions(
             for session_id, path, size in sorted(gate.marked):
                 heed(session_id, Path(path), "marker", (size, 0.0))
 
+        # What became of the text of each session that is left as it is stored.
+        other_texts: dict[str, str] = {}
+
         def loses_copy(row, path: Path, scan: TranscriptScan, info=None) -> bool:
             stored = row and row["shared_path"]
             if row and row["session_id"] != path.stem:
@@ -3476,6 +3623,11 @@ def _sync_sessions(
                 refresh_agent(key)
                 if existing[key]["visibility_source"] == "marker":
                     gate.hidden.add(key)
+                try:
+                    kept = _keep_other_text(conn, path, scan, Path(stored), shared_dir)
+                    other_texts[key] = f"its other text is in {kept}" if kept else ""
+                except StorageSafetyError as exc:
+                    other_texts[key] = f"its other text isn't stored: {exc}"
                 return True
             return False
 
@@ -4453,6 +4605,8 @@ def _sync_sessions(
             f"Kept stored data for {len(gate.refused)} session(s) with shorter or different transcripts.",
             file=sys.stderr,
         )
+        if verbose:
+            _name_kept_sessions(gate, existing, other_texts)
     stop_reason = control.stop_reason
     if stop_reason is None and (native_backlog or search_backfill.deferred):
         stop_reason = "wall-clock budget exhausted during end-of-run passes"
