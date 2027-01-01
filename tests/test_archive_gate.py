@@ -13,6 +13,7 @@ from test_archive import OLD_NS, World
 
 from logpile import archive
 from logpile import archive_policy as policy
+from logpile.archive_gate import Keeper
 
 RULES = """
 def closed(paths):
@@ -274,6 +275,51 @@ def test_an_agent_that_the_index_learns_of_as_private_counts(
     assert world.push().counts == {archive.UNREAD: 2}
 
 
+def test_a_change_between_the_look_at_the_lists_and_the_index_counts(
+    world, monkeypatch
+):
+    """The families that are kept for the next question are never older than it."""
+    mine, _ = world.add()
+    chosen = world.choose()
+    world.add(session_id="other")  # So the families have to be read again.
+    real, changes = Keeper._gate, []
+
+    def gate(*args):
+        found = real(*args)
+        if not changes:
+            changes.append(update(world, mine, visibility="private"))
+        return found
+
+    with contextlib.closing(sqlite3.connect(world.db)) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("SELECT count(*) FROM sessions").fetchone()
+        monkeypatch.setattr(world, "choose", lambda: chosen)
+        monkeypatch.setattr(Keeper, "_gate", gate)
+        assert world.push().counts == {archive.UNREAD: 1}
+
+
+def test_a_change_behind_a_link_to_the_index_counts(world, monkeypatch):
+    """What is new stands beside the real file, in its -wal."""
+    mine, _ = world.add()
+    real = world.home / "elsewhere.db"
+    world.db.rename(real)
+    world.db.symlink_to(real)
+    look = archive.scan_members
+    with contextlib.closing(sqlite3.connect(real)) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("UPDATE sessions SET git_branch = 'x'")
+        conn.commit()
+
+        def scan_members(*args):
+            conn.execute("UPDATE sessions SET visibility = 'private'")
+            conn.commit()
+            return look(*args)
+
+        monkeypatch.setattr(archive, "scan_members", scan_members)
+        assert world.push().counts == {archive.UNREAD: 1}
+    assert not world.catalog.find(mine)
+
+
 def test_a_relative_that_only_grows_delays_nothing(world, monkeypatch):
     world.add(thread_id="t", source="codex", session_id="a")
     world.add(parent_thread_id="t", source="codex", session_id="b")
@@ -317,8 +363,9 @@ def test_a_change_in_the_middle_of_a_push_counts(world, monkeypatch, change):
         "parent closed": {parent, fork},
         "folder of a copy": {flow[0]},
         "rules": {tool.parents[1].name},
-        "worktree": {fork},
-        "private": {parent, fork},  # A family goes as one, or not at all.
+        # A family goes as one, or not at all.
+        "worktree": {parent, fork},
+        "private": {parent, fork},
     }[change]
     first = next(name for name in everyone if name not in target)
     monkeypatch.setattr(

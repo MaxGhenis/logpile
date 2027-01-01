@@ -35,9 +35,8 @@ from .archive_policy import (
 from .hidden import (
     HiddenListError,
     hidden_sessions,
-    lists_there,
     matcher,
-    read_list,
+    read_lists,
 )
 from .local_rules import Gate, LocalRulesError, load_local_rules
 from .sync import repository_roots
@@ -75,27 +74,30 @@ class Keeper:
         # What was there once must not be gone later in the same run.
         self._had_rules, self._had_lists = False, frozenset()
         self._chosen = _Families([])
-        self._now: tuple[tuple, _Families] | None = None
+        self._families = self._chosen
+        self._families_at: tuple | None = None
 
     def _gate(self, conn: sqlite3.Connection) -> Gate:
         rules = load_local_rules(self._home, conn, remember=False)
         gate = Gate(rules, conn, self._roots, remember=False)
-        lists = lists_there(self._db)
-        if hashes := read_list(self._db):
+        lists = read_lists(self._db)
+        if hashes := frozenset().union(*lists.values()):
             gate.listed = matcher(hashes)
-        if (self._had_rules and not rules.in_use) or not self._had_lists <= lists:
+        if (self._had_rules and not rules.in_use) or not self._had_lists <= set(lists):
             raise PolicyError(
                 "The local rules or the list of hidden sessions were there when this "
                 "began and are gone. Look at them, then start again."
             )
-        self._had_rules, self._had_lists = rules.in_use, lists
+        self._had_rules, self._had_lists = rules.in_use, frozenset(lists)
         return gate
 
     @contextlib.contextmanager
     def _asking(self) -> Iterator[tuple[sqlite3.Connection, Gate]]:
         """The index and the rules as they are now. Any doubt about them stops all."""
 
+        stamp = self._stamp()
         with _doubt_stops(), contextlib.closing(open_index(self._db)) as conn:
+            self._look_again(conn, stamp)
             yield conn, self._gate(conn)
 
     def kept(
@@ -145,7 +147,7 @@ class Keeper:
     def _all_open(
         self, conn: sqlite3.Connection, gate: Gate, unit: Unit, members: list[Member]
     ) -> bool:
-        now = self._families_now(conn).of(unit)
+        now = self._families.of(unit)
         files = []  # Each with its row, and so with the session's folders.
         for member in members:
             known = unit.session_of(member.path, member.from_copy)
@@ -170,21 +172,23 @@ class Keeper:
             raise OSError(errno.ESTALE, "The index has changed")
         return True
 
-    def _families_now(self, conn: sqlite3.Connection) -> _Families:
-        """Read from the index again whenever its files have changed."""
+    def _look_again(self, conn: sqlite3.Connection, stamp: tuple) -> None:
+        """Take the families from what ``conn`` sees, if anything may be new.
 
-        stamp = self._stamp()
-        if self._now is None or self._now[0] != stamp:
-            self._now = None
-            found = _Families(load_sessions(conn))
-            if self._stamp() != stamp:
-                return found  # Something was written meanwhile, so look again.
-            self._now = (stamp, found)
-        return self._now[1]
+        ``stamp`` is older than the connection. While it holds, nothing was
+        written before or after the connection's first look.
+        """
+
+        conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchone()  # That look.
+        if self._stamp() == stamp and self._families_at == stamp:
+            return
+        self._families = _Families(load_sessions(conn))
+        self._families_at = stamp if self._stamp() == stamp else None
 
     def _stamp(self) -> tuple:
         stats = []
-        for path in (self._db, Path(f"{self._db}-wal")):
+        db = self._db.resolve()  # SQLite writes beside the real file.
+        for path in (db, Path(f"{db}-wal")):
             with contextlib.suppress(FileNotFoundError):
                 stat = path.stat()
                 stats.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))

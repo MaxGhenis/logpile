@@ -81,12 +81,14 @@ def _list_paths(db_path: Path | str) -> list[str]:
     return [f"{name}{SUFFIX}" for name in dict.fromkeys(names)]
 
 
-def lists_there(db_path: Path | str) -> frozenset[str]:
-    return frozenset(path for path in _list_paths(db_path) if os.path.lexists(path))
-
-
 def read_list(db_path: Path | str) -> frozenset[str]:
-    hashes: set[str] = set()
+    return frozenset().union(*read_lists(db_path).values())
+
+
+def read_lists(db_path: Path | str) -> dict[str, frozenset[str]]:
+    """What each list holds, by the path it was read from."""
+
+    lists: dict[str, frozenset[str]] = {}
     for path in _list_paths(db_path):
         if not os.path.lexists(path):
             continue
@@ -99,14 +101,14 @@ def read_list(db_path: Path | str) -> frozenset[str]:
         else:
             matches = [_LINE.fullmatch(x) for x in lines if x and x[0] != "#"]
             if matches and all(matches):
-                hashes.update(match[1] for match in matches)
+                lists[path] = frozenset(match[1] for match in matches)
                 continue
             problem = "has a line that is no SHA-256" if matches else "is empty"
         raise HiddenListError(
             f"Nothing is shown, because the list of hidden sessions {problem}: "
             f"{path}. Repair the list, or remove it if nothing is to be hidden."
         )
-    return frozenset(hashes)
+    return lists
 
 
 def matcher(hashes: frozenset[str]):

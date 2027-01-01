@@ -404,15 +404,17 @@ def open_index(db_path: Path) -> sqlite3.Connection:
     caller compares ``index_stamp`` before and after to rule out a writer.
     """
 
+    db_path = db_path.resolve()  # SQLite writes beside the real file.
     wal = Path(f"{db_path}-wal")
     suffix = "?mode=ro" if wal.exists() else "?mode=ro&immutable=1"
-    conn = sqlite3.connect(db_path.resolve().as_uri() + suffix, uri=True)
+    conn = sqlite3.connect(db_path.as_uri() + suffix, uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("BEGIN")  # Every later read sees the index as it is now.
     return conn
 
 
 def index_stamp(db_path: Path) -> tuple:
+    db_path = db_path.resolve()
     stat = db_path.stat()
     return (
         stat.st_ino,
