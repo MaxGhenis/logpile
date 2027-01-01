@@ -13,7 +13,7 @@ import secrets
 import shlex
 import sqlite3
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -2159,7 +2159,7 @@ def _claude_cache_creation_split(usage: dict) -> tuple[int, int, int]:
 
 def _claude_session_identity(
     path: Path,
-    records: list[dict],
+    records: Iterable[dict],
 ) -> tuple[str, str, str | None, str | None, int]:
     """Return canonical id, raw thread id, raw/canonical parent, and depth."""
     raw_session_id = None
@@ -2194,35 +2194,41 @@ def _codex_parent(payload: dict) -> str | None:
 
 
 def transcript_lineage(source: str, path: Path, size: int) -> tuple[set[str], set[str]]:
-    """The ids of the session that the file's first bytes are, and its parents'.
+    """The ids of the session that the file's first bytes are, and those above it.
 
-    As a parse gives them, but also for a session with a privacy marker, of which
-    a parse says nothing else. Raises OSError if the file can't be read.
+    Also for a session with a privacy marker, of which a parse says nothing else.
+    A Codex fork carries the history of the session it came from, and so names all
+    above that one. Raises OSError if the file can't be read.
     """
     from .transcript_io import open_text_range
 
     stats = JsonlLoadStats()
-
     own: set[str | None] = {path.stem}
     above: set[str | None] = set()
     with open(path, "rb") as handle, open_text_range(handle, 0, size) as text:
         records = _iter_jsonl(text, stats=stats, report_malformed=False)
         if source == "claudecode":
-            session_id, thread_id, *parents, _ = _claude_session_identity(path, records)
+            said: set[str | None] = set()
+            session_id, thread_id, *parents, _ = _claude_session_identity(
+                path,
+                (said.add(_string_id(r.get("sessionId"))) or r for r in records),
+            )
             own |= {session_id, thread_id}
-            above |= set(parents)
+            above |= {*parents, *said}  # A line can come from another session.
         else:
+            found = False
             for index, record in enumerate(records):
                 if index == 0:  # Old files have it here, and no session_meta.
                     own.add(_string_id(record.get("id")))
                 kind, payload, _ = _normalize_codex_record(record)
                 if kind == "session_meta":
-                    own.add(_string_id(payload.get("id")))
+                    # The first is the session's own, each other one a copy.
+                    (above if found else own).add(_string_id(payload.get("id")))
                     above.add(_codex_parent(payload))
-                    break
+                    found = True
     if stats.io_errors:
         raise OSError(errno.EIO, "the transcript can't be read")
-    return {i for i in own if i}, {i for i in above if i}
+    return {i for i in own if i}, {i for i in above - own if i}
 
 
 def claude_session_id(path: Path, size: int) -> str:

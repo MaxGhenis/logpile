@@ -449,6 +449,46 @@ def test_a_text_that_names_a_new_parent_is_kept_only_if_that_is_open(
         assert world.others() == kept
 
 
+@pytest.mark.parametrize("top", ["hidden", "unknown", "known"])
+def test_a_fork_names_all_above_it_in_the_history_it_carries(world, top):
+    """The index may know less of its parent than the copied history says."""
+    here, _ = folders("codex")
+    for name in ["mother", "one", *(["top"] if top == "known" else [])]:
+        world.write("codex", here, f"apple {name}", name=name)
+    world.sync()
+    listed = hashlib.sha256(b"top" if top == "hidden" else b"somebody").hexdigest()
+    Path(f"{world.db}.hidden").write_text(f"{listed}\n")
+    path = world.write("codex", here, "APPLE")
+    first, *rest = path.read_text().splitlines(keepends=True)
+    text = [
+        first.replace('"id": "one"', '"id": "one", "forked_from_id": "mother"'),
+        first.replace('"id": "one"', '"id": "mother", "forked_from_id": "top"'),
+        first.replace('"id": "one"', '"id": "top"'),
+        first,  # A session that goes on can name itself again.
+        *rest,
+    ]
+    path.write_text("".join(text))
+    world.sync()
+    assert world.others() == (["".join(text).encode()] if top == "known" else [])
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_each_session_that_a_claude_file_has_lines_of_is_asked_about(world, hidden):
+    here, _ = folders("claude")
+    world.write("claude", here, "apple root", name="root", session="root")
+    world.write("claude", here, "apple two", name="two", session="two")
+    world.write("claude", here, "apple")
+    world.sync()
+    listed = hashlib.sha256(b"agent-two" if hidden else b"somebody").hexdigest()
+    path = world.write("claude", here, "APPLE", "pear")
+    first, second = path.read_text().splitlines(keepends=True)
+    second = second.replace('"sessionId": "root"', '"sessionId": "agent-two"')
+    path.write_text(first.replace('"root"', '"agent-root"') + second)
+    Path(f"{world.db}.hidden").write_text(f"{listed}\n")
+    world.sync()
+    assert world.others() == ([] if hidden else [path.read_bytes()])
+
+
 def test_an_old_codex_file_has_its_id_in_its_first_line(world):
     here, _ = folders("codex")
     world.write("codex", here, "apple")
