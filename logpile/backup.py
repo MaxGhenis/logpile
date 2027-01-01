@@ -443,6 +443,7 @@ def _discover_raw_files(
         home,
         db_path=db_path,
         shared_dir=shared_dir,
+        strict=True,  # A backup that leaves something out must not look complete.
     )
     if include_codex_db:
         path = home / ".codex" / "logs_2.sqlite"

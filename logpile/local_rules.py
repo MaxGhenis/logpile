@@ -19,6 +19,7 @@ import errno
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -206,7 +207,7 @@ def _whole(folder: str) -> str | None:
 
 def _resolved(folder: str) -> str:
     try:
-        return str(Path(folder).expanduser().resolve())
+        return os.path.realpath(os.path.expanduser(folder))
     except (OSError, RuntimeError, ValueError):
         return folder
 
@@ -275,18 +276,18 @@ class Gate:
     def _names(self, path: Path | None, row: Any) -> list[str]:
         """All that is known of a session: its files and its folders."""
 
-        names, ids = [], []
+        files, folders, ids = [], [], []
         if path is not None:
-            names, ids = [str(path)], [path.stem]
-            if path.is_symlink():
-                names.append(_resolved(str(path)))
+            files, ids = [str(path)], [path.stem]
         if row is not None:
-            columns = ("source_path", "shared_path", *_FOLDER_COLUMNS)
-            names += [row[column] for column in columns if row[column]]
-            if "reviewed_artifact_path" in row.keys() and row["reviewed_artifact_path"]:
-                names.append(row["reviewed_artifact_path"])
+            columns = ("source_path", "shared_path", "reviewed_artifact_path")
+            files += [row[c] for c in columns if c in row.keys() and row[c]]
+            folders = [row[column] for column in _FOLDER_COLUMNS if row[column]]
             ids.append(row["session_id"])
-        return [*names, *(f for i in ids for f in sorted(self._folders.get(i, ())))]
+        folders += [f for i in ids for f in sorted(self._folders.get(i, ()))]
+        # A file, or a folder above it, can be a link, and can become one.
+        real = map(_resolved, files) if self.rules.in_use else ()
+        return [*dict.fromkeys((*files, *real)), *folders]
 
     def learn(self, files: Iterable[tuple[Path, Any]]) -> None:
         """Ask about these files, with their rows, at once."""

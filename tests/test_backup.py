@@ -21,6 +21,8 @@ from logpile.backup import (
     snapshot_candidate,
 )
 from logpile.db import init_db
+from logpile.discovery import every_transcript_file
+from logpile.sync import sync_sessions
 
 
 def write_jsonl(path: Path, records: list[dict]) -> None:
@@ -157,6 +159,54 @@ class BackupTests(unittest.TestCase):
                     for candidate in plan.candidates
                 )
             )
+
+    def test_backup_finds_the_lanes_and_misses_one_that_goes_away(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            lanes = home / ".subfleet" / "lanes"
+            logs = [lanes / lane / "sessions" / f"{lane}.jsonl" for lane in "abc"]
+            for log in logs:
+                write_jsonl(
+                    log, [{"type": "session_meta", "payload": {"id": log.stem}}]
+                )
+            (lanes / "c").rename(home / "away")
+            (lanes / "c").symlink_to(home / "away")
+            (lanes / "never-ran").mkdir()
+            self.assertEqual(set(discover_raw_paths(home)), set(logs))
+            with patch("logpile.discovery.os.listdir", return_value=["a", "gone"]):
+                for listing in (discover_raw_paths, every_transcript_file):
+                    with self.assertRaises(FileNotFoundError):
+                        list(listing(home))
+
+    @unittest.skipIf(os.geteuid() == 0, "nothing is closed to root")
+    def test_backup_stops_at_a_folder_it_cannot_read_and_sync_warns(self) -> None:
+        lane = ".subfleet/lanes/codex-1/sessions"
+        agent = ".openclaw/agents/a/agent/codex-home/sessions"
+        for root, shut, mode in (
+            (lane, f"{lane}/2026/4", 0),
+            (lane, f"{lane}/2026/4", 0o400),  # Its names can be read, no more.
+            (lane, ".subfleet/lanes/codex-1", 0),
+            (lane, ".subfleet/lanes", 0),
+            (agent, ".openclaw/agents", 0),
+            (".codex/sessions", ".codex/sessions/2026/4", 0),
+            (".codex/sessions", ".codex", 0),
+        ):
+            with self.subTest(shut, mode=mode), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                logs = [home / root / f"2026/{month}/{month}.jsonl" for month in "45"]
+                for log in logs:
+                    write_jsonl(log, [{"type": "session_meta", "payload": {"id": "x"}}])
+                (home / shut).chmod(mode)
+                try:
+                    with self.assertRaises(PermissionError):
+                        list(discover_raw_paths(home))
+                    if not mode:
+                        with self.assertRaises(PermissionError):
+                            list(every_transcript_file(home))
+                    with self.assertWarnsRegex(UserWarning, "No log below .* is read"):
+                        sync_sessions(home / "s", home / "x.db", "alice", "m1", home)
+                finally:
+                    (home / shut).chmod(0o700)
 
     def test_db_managed_private_reviewed_and_reused_artifacts_are_included(
         self,

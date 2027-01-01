@@ -925,13 +925,27 @@ def test_a_public_session_goes_on_in_its_next_file_if_one_cannot_be_read(world):
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
-@pytest.mark.parametrize("closed", [".codex", ".openclaw", ".openclaw/agents/a"])
+@pytest.mark.parametrize(
+    "closed",
+    [
+        ".codex",
+        ".openclaw",
+        ".openclaw/agents/a",
+        ".subfleet",
+        ".subfleet/lanes",
+        ".subfleet/lanes/codex-1",
+        ".subfleet/lanes/codex-1/sessions",
+    ],
+)
 def test_a_folder_that_cannot_be_looked_into_is_not_a_missing_one(world, closed):
     path = world.codex("one", "applesauce")
     other = world.home / ".openclaw/agents/a/agent/codex-home/sessions/two.jsonl"
     other.parent.mkdir(parents=True)
     other.write_text(path.read_text())
-    assert set(every_transcript_file(world.home)) == {path, other}
+    lane = world.home / ".subfleet/lanes/codex-1/sessions/three.jsonl"
+    lane.parent.mkdir(parents=True)
+    lane.write_text(path.read_text())
+    assert set(every_transcript_file(world.home)) == {path, other, lane}
     around = world.home / closed
     around.chmod(0)
     try:
@@ -939,6 +953,86 @@ def test_a_folder_that_cannot_be_looked_into_is_not_a_missing_one(world, closed)
             list(every_transcript_file(world.home))
     finally:
         around.chmod(0o700)
+
+
+def test_a_closed_lane_log_is_not_opened(world):
+    log = world.codex("one", "applesauce")
+    for lane in ("closed", "codex-1"):
+        path = world.home / ".subfleet/lanes" / lane / f"sessions/{lane}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(log.read_text())
+        _tells(path, f"{lane}bread")
+    world.use(IN_CLOSED)
+    assert world.sync() == {"one", "codex-1"} == world.rows()
+    assert world.finds("codex-1bread") and not world.finds("closedbread")
+
+
+IN_CLOSED = "def closed(paths):\n    return [p for p in paths if '/closed/' in p]\n"
+
+
+@pytest.mark.parametrize("link", [".", "lanes", "lanes/b", "lanes/b/sessions"])
+def test_a_lane_behind_a_link_is_judged_by_where_it_leads(world, link):
+    log = world.codex("one", "applesauce")
+    end = (Path("lanes/b/sessions") / "two.jsonl").relative_to(link)
+    (world.home / "closed" / end).parent.mkdir(parents=True)
+    (world.home / "closed" / end).write_text(log.read_text())
+    at = world.home / ".subfleet" / link
+    at.parent.mkdir(parents=True, exist_ok=True)
+    at.symlink_to(world.home / "closed")
+    world.use(IN_CLOSED)
+    assert world.sync() == {"one"} == world.rows()
+    world.use("def closed(paths):\n    return []\n")
+    assert world.sync() == {"two"} and world.rows() == {"one", "two"}
+
+
+def test_a_folder_that_becomes_a_link_during_a_sync_is_judged_anew(world):
+    path = world.codex("one", "applesauce")
+    top = world.home / ".codex"
+    world.use(IN_CLOSED)
+    plan = sync._preflight_shared_copy_volume
+
+    def then_link(*args, **kwargs):
+        done = plan(*args, **kwargs)
+        top.rename(world.home / "closed")
+        top.symlink_to(world.home / "closed")
+        _tells(path, "bananabread")
+        return done
+
+    with mock.patch("logpile.sync._preflight_shared_copy_volume", then_link):
+        world.sync()
+    assert not world.finds("bananabread")
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_a_folder_that_became_a_link_is_judged_by_where_it_leads(world, again):
+    path = world.codex("one", "applesauce")
+    if again:  # Its stored path is known then.
+        world.sync()
+    top = world.home / ".codex"
+    top.rename(world.home / "closed")
+    top.symlink_to(world.home / "closed")
+    _tells(path, "bananabread")
+    world.use(IN_CLOSED)
+    assert world.sync() == set()
+    assert not world.finds("bananabread")
+
+
+def test_a_stored_path_in_a_lane_that_became_a_link_is_not_opened(world):
+    log = world.codex("one", "applesauce")
+    lane = world.home / ".subfleet/lanes/a"
+    path = lane / "sessions/two.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text(log.read_text())
+    assert world.sync() == {"one", "two"} == world.rows()
+    lane.rename(world.home / "closed")
+    lane.symlink_to(world.home / "closed")
+    with contextlib.closing(sqlite3.connect(world.db)) as conn:
+        for (copy,) in conn.execute("SELECT shared_path FROM sessions"):
+            Path(copy).unlink()
+        conn.execute("UPDATE session_search_state SET search_version = 0")
+        conn.commit()
+    world.use(IN_CLOSED)
+    assert "two" not in world.sync()
 
 
 BROKEN = {

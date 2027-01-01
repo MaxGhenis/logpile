@@ -8,10 +8,10 @@ leaving a managed artifact as the only copy of an indexed revision.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import sqlite3
 import stat
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,13 +29,71 @@ class DiscoveredTranscript:
     source: str
 
 
-def transcript_roots(home: Path) -> tuple[TranscriptRoot, ...]:
+_MISSING = (FileNotFoundError, NotADirectoryError)
+
+
+def _cannot_read(folder: Path, error: OSError, *, strict: bool) -> None:
+    """Raise, or tell of a folder whose logs are left out."""
+
+    if strict:
+        raise error
+    warnings.warn(f"No log below {folder} is read: {error.strerror}", stacklevel=3)
+
+
+def _mode(path: Path, *, strict: bool) -> int:
+    """What lies there, or 0 for nothing. exists() may take a closed one for that."""
+
+    try:
+        return path.stat().st_mode
+    except _MISSING:
+        return 0
+    except OSError as error:
+        _cannot_read(path, error, strict=strict)
+        return 0
+
+
+def _transcripts_below(root: Path, *, strict: bool) -> Iterator[Path]:
+    """Every transcript in a root. A folder in it that can't be read is told of.
+
+    One that goes away meanwhile is only fine if not ``strict``: its files may be
+    at another place by then.
+    """
+
+    def trouble(error: OSError) -> None:
+        if strict or not isinstance(error, _MISSING):
+            _cannot_read(Path(error.filename), error, strict=strict)
+
+    for folder, _folders, names in os.walk(root, onerror=trouble):
+        for name in names:
+            if name.endswith(".jsonl"):
+                yield Path(folder) / name
+
+
+def _homes(parent: Path, sessions: str, *, strict: bool) -> Iterator[Path]:
+    """The sessions folder of each Codex home in a folder, where there is one."""
+
+    try:
+        names = sorted(os.listdir(parent))
+    except _MISSING:
+        return
+    except OSError as error:
+        _cannot_read(parent, error, strict=strict)
+        return
+    for name in names:
+        if _mode(parent / name / sessions, strict=strict):
+            yield parent / name / sessions
+        elif strict:
+            (parent / name).stat()  # Raises if the home has gone away meanwhile.
+
+
+def transcript_roots(home: Path, *, strict: bool = False) -> tuple[TranscriptRoot, ...]:
     """Return every supported transcript root in deterministic priority order.
 
     Primary Codex live sessions precede archives and alternate homes so sync's
     existing session-stem collision behavior remains stable.  Standard roots
     are returned even while absent: Codex can create or rotate into one during
-    an active discovery pass.
+    an active discovery pass. ``strict`` raises if a
+    folder of homes can't be read; else a warning tells.
     """
 
     home = Path(home)
@@ -46,11 +104,14 @@ def transcript_roots(home: Path) -> tuple[TranscriptRoot, ...]:
         TranscriptRoot(home / ".codex-2" / "sessions", "codex"),
         TranscriptRoot(home / ".codex-3" / "sessions", "codex"),
     ]
-    openclaw_agents = home / ".openclaw" / "agents"
-    if openclaw_agents.exists():
+    # OpenClaw's agents and Subfleet's lanes each have a Codex home of their own.
+    for parent, sessions in (
+        (home / ".openclaw" / "agents", "agent/codex-home/sessions"),
+        (home / ".subfleet" / "lanes", "sessions"),
+    ):
         roots.extend(
             TranscriptRoot(path, "codex")
-            for path in sorted(openclaw_agents.glob("*/agent/codex-home/sessions"))
+            for path in _homes(parent, sessions, strict=strict)
         )
     return tuple(roots)
 
@@ -189,23 +250,9 @@ def _db_shared_transcripts(
 def every_transcript_file(home: Path) -> Iterator[Path]:
     """Every native transcript's path. Raises if a folder can't be listed."""
 
-    def fail(error: OSError) -> None:
-        raise error
-
-    missing = (FileNotFoundError, NotADirectoryError)
-    roots = {root.path for root in transcript_roots(home)}
-    with contextlib.suppress(*missing):  # Among the roots only if it can be read.
-        for agent in (Path(home) / ".openclaw" / "agents").iterdir():
-            roots.add(agent / "agent" / "codex-home" / "sessions")
-    for root in sorted(roots):
-        try:
-            root.stat()  # exists() may take a closed folder for a missing one.
-        except missing:
-            continue
-        for folder, _folders, names in os.walk(root, onerror=fail):
-            for name in names:
-                if name.endswith(".jsonl"):
-                    yield Path(folder) / name
+    for root in sorted({root.path for root in transcript_roots(home, strict=True)}):
+        if _mode(root, strict=True):
+            yield from _transcripts_below(root, strict=True)
 
 
 def transcripts_under(root: Path) -> list[Path]:
@@ -224,15 +271,21 @@ def discover_transcripts(
     *,
     db_path: Path | None = None,
     shared_dir: Path | None = None,
+    strict: bool = False,
 ) -> Iterator[DiscoveredTranscript]:
-    """Yield native transcripts plus every safe DB-managed artifact."""
+    """Yield native transcripts plus every safe DB-managed artifact.
+
+    ``strict`` raises if a folder in a root can't be read; else a warning tells.
+    """
 
     seen_paths: set[Path] = set()
-    for root in transcript_roots(home):
-        if not root.path.exists():
+    for root in transcript_roots(home, strict=strict):
+        if not _mode(root.path, strict=strict):
             continue
         for path in sorted(
-            candidate for candidate in root.path.rglob("*.jsonl") if candidate.is_file()
+            candidate
+            for candidate in _transcripts_below(root.path, strict=strict)
+            if stat.S_ISREG(_mode(candidate, strict=strict))
         ):
             absolute = _absolute(path)
             if absolute in seen_paths:

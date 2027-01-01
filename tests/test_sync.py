@@ -3106,6 +3106,16 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
                 root=".openclaw/agents/bot/agent/codex-home/sessions/2026/04",
                 session_id="rollout-openclaw",
             )
+            lanes = {
+                lane: self._write_codex_rollout(
+                    home,
+                    root=f".subfleet/lanes/{lane}/sessions/2026/04/10",
+                    session_id=f"rollout-{lane}",
+                )
+                for lane in ("codex-1", "codex-6")
+            }
+            # A lane that has never run anything has no sessions folder.
+            (home / ".subfleet/lanes/claude-1/probes").mkdir(parents=True)
 
             sync_sessions(root / "shared", root / "logpile.db", "alice", "m1", home)
 
@@ -3119,6 +3129,112 @@ class SyncCoverageAndFastPathTests(unittest.TestCase):
             self.assertEqual(rows["rollout-archived"], str(archived))
             self.assertEqual(rows["rollout-codex2"], str(extra_home))
             self.assertEqual(rows["rollout-openclaw"], str(openclaw))
+            for lane, path in lanes.items():
+                self.assertEqual(rows[f"rollout-{lane}"], str(path))
+
+    def test_sync_keeps_a_lane_log_after_its_original_is_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            log = self._write_codex_rollout(
+                home,
+                root=".subfleet/lanes/codex-1/sessions/2026/04/10",
+                session_id="rollout-lane",
+            )
+            written = log.read_bytes()
+            shared, db_path = root / "shared", root / "logpile.db"
+            sync_sessions(shared, db_path, "alice", "m1", home)
+            log.unlink()
+
+            sync_sessions(shared, db_path, "alice", "m1", home)
+
+            with open_sqlite(db_path) as conn:
+                row = conn.execute(
+                    "SELECT shared_path FROM sessions WHERE session_id = 'rollout-lane'"
+                ).fetchone()
+            self.assertEqual(Path(row["shared_path"]).read_bytes(), written)
+
+    @unittest.skipIf(os.geteuid() == 0, "nothing is closed to root")
+    def test_sync_warns_of_a_lane_it_cannot_read_and_reads_the_others(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            for lane in ("codex-1", "codex-2"):
+                self._write_codex_rollout(
+                    home,
+                    root=f".subfleet/lanes/{lane}/sessions",
+                    session_id=f"rollout-{lane}",
+                )
+            shut = home / ".subfleet/lanes/codex-1"
+            shut.chmod(0)
+            try:
+                with self.assertWarnsRegex(UserWarning, "codex-1/sessions is read"):
+                    sync_sessions(
+                        root / "shared", root / "logpile.db", "alice", "m1", home
+                    )
+            finally:
+                shut.chmod(0o700)
+            with open_sqlite(root / "logpile.db") as conn:
+                rows = conn.execute("SELECT session_id FROM sessions").fetchall()
+            self.assertEqual([row["session_id"] for row in rows], ["rollout-codex-2"])
+
+    def test_a_shorter_lane_copy_never_replaces_a_stored_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            log = self._write_codex_rollout(
+                home, root=".codex/sessions/2026/04/10", session_id="rollout-both"
+            )
+            whole = log.read_bytes()
+            lane = home / ".subfleet/lanes/codex-1/sessions" / log.name
+            lane.parent.mkdir(parents=True)
+            lane.write_bytes(b"".join(whole.splitlines(True)[:-1]))
+            shared, db_path = root / "shared", root / "logpile.db"
+            sync_sessions(shared, db_path, "alice", "m1", home)
+            log.unlink()
+
+            grown = whole + b'{"timestamp":"2026-04-10T10:01:00Z","type":"event_msg"}\n'
+            # The lane's copy is shorter, then as long, then it goes on.
+            for lane_has, stored in ((None, whole), (whole, whole), (grown, grown)):
+                if lane_has:
+                    lane.write_bytes(lane_has)
+                sync_sessions(shared, db_path, "alice", "m1", home)
+                with open_sqlite(db_path) as conn:
+                    rows = conn.execute(
+                        "SELECT shared_path FROM sessions "
+                        "WHERE session_id = 'rollout-both'"
+                    ).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(Path(rows[0]["shared_path"]).read_bytes(), stored)
+
+    def test_sync_knows_a_log_again_after_its_home_became_a_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            log = self._write_codex_rollout(
+                home, root=".codex-2/sessions/2026/04/10", session_id="rollout-moved"
+            )
+            shared, db_path = root / "shared", root / "logpile.db"
+            sync_sessions(shared, db_path, "alice", "m1", home)
+            lane = home / ".subfleet/lanes/codex-2"
+            lane.parent.mkdir(parents=True)
+            (home / ".codex-2").rename(lane)
+            moved = lane / "sessions/2026/04/10" / log.name
+            with moved.open("a") as stream:
+                stream.write(
+                    '{"timestamp":"2026-04-10T10:01:00Z","type":"event_msg"}\n'
+                )
+
+            sync_sessions(shared, db_path, "alice", "m1", home)
+
+            with open_sqlite(db_path) as conn:
+                rows = conn.execute(
+                    "SELECT shared_path FROM sessions WHERE source = 'codex'"
+                ).fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(
+                Path(rows[0]["shared_path"]).read_bytes(), moved.read_bytes()
+            )
 
     def test_sync_prefers_live_copy_when_stem_exists_in_archive_too(self) -> None:
         with tempfile.TemporaryDirectory() as td:
