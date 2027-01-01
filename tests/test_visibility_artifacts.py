@@ -428,17 +428,16 @@ sync.PrivateStorageTransition.commit = lambda self: self.retire and os._exit(9)
             home, shared, db, source = self._sync_private(Path(td))
             self._approve_public(db, shared)
             source.write_text("{}\n")
-            restrict = sync._restrict_kept_session
+            revoke = sync._revoke_kept_publication
 
-            def privatize_first(conn, row, *args):
-                self.assertEqual(row["visibility"], "public")
+            def privatize_first(conn, session_id):
                 with get_db(db) as other, self.assertWarns(RuntimeWarning):
                     set_session_visibility(
                         other, source.stem, "private", shared_dir=shared
                     )
-                restrict(conn, row, *args)
+                revoke(conn, session_id)
 
-            with mock.patch.object(sync, "_restrict_kept_session", privatize_first):
+            with mock.patch.object(sync, "_revoke_kept_publication", privatize_first):
                 sync_sessions(shared, db, "alice", "machine", home)
             with _connect(db) as conn:
                 (visibility,) = conn.execute(

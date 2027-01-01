@@ -673,13 +673,9 @@ class SyncTests(unittest.TestCase):
                     "SELECT visibility, shared_path FROM sessions"
                 ).fetchone()
                 self.assertEqual(visibility, "private")
-                self.assertTrue(Path(copy).is_relative_to(shared))
-                self.assertEqual(Path(copy).read_bytes(), source.read_bytes())
-                set_session_visibility(conn, source.stem, "private", shared_dir=shared)
-                archive = conn.execute("SELECT shared_path FROM sessions").fetchone()[0]
-            self.assertFalse(Path(copy).exists())
+            self.assertFalse(list(shared.rglob("*.jsonl")))
             self.assertEqual(
-                self._assert_private_archive(archive, shared).read_bytes(),
+                self._assert_private_archive(copy, shared).read_bytes(),
                 source.read_bytes(),
             )
 
