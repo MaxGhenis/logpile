@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import re
@@ -86,6 +87,17 @@ class LocalRules:
         return self._closed is None or all(self._open[path] for path in paths)
 
 
+class _FromText(importlib.machinery.SourceFileLoader):
+    """Loads the rules as they are written now.
+
+    Python keeps a compiled copy of a file and misses a change of the same length
+    in the same second. Without the file's time it neither uses nor makes one.
+    """
+
+    def path_stats(self, path: str) -> dict:
+        raise OSError
+
+
 def load_local_rules(
     home: Path, conn: sqlite3.Connection, *, remember: bool = True
 ) -> LocalRules:
@@ -115,7 +127,8 @@ def load_local_rules(
     if not path.is_absolute():
         raise LocalRulesError(f"~/{SETTING} must hold an absolute path, or none.")
     try:
-        spec = importlib.util.spec_from_file_location(_MODULE, path)
+        loader = _FromText(_MODULE, str(path))
+        spec = importlib.util.spec_from_file_location(_MODULE, path, loader=loader)
         rules = sys.modules[_MODULE] = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rules)
         return LocalRules(rules.closed)

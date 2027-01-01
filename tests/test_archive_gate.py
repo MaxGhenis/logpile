@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -199,6 +200,94 @@ def test_doubt_in_the_middle_of_a_push_stops_it(world, monkeypatch, trouble):
     assert world.push().counts == {UP: 2, "already archived": 1}
 
 
+def test_an_index_that_breaks_stops_a_push_without_rules(world, monkeypatch):
+    (world.home / ".logpile-rules").write_text("none")
+    add(world)
+    add(world)
+    after_the_first(world, monkeypatch, lambda: break_it(world, "index"))
+    with pytest.raises(policy.PolicyError):
+        world.push()
+    assert len(world.session_objects()) == 1
+
+
+def test_one_of_two_lists_that_goes_stops_a_push(world, monkeypatch):
+    """A list can lie beside the index and beside a link to it."""
+    real = world.home / "elsewhere.db"
+    world.db.rename(real)
+    world.db.symlink_to(real)
+    hide(world, "nobody")
+    Path(f"{real}.hidden").write_text(Path(f"{world.db}.hidden").read_text())
+    add(world)
+    add(world)
+    after_the_first(world, monkeypatch, lambda: Path(f"{world.db}.hidden").unlink())
+    with pytest.raises(policy.PolicyError):
+        world.push()
+    assert len(world.session_objects()) == 1
+
+
+def test_a_quick_change_of_the_rules_counts(world, monkeypatch):
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    use_rules(world)
+    add(world)
+    add(world)
+    path = world.home / "rules.py"
+    os.utime(path, ns=(OLD_NS, OLD_NS))
+
+    def change():
+        text = path.read_text()
+        path.write_text(text.replace("shut", "proj"))  # A part of each path.
+        os.utime(path, ns=(OLD_NS, OLD_NS))
+
+    after_the_first(world, monkeypatch, change)
+    assert world.push().counts == {UP: 1, archive.KEPT_HERE: 1}
+
+
+@pytest.mark.parametrize("moment", ["after the first", "after the look"])
+def test_an_agent_that_the_index_learns_of_as_private_counts(
+    world, monkeypatch, moment
+):
+    agents = [add(world, FILES[0], name) for name in ("a", "b")]
+
+    def learn():
+        for path in agents:
+            records = [json.loads(path.read_text())]
+            world.add(
+                session_id=path.parents[1].name + path.stem,
+                path=path,
+                records=records,
+                visibility="private",
+            )
+
+    if moment == "after the first":
+        after_the_first(world, monkeypatch, learn)
+        assert world.push().counts == {UP: 1, archive.UNREAD: 1}
+        return
+    real, looks = archive.scan_members, []
+
+    def look(*args):
+        found = real(*args)
+        if not looks:
+            looks.append(learn())
+        return found
+
+    monkeypatch.setattr(archive, "scan_members", look)
+    assert world.push().counts == {archive.UNREAD: 2}
+
+
+def test_a_relative_that_only_grows_delays_nothing(world, monkeypatch):
+    world.add(thread_id="t", source="codex", session_id="a")
+    world.add(parent_thread_id="t", source="codex", session_id="b")
+
+    def grow():
+        for name in "ab":
+            if not world.catalog.find(name):
+                continue
+            update(world, name, file_hash="0" * 64, file_size=10**6)
+
+    after_the_first(world, monkeypatch, grow)
+    assert world.push().counts == {UP: 2}
+
+
 def update(world, session_id, **columns) -> None:
     with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
         for name, value in columns.items():
@@ -209,7 +298,8 @@ def update(world, session_id, **columns) -> None:
 
 
 @pytest.mark.parametrize(
-    "change", ["parent", "folder of a copy", "rules", "worktree", "private"]
+    "change",
+    ["parent", "parent closed", "folder of a copy", "rules", "worktree", "private"],
 )
 def test_a_change_in_the_middle_of_a_push_counts(world, monkeypatch, change):
     use_rules(world)
@@ -224,10 +314,11 @@ def test_a_change_in_the_middle_of_a_push_counts(world, monkeypatch, change):
     assert len(everyone) == 4
     target = {
         "parent": {parent, fork},
+        "parent closed": {parent, fork},
         "folder of a copy": {flow[0]},
         "rules": {tool.parents[1].name},
         "worktree": {fork},
-        "private": {fork},
+        "private": {parent, fork},  # A family goes as one, or not at all.
     }[change]
     first = next(name for name in everyone if name not in target)
     monkeypatch.setattr(
@@ -239,6 +330,8 @@ def test_a_change_in_the_middle_of_a_push_counts(world, monkeypatch, change):
     def make() -> None:
         if change == "parent":
             hide(world, parent)
+        elif change == "parent closed":
+            update(world, parent, worktree_root=str(world.repo / "shut"))
         elif change == "folder of a copy":
             hide(world, "wf_1")
         elif change == "rules":
@@ -308,6 +401,11 @@ def test_released_sessions_with_a_marker_are_counted_by_themselves(world):
     family({"main"}, main="manual", agent="default")
     family({"agent"}, main="default", agent="manual")
     family({"main"}, main="default", agent="manual")  # Not the marked one.
+    _, main = world.add(records=[user(world)], visibility_source="manual")
+    agent = main.with_suffix("") / "subagents" / "agent-new.jsonl"
+    agent.parent.mkdir(parents=True)  # The index doesn't know it, so nobody did.
+    agent.write_text(json.dumps(user(world, MARKER)) + "\n")
+    os.utime(agent, ns=(OLD_NS, OLD_NS))
     family({}, main="manual", agent="manual")
     # Another reason to stay changes nothing about this one.
     records = [user(world, MARKER), user(world, "see ~/secret-client/x")]
@@ -316,5 +414,5 @@ def test_released_sessions_with_a_marker_are_counted_by_themselves(world):
     assert world.push().counts == {
         UP: 1,
         archive.RELEASED: 4,
-        "left out for a privacy marker": 1,
+        "left out for a privacy marker": 2,
     }

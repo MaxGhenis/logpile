@@ -422,20 +422,13 @@ def index_stamp(db_path: Path) -> tuple:
     )
 
 
-def load_sessions(
-    conn: sqlite3.Connection, among: Iterable[str] | None = None
-) -> list[IndexedSession]:
-    """What the index knows of its sessions, or only of these, by id."""
-
+def load_sessions(conn: sqlite3.Connection) -> list[IndexedSession]:
     present = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
     if not present.issuperset(_SESSION_COLUMNS):
         raise PolicyError("The index lacks columns the exclusions need.")
-    sql, ids = f"SELECT {', '.join(_SESSION_COLUMNS)} FROM sessions", ()
-    if among is not None:
-        sql += " WHERE session_id IN (SELECT value FROM json_each(?))"
-        ids = (json.dumps(list(among)),)
     return [
-        IndexedSession(row["session_id"], dict(row)) for row in conn.execute(sql, ids)
+        IndexedSession(row["session_id"], dict(row))
+        for row in conn.execute(f"SELECT {', '.join(_SESSION_COLUMNS)} FROM sessions")
     ]
 
 
@@ -594,7 +587,7 @@ def _all_records(name: str, text: bytes) -> bool:
         return False
 
 
-def _is_transcript(name: str) -> bool:
+def is_transcript(name: str) -> bool:
     """Every transcript names its folder; a workflow's journal of results doesn't."""
 
     return name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
@@ -614,7 +607,7 @@ def _says_private(name: str, text: bytes) -> bool:
     record of an unknown shape, which a sync passes over.
     """
 
-    if not _is_transcript(name):
+    if not is_transcript(name):
         return any(marker.encode() in text for marker in _PRIVATE_MARKERS)
     if b"private" not in text and b"\\u00" not in text:
         return False
@@ -659,7 +652,7 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
         return EXCLUDED
     folders, certain = _named_folders(text)
-    transcript = _is_transcript(name)
+    transcript = is_transcript(name)
     certain = (
         certain
         and (any(_CWD.findall(text)) or not transcript)
@@ -682,7 +675,7 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     return ALLOW if certain else UNSURE
 
 
-def _families(sessions: list[IndexedSession]) -> dict[str, str]:
+def families(sessions: list[IndexedSession]) -> dict[str, str]:
     """Map each session to its family: parents, children and shared folders."""
 
     root: dict[str, str] = {}
@@ -730,7 +723,7 @@ def select(conn: sqlite3.Connection, rules: Rules, keeper: Asked) -> Selection:
         rules,
         foreign=tuple(sorted(r for r in known_roots if not rules.allows_repo(r))),
     )
-    family_of = _families(sessions)
+    family_of = families(sessions)
     threads = {str(s["thread_id"]) for s in sessions if s["thread_id"]}
     present = {s.session_id for s in sessions}
     paths = Counter(str(s["source_path"]) for s in sessions)

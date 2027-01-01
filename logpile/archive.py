@@ -60,6 +60,7 @@ from .archive_policy import (
     PolicyError,
     Selection,
     Unit,
+    is_transcript,
     scan,
     worst,
 )
@@ -1321,9 +1322,7 @@ def upload_session(
         return "already archived"
     verdict, scanned, marked = scan_members(selection, members)
     if verdict == MARKED:
-        # A file that the index doesn't know belongs to the main session.
-        owners = [unit.session_of(m.path, m.from_copy) or unit.main for m in marked]
-        by_hand = any(owner["visibility_source"] == "manual" for owner in owners)
+        by_hand = any(_released(unit, member) for member in marked)
         return RELEASED if by_hand else "left out for a privacy marker"
     if verdict != ALLOW:
         return f"left out after its text was checked ({verdict})"
@@ -1369,6 +1368,19 @@ def upload_session(
     listing.data[meta["id"]] = size
     _send_record(store, catalog, facts, recipient, listing)
     return UPLOADED
+
+
+def _released(unit: Unit, member: Member) -> bool:
+    """Whether its owner made the session that this file belongs to visible.
+
+    Nobody did that for a transcript that the index doesn't know. Any other file
+    is a part of the main session.
+    """
+
+    owner = unit.session_of(member.path, member.from_copy)
+    if owner is None and not is_transcript(member.name):
+        owner = unit.main
+    return owner is not None and owner["visibility_source"] == "manual"
 
 
 KEPT_HERE = "left out by this machine's own rules"

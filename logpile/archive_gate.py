@@ -8,8 +8,10 @@ before it is read and again before it goes, and about the folders it names. If
 one file has to stay, the whole session stays.
 
 An upload of many sessions takes hours, and the lists and the index go on
-meanwhile. So each of these questions reads them anew. Nothing is taken from the
-moment when the sessions were chosen, except that there were rules or a list.
+meanwhile. So each of these questions reads them anew, and asks about the whole
+family of the session as the index has it then: what it was forked from, its
+forks and its agents. If that isn't the family that was chosen, the session waits
+for the next push, which chooses anew.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import sqlite3
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,15 +28,41 @@ from .archive_policy import (
     IndexedSession,
     PolicyError,
     Unit,
+    families,
     load_sessions,
     open_index,
 )
-from .hidden import HiddenListError, hidden_sessions, matcher, read_list
+from .hidden import (
+    HiddenListError,
+    hidden_sessions,
+    lists_there,
+    matcher,
+    read_list,
+)
 from .local_rules import Gate, LocalRulesError, load_local_rules
 from .sync import repository_roots
 
 if TYPE_CHECKING:
     from .archive import Member
+
+
+# These change with every line of a session. In a relative they say nothing new.
+_GROWS = ("file_hash", "file_size")
+
+
+class _Families:
+    """The sessions of one moment, by family."""
+
+    def __init__(self, sessions: Iterable[IndexedSession]) -> None:
+        sessions = list(sessions)
+        self._name_of = families(sessions)
+        self._rows: dict[str, dict[str, dict]] = defaultdict(dict)
+        for session in sessions:
+            name = self._name_of[session.session_id]
+            self._rows[name][session.session_id] = session.values
+
+    def of(self, unit: Unit) -> dict[str, dict]:
+        return self._rows.get(self._name_of.get(unit.main.session_id), {})
 
 
 class Keeper:
@@ -44,19 +73,22 @@ class Keeper:
         self._home = home
         self._roots = repository_roots()
         # What was there once must not be gone later in the same run.
-        self._had_rules = self._had_list = False
+        self._had_rules, self._had_lists = False, frozenset()
+        self._chosen = _Families([])
+        self._now: tuple[tuple, _Families] | None = None
 
     def _gate(self, conn: sqlite3.Connection) -> Gate:
         rules = load_local_rules(self._home, conn, remember=False)
         gate = Gate(rules, conn, self._roots, remember=False)
+        lists = lists_there(self._db)
         if hashes := read_list(self._db):
             gate.listed = matcher(hashes)
-        if (self._had_rules and not rules.in_use) or (self._had_list and not hashes):
+        if (self._had_rules and not rules.in_use) or not self._had_lists <= lists:
             raise PolicyError(
                 "The local rules or the list of hidden sessions were there when this "
                 "began and are gone. Look at them, then start again."
             )
-        self._had_rules, self._had_list = rules.in_use, bool(hashes)
+        self._had_rules, self._had_lists = rules.in_use, lists
         return gate
 
     @contextlib.contextmanager
@@ -71,6 +103,8 @@ class Keeper:
     ) -> set[str]:
         """The ids of those that have to stay, by what the index knows of them."""
 
+        sessions = list(sessions)
+        self._chosen = _Families(sessions)
         with _doubt_stops():
             gate = self._gate(conn)
             hidden = hidden_sessions(conn, gate.listed) if gate.listed else set()
@@ -111,20 +145,50 @@ class Keeper:
     def _all_open(
         self, conn: sqlite3.Connection, gate: Gate, unit: Unit, members: list[Member]
     ) -> bool:
-        ids = [session.session_id for session in unit.members]
-        now = {s.session_id: s.values for s in load_sessions(conn, ids)}
+        now = self._families_now(conn).of(unit)
         files = []  # Each with its row, and so with the session's folders.
         for member in members:
             known = unit.session_of(member.path, member.from_copy)
             files.append((member.path, now.get(known.session_id) if known else None))
-        gate.learn(files)  # All at once, as each question costs much the same.
-        if gate.listed and hidden_sessions(conn, gate.listed, ids):
+        # All at once, as each question costs much the same.
+        gate.learn([*files, *((None, row) for row in now.values())])
+        if gate.listed and hidden_sessions(conn, gate.listed, now):
+            return False
+        if gate.closed_rows(now.values()):
             return False
         if not all(gate.allows(path, row) for path, row in files):
             return False
-        if any(now.get(s.session_id) != s.values for s in unit.members):
+        own = {session.session_id for session in unit.members}
+
+        def known(family: dict[str, dict]) -> dict[str, dict]:
+            return {
+                name: row if name in own else {**row, **dict.fromkeys(_GROWS)}
+                for name, row in family.items()
+            }
+
+        if known(now) != known(self._chosen.of(unit)):
             raise OSError(errno.ESTALE, "The index has changed")
         return True
+
+    def _families_now(self, conn: sqlite3.Connection) -> _Families:
+        """Read from the index again whenever its files have changed."""
+
+        stamp = self._stamp()
+        if self._now is None or self._now[0] != stamp:
+            self._now = None
+            found = _Families(load_sessions(conn))
+            if self._stamp() != stamp:
+                return found  # Something was written meanwhile, so look again.
+            self._now = (stamp, found)
+        return self._now[1]
+
+    def _stamp(self) -> tuple:
+        stats = []
+        for path in (self._db, Path(f"{self._db}-wal")):
+            with contextlib.suppress(FileNotFoundError):
+                stat = path.stat()
+                stats.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        return tuple(stats)
 
 
 @contextlib.contextmanager

@@ -81,6 +81,10 @@ def _list_paths(db_path: Path | str) -> list[str]:
     return [f"{name}{SUFFIX}" for name in dict.fromkeys(names)]
 
 
+def lists_there(db_path: Path | str) -> frozenset[str]:
+    return frozenset(path for path in _list_paths(db_path) if os.path.lexists(path))
+
+
 def read_list(db_path: Path | str) -> frozenset[str]:
     hashes: set[str] = set()
     for path in _list_paths(db_path):
