@@ -3809,9 +3809,9 @@ def _sync_sessions(
                     others = (transcripts_under(r) for r in roots if r != codex_root)
                     new = set(chain(paths, *others)) - came
                     came |= new
-                    if new := [p for p in new if not should_ignore(p, patterns)]:
-                        counted += new
-                        gate.learn_copies(counted, existing)
+                    counted += [p for p in new if not should_ignore(p, patterns)]
+                    # Even with nothing new: a link may lead elsewhere by now.
+                    gate.learn_copies(counted, existing)
                 for jsonl_path in paths:
                     parse_slot.release()
                     if control.should_stop():

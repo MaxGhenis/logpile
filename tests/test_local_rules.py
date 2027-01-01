@@ -193,21 +193,26 @@ def test_with_one_copy_closed_no_copy_is_opened(world):
     assert world.sync() == {"two"} == world.rows()
 
 
-def comes_late(world, path, after=1):
-    """Sync with this file coming in once the rules were asked so many times."""
+def sync_and(world, change, after=1):
+    """Sync, with this change once the rules were asked about copies so many times."""
 
-    aside = path.rename(world.home / "aside")
     ask = Gate.learn_copies
     asked = []
 
-    def then_it_comes(gate, paths, rows):
+    def then_it_changes(gate, paths, rows):
         ask(gate, paths, rows)
         asked.append(gate)
         if len(asked) == after:
-            aside.rename(path)
+            change()
 
-    with mock.patch.object(Gate, "learn_copies", then_it_comes):
+    with mock.patch.object(Gate, "learn_copies", then_it_changes):
         world.sync()
+    assert len(asked) >= after
+
+
+def comes_late(world, path, after=1):
+    aside = path.rename(world.home / "aside")
+    sync_and(world, lambda: aside.rename(path), after)
     assert path.exists()
 
 
@@ -238,6 +243,25 @@ def test_a_closed_codex_file_that_comes_to_a_folder_already_listed_counts(world)
     world.codex("one", "applesauce", folder="../archived_sessions/a")
     world.codex("two", "bananabread", folder="a")
     comes_late(world, late, after=2)
+    assert set(world.opened) == {"two"} == world.rows()
+
+
+def test_a_link_that_leads_to_a_closed_file_while_a_sync_runs_counts(world):
+    world.use()
+    world.codex("one", "applesauce", folder="../archived_sessions/a")
+    world.codex("two", "bananabread", folder="a")
+    link = world.home / ".codex-2" / "sessions" / "one.jsonl"
+    link.parent.mkdir(parents=True)
+    for folder in ("open", "closed"):
+        (world.home / folder).mkdir()
+        (world.home / folder / "x.jsonl").write_text("{}\n")
+    link.symlink_to(world.home / "open" / "x.jsonl")
+
+    def leads_elsewhere():
+        link.unlink()
+        link.symlink_to(world.home / "closed" / "x.jsonl")
+
+    sync_and(world, leads_elsewhere, after=2)
     assert set(world.opened) == {"two"} == world.rows()
 
 
