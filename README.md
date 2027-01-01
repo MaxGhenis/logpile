@@ -160,7 +160,12 @@ still reads each changed transcript to prove its prefix is unchanged):
 - **Stored copies only grow.** A transcript replaces its stored copy only if it
   begins with every byte of it. If it has become shorter or different, the
   copy, the row, the search text and the usage stay as they are, and sync prints
-  how many sessions it left alone. A privacy marker in such a file still counts.
+  how many sessions it left alone. `sync -v` names them, but for private and
+  hidden ones. A privacy marker in such a file still counts.
+- **Different text is kept too.** If a transcript has text that its stored copy
+  doesn't have, sync stores the whole transcript in
+  `.shared-private/.other-texts/`, and that file grows with it. It is neither
+  indexed nor searched, published or uploaded.
 
 Scans `~/.claude/projects/**/*.jsonl` plus every Codex rollout root —
 `~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.codex-2/sessions`,
