@@ -2197,25 +2197,31 @@ def transcript_lineage(source: str, path: Path, size: int) -> tuple[set[str], se
     """The ids of the session that the file's first bytes are, and its parents'.
 
     As a parse gives them, but also for a session with a privacy marker, of which
-    a parse says nothing else.
+    a parse says nothing else. Raises OSError if the file can't be read.
     """
     from .transcript_io import open_text_range
+
+    stats = JsonlLoadStats()
 
     own: set[str | None] = {path.stem}
     above: set[str | None] = set()
     with open(path, "rb") as handle, open_text_range(handle, 0, size) as text:
-        records = _iter_jsonl(text)
+        records = _iter_jsonl(text, stats=stats, report_malformed=False)
         if source == "claudecode":
             session_id, thread_id, *parents, _ = _claude_session_identity(path, records)
             own |= {session_id, thread_id}
             above |= set(parents)
         else:
-            for record in records:
+            for index, record in enumerate(records):
+                if index == 0:  # Old files have it here, and no session_meta.
+                    own.add(_string_id(record.get("id")))
                 kind, payload, _ = _normalize_codex_record(record)
                 if kind == "session_meta":
                     own.add(_string_id(payload.get("id")))
                     above.add(_codex_parent(payload))
                     break
+    if stats.io_errors:
+        raise OSError(errno.EIO, "the transcript can't be read")
     return {i for i in own if i}, {i for i in above if i}
 
 

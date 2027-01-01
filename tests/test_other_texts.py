@@ -15,6 +15,7 @@ from test_private_stays_private import KINDS, Sessions, folders
 from logpile import sync
 from logpile.backup import discover_raw_paths
 from logpile.discovery import discover_transcripts
+from logpile.parsers import transcript_lineage
 from logpile.sync import sync_sessions
 
 pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
@@ -376,23 +377,27 @@ def test_trouble_with_one_text_leaves_the_others_alone(world, kind, trouble, tmp
     assert first.read_bytes() == grown
 
 
+@pytest.mark.parametrize("gone", [False, True])
 @pytest.mark.parametrize("kind", KINDS)
-def test_no_backup_takes_another_text(world, kind):
+def test_no_backup_takes_another_text(world, kind, gone):
     here, _ = folders(kind)
     world.write(kind, here, "apple")
     world.sync()
     world.write(kind, here, "APPLE")
     world.sync()
     [other] = other_files(world)
+    row = world.row()
+    if gone:
+        Path(row["source_path"]).unlink()
     found = set(
         discover_raw_paths(world.home, db_path=world.db, shared_dir=world.shared)
     )
-    assert Path(world.row()["source_path"]) in found
+    assert Path(row["shared_path" if gone else "source_path"]) in found
     assert other not in found and other.resolve() not in found
 
 
 @pytest.mark.parametrize("marked", [False, True])
-@pytest.mark.parametrize("above", ["hidden", "unknown", "known"])
+@pytest.mark.parametrize("above", ["hidden", "unknown", "known", "shut", "far shut"])
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_text_that_names_a_new_parent_is_kept_only_if_that_is_open(
     world, kind, above, marked
@@ -400,7 +405,7 @@ def test_a_text_that_names_a_new_parent_is_kept_only_if_that_is_open(
     here, _ = folders(kind)
     world.write(kind, here, "apple")
     world.sync()
-    if above == "known":  # Any session that the index knows and nothing hides.
+    if above not in ("hidden", "unknown"):  # The index knows it and what is above it.
         with contextlib.closing(sqlite3.connect(world.db)) as conn, conn:
             conn.execute("CREATE TEMP TABLE new AS SELECT * FROM sessions")
             conn.execute(
@@ -409,9 +414,25 @@ def test_a_text_that_names_a_new_parent_is_kept_only_if_that_is_open(
                 "source_path = '/gone/mother.jsonl', shared_path = ''"
             )
             conn.execute("INSERT INTO sessions SELECT * FROM new")
+            conn.execute("UPDATE new SET session_id = 'far', thread_id = 'far'")
+            conn.execute("INSERT INTO sessions SELECT * FROM new")
+            conn.execute(
+                "UPDATE sessions SET parent_thread_id = 'far' "
+                "WHERE session_id = 'mother'"
+            )
+            if "shut" in above:
+                conn.execute(
+                    "UPDATE sessions SET worktree_root = '/shut' WHERE session_id = ?",
+                    ("far" if "far" in above else "mother",),
+                )
     name = "mother" if above == "hidden" else "somebody"
-    listed = hashlib.sha256(name.encode()).hexdigest()
-    Path(f"{world.db}.hidden").write_text(f"{listed}\n")
+    if "shut" in above:  # Local rules, and no hidden list.
+        rules = world.home / "rules.py"
+        rules.write_text("def closed(paths): return [p for p in paths if 'shut' in p]")
+        (world.home / ".logpile-rules").write_text(str(rules))
+    else:
+        listed = hashlib.sha256(name.encode()).hexdigest()
+        Path(f"{world.db}.hidden").write_text(f"{listed}\n")
     said = ["APPLE", "# logpile:private"] if marked else ["APPLE"]
     path = world.write(kind, here, *said)
     if kind == "claude":
@@ -426,3 +447,38 @@ def test_a_text_that_names_a_new_parent_is_kept_only_if_that_is_open(
         assert "mother" not in loud
         kept = [text.encode()] if above == "known" else []
         assert world.others() == kept
+
+
+def test_an_old_codex_file_has_its_id_in_its_first_line(world):
+    here, _ = folders("codex")
+    world.write("codex", here, "apple")
+    world.sync()
+    listed = hashlib.sha256(b"legacy-1").hexdigest()
+    Path(f"{world.db}.hidden").write_text(f"{listed}\n")
+    path = world.write("codex", here, "APPLE")
+    _, *rest = path.read_text().splitlines(keepends=True)
+    first = '{"id": "legacy-1", "timestamp": "2026-12-01T10:00:00Z"}\n'
+    path.write_text(first + "".join(rest))
+    world.sync()
+    assert not world.others()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_text_whose_parents_cannot_be_read_is_not_kept(world, kind):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    Path(f"{world.db}.hidden").write_text("0" * 64 + "\n")
+    world.write(kind, here, "APPLE")
+
+    def fail(source, path, size):
+        text = mock.MagicMock()
+        text.__enter__.return_value.__iter__.side_effect = OSError("made up")
+        with mock.patch("logpile.transcript_io.open_text_range", return_value=text):
+            return transcript_lineage(source, path, size)
+
+    with mock.patch.object(sync, "transcript_lineage", fail):
+        world.sync()
+    assert not world.others()
+    world.sync()
+    assert len(world.others()) == 1

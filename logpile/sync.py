@@ -3609,22 +3609,43 @@ def _sync_sessions(
         # What became of the text of each session that is left as it is stored.
         other_texts: dict[str, str] = {}
 
+        def family_above(ids: set[str]) -> dict:
+            """What the index knows of these sessions and of all above them."""
+            found, todo = {}, list(ids)
+            while todo:
+                known = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?1 OR thread_id = ?1",
+                    (todo.pop(),),
+                )
+                for row in known.fetchall():
+                    if row["session_id"] not in found:
+                        found[row["session_id"]] = row
+                        parents = (row["parent_session_id"], row["parent_thread_id"])
+                        todo += filter(None, parents)
+            return found
+
         def check_lineage(row, path: Path, size: int) -> None:
             """The text may name other parents than the index knows."""
-            if not gate.listed:
+            if not gate.listed and not gate.rules.in_use:
                 return
             own, above = transcript_lineage(row["source"], path, size)
+            mine = conn.execute(
+                "SELECT parent_session_id, parent_thread_id FROM sessions "
+                "WHERE session_id = ?",
+                (row["session_id"],),
+            ).fetchone()
+            before = {parent for parent in mine if parent}
+            if not all(family_above({parent}) for parent in above - before):
+                raise StorageSafetyError("its family isn't known")
+            family = family_above(above | before)
             # The session itself is among the hidden ones too if it has a marker.
-            others = (own | above) - {row["session_id"]}
-            if gate.listed(*own, *above) or not gate.hidden.isdisjoint(others):
+            ids = (own | above | before | family.keys()) - {row["session_id"]}
+            if (
+                (gate.listed and gate.listed(*own, *above, *before))
+                or not gate.hidden.isdisjoint(ids)
+                or gate.closed_rows(family.values())
+            ):
                 raise StorageSafetyError("its family isn't open")
-            for parent in above:
-                if not conn.execute(
-                    "SELECT 1 FROM sessions WHERE ?1 IN (session_id, thread_id) OR "
-                    "session_id = ?2 AND ?1 IN (parent_thread_id, parent_session_id)",
-                    (parent, row["session_id"]),
-                ).fetchone():
-                    raise StorageSafetyError("its family isn't known")
 
         def loses_copy(row, path: Path, scan: TranscriptScan, info=None) -> bool:
             stored = row and row["shared_path"]
