@@ -1327,17 +1327,30 @@ def _prepare_private_storage(
     return transition
 
 
+def _file_to_move(row) -> Path:
+    """What is stored moves, whatever the original holds now.
+
+    The index describes the stored bytes. Newer ones come with the next sync.
+    """
+    stored = row["shared_path"]
+    if stored and _lexists(Path(stored)):
+        return Path(stored)
+    return Path(row["source_path"])
+
+
 def prepare_private_session_storage(
     row,
     *,
     shared_dir: Path,
     size_limit: int | None = None,
+    as_stored: bool = False,
 ) -> PrivateStorageTransition:
+    """``as_stored`` moves the stored copy, and reads the original only without one."""
     src = Path(row["source_path"])
     shared_path = row["shared_path"] or ""
     filename = src.name or (Path(shared_path).name if shared_path else "session.jsonl")
     return _prepare_private_storage(
-        src=src,
+        src=_file_to_move(row) if as_stored else src,
         shared_dir=shared_dir,
         username=row["username"],
         source=row["source"],
@@ -1462,7 +1475,7 @@ def prepare_shared_session_storage(
     existing = row["shared_path"] or ""
     filename = src.name or (Path(existing).name if existing else "session.jsonl")
     return _prepare_shared_storage(
-        src=src,
+        src=_file_to_move(row),
         shared_dir=shared_dir,
         username=row["username"],
         source=row["source"],
@@ -1617,7 +1630,7 @@ def reconcile_session_storage(
     transitions: list[PrivateStorageTransition] = []
     try:
         for row in rows:
-            src = Path(row["source_path"])
+            src = _file_to_move(row)
             current_shared_path = row["shared_path"] or ""
             transition: PrivateStorageTransition | None = None
 
@@ -1628,11 +1641,11 @@ def reconcile_session_storage(
                     username=row["username"],
                     source=row["source"],
                     project=row["project"] or "unknown",
-                    filename=src.name,
+                    filename=Path(row["source_path"]).name,
                     visibility="private",
                     existing_shared_path=current_shared_path or None,
                 )
-            elif src.exists() or (
+            elif Path(row["source_path"]).exists() or (
                 current_shared_path
                 and _is_within(
                     Path(current_shared_path), _private_archive_root(shared_dir)
@@ -1645,7 +1658,7 @@ def reconcile_session_storage(
                     username=row["username"],
                     source=row["source"],
                     project=row["project"] or "unknown",
-                    filename=src.name,
+                    filename=Path(row["source_path"]).name,
                     visibility=row["visibility"],
                     existing_shared_path=current_shared_path or None,
                 )
