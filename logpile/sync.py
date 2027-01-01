@@ -1327,15 +1327,15 @@ def _prepare_private_storage(
     return transition
 
 
-def as_stored(row) -> dict:
-    """The row for a move alone: what is stored moves, whatever the file holds now.
+def _file_to_move(row) -> Path:
+    """What is stored moves, whatever the original holds now.
 
     The index describes the stored bytes. Newer ones come with the next sync.
     """
     stored = row["shared_path"]
     if stored and _lexists(Path(stored)):
-        return {**dict(row), "source_path": stored}
-    return dict(row)
+        return Path(stored)
+    return Path(row["source_path"])
 
 
 def prepare_private_session_storage(
@@ -1343,12 +1343,14 @@ def prepare_private_session_storage(
     *,
     shared_dir: Path,
     size_limit: int | None = None,
+    as_stored: bool = False,
 ) -> PrivateStorageTransition:
+    """``as_stored`` moves the stored copy, and reads the original only without one."""
     src = Path(row["source_path"])
     shared_path = row["shared_path"] or ""
     filename = src.name or (Path(shared_path).name if shared_path else "session.jsonl")
     return _prepare_private_storage(
-        src=src,
+        src=_file_to_move(row) if as_stored else src,
         shared_dir=shared_dir,
         username=row["username"],
         source=row["source"],
@@ -1473,7 +1475,7 @@ def prepare_shared_session_storage(
     existing = row["shared_path"] or ""
     filename = src.name or (Path(existing).name if existing else "session.jsonl")
     return _prepare_shared_storage(
-        src=src,
+        src=_file_to_move(row),
         shared_dir=shared_dir,
         username=row["username"],
         source=row["source"],
@@ -1628,7 +1630,7 @@ def reconcile_session_storage(
     transitions: list[PrivateStorageTransition] = []
     try:
         for row in rows:
-            src = Path(as_stored(row)["source_path"])
+            src = _file_to_move(row)
             current_shared_path = row["shared_path"] or ""
             transition: PrivateStorageTransition | None = None
 
@@ -1639,7 +1641,7 @@ def reconcile_session_storage(
                     username=row["username"],
                     source=row["source"],
                     project=row["project"] or "unknown",
-                    filename=src.name,
+                    filename=Path(row["source_path"]).name,
                     visibility="private",
                     existing_shared_path=current_shared_path or None,
                 )
@@ -1656,7 +1658,7 @@ def reconcile_session_storage(
                     username=row["username"],
                     source=row["source"],
                     project=row["project"] or "unknown",
-                    filename=src.name,
+                    filename=Path(row["source_path"]).name,
                     visibility=row["visibility"],
                     existing_shared_path=current_shared_path or None,
                 )
@@ -3084,10 +3086,10 @@ def _move_private_copies(conn, shared_dir: Path, gate: Gate, looked_at: set) -> 
     for row in rows:
         if row["session_id"] in closed:
             continue
+        # What is stored goes there, whatever the file holds now.
+        kept = {**dict(row), "source_path": row["shared_path"]}
         try:
-            transition = prepare_private_session_storage(
-                as_stored(row), shared_dir=shared_dir
-            )
+            transition = prepare_private_session_storage(kept, shared_dir=shared_dir)
         except (OSError, StorageSafetyError):
             failed += 1
             continue

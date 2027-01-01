@@ -296,6 +296,29 @@ def test_a_move_takes_what_the_index_describes(sessions, kind):
     assert Path(row["shared_path"]).read_bytes() == path.read_bytes()
 
 
+def test_a_released_copy_gets_the_name_that_its_file_has_now(sessions):
+    path = sessions.write("claude", "a", "hello", name="old", session="one")
+    sessions.sync()
+    sessions.by_hand("private")
+    path.unlink()
+    sessions.write("claude", "a", "hello", "more", name="new", session="one")
+    sessions.sync()
+    # The first name is free again, and another agent takes it.
+    sessions.write("claude", "a", "other", name="old", session="two")
+    sessions.sync()
+
+    with db.get_db(sessions.db) as conn:
+        db.set_session_visibility(
+            conn, "agent-one", "unlisted", shared_dir=sessions.shared
+        )
+    with db.get_db(sessions.db) as conn:
+        rows = conn.execute("SELECT * FROM sessions ORDER BY session_id").fetchall()
+    copies = [Path(row["shared_path"]) for row in rows]
+    assert [copy.name for copy in copies] == ["new.jsonl", "old.jsonl"]
+    for row, copy in zip(rows, copies, strict=True):
+        assert copy.read_bytes() == Path(row["source_path"]).read_bytes()
+
+
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_marker_holds_until_the_owner_decides(sessions, kind):
     folder, _ = folders(kind)

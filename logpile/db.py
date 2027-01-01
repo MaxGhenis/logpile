@@ -1329,16 +1329,16 @@ def transition_session_visibility(
                 "shared_dir is required for a stored visibility transition"
             )
         if normalized == "private":
-            from .sync import as_stored, prepare_private_session_storage
+            from .sync import prepare_private_session_storage
 
             transition = prepare_private_session_storage(
-                as_stored(row), shared_dir=Path(shared_dir)
+                row, shared_dir=Path(shared_dir), as_stored=True
             )
         elif current == "private":
-            from .sync import as_stored, prepare_shared_session_storage
+            from .sync import prepare_shared_session_storage
 
             transition = prepare_shared_session_storage(
-                as_stored(row), shared_dir=Path(shared_dir)
+                row, shared_dir=Path(shared_dir)
             )
 
     next_shared_path = (
