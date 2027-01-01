@@ -12,6 +12,7 @@ import pytest
 from test_private_stays_private import KINDS, Sessions, folders
 
 from logpile import sync
+from logpile.backup import discover_raw_paths
 from logpile.discovery import discover_transcripts
 from logpile.sync import sync_sessions
 
@@ -372,3 +373,18 @@ def test_trouble_with_one_text_leaves_the_others_alone(world, kind, trouble, tmp
     grown = world.write(kind, here, "APPLE", "pear").read_bytes()
     world.sync()
     assert first.read_bytes() == grown
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_backup_takes_another_text(world, kind):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    world.write(kind, here, "APPLE")
+    world.sync()
+    [other] = other_files(world)
+    found = set(
+        discover_raw_paths(world.home, db_path=world.db, shared_dir=world.shared)
+    )
+    assert Path(world.row()["source_path"]) in found
+    assert other not in found and other.resolve() not in found

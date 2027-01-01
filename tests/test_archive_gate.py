@@ -397,6 +397,49 @@ def test_a_change_in_the_middle_of_a_push_counts(world, monkeypatch, change):
         assert not world.catalog.find(name)
 
 
+@pytest.mark.parametrize("gone", [False, True])
+@pytest.mark.parametrize("change", [None, "session", "parent", "rules", "list"])
+def test_no_push_takes_the_other_text_of_a_session(world, opened, change, gone):
+    """A sync keeps it beside the stored copy while the session is open.
+
+    It stays here whatever becomes of the session, and the session itself goes up
+    only while it is open.
+    """
+    use_rules(world)
+    hide(world, "nobody")
+    private = world.home / "logpile" / ".shared-private"
+    copy = private / "me" / "codex" / "proj" / "rollout-one.jsonl"
+    other = private / ".other-texts" / "me" / "codex" / "proj" / "rollout-one.1.jsonl"
+    parent, _ = world.add(thread_id="t", source="codex")
+    mine, path = world.add(
+        parent_thread_id="t", source="codex", shared_path=str(copy), session_id="one"
+    )
+    for file in (copy, other):
+        file.parent.mkdir(parents=True)
+        file.write_bytes(path.read_bytes())
+        os.utime(file, ns=(OLD_NS, OLD_NS))
+    other.write_text(json.dumps(user(world, "only in the other text")) + "\n")
+    os.utime(other, ns=(OLD_NS, OLD_NS))
+    if gone:
+        path.unlink()  # So the stored copy goes up in its place.
+    if change == "session":
+        update(world, mine, visibility="private")
+    elif change == "parent":
+        update(world, parent, worktree_root=str(world.repo / "shut"))
+    elif change == "rules":
+        use_rules(world, RULES.replace("shut", "rollout-one"))
+    elif change == "list":
+        hide(world, mine)
+    text = hashlib.sha256(other.read_bytes()).hexdigest()
+    opened.clear()
+    assert world.push().counts == ({} if change else {UP: 2})
+    assert str(other) not in opened
+    sent = [f for i in world.catalog.ids() for f in world.catalog.get(i).facts["files"]]
+    assert len(sent) == (0 if change else 2)
+    assert text not in {file["sha256"] for file in sent}
+    assert bool(world.catalog.find(mine)) == (change is None)
+
+
 def test_a_closed_reviewed_copy_keeps_a_public_session_here(world):
     use_rules(world)
     add(world)
