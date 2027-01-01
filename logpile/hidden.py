@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -139,11 +140,19 @@ def matcher(hashes: frozenset[str]):
     return is_hidden
 
 
-def hidden_sessions(conn: sqlite3.Connection, listed) -> set[str]:
-    """Use hide's ancestry test without installing read-only views on a writer."""
+def hidden_sessions(conn: sqlite3.Connection, listed, among=None) -> set[str]:
+    """Use hide's ancestry test without installing read-only views on a writer.
+
+    ``among`` are the only sessions to ask about, by id.
+    """
     conn.create_function("logpile_hidden", 6, listed, deterministic=True)
     sql = f"SELECT session_id, thread_id FROM main.sessions own WHERE NOT ({SHOWN})"
-    return {name for names in conn.execute(sql) for name in names if name}
+    if among is None:
+        rows = conn.execute(sql)
+    else:
+        sql += " AND own.session_id IN (SELECT value FROM json_each(?))"
+        rows = conn.execute(sql, (json.dumps(list(among)),))
+    return {name for names in rows for name in names if name}
 
 
 def hide(conn: sqlite3.Connection, db_path: Path | str) -> None:

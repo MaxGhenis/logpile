@@ -6,17 +6,28 @@ speak of single files too: the hidden sessions (hidden.py) and the local rules
 doesn't know every file. So both are asked about each file of a session, right
 before it is read and again before it goes, and about the folders it names. If
 one file has to stay, the whole session stays.
+
+An upload of many sessions takes hours, and the lists and the index go on
+meanwhile. So each of these questions reads them anew. Nothing is taken from the
+moment when the sessions were chosen, except that there were rules or a list.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import sqlite3
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .archive_policy import IndexedSession, PolicyError, Unit, open_index
+from .archive_policy import (
+    IndexedSession,
+    PolicyError,
+    Unit,
+    load_sessions,
+    open_index,
+)
 from .hidden import HiddenListError, hidden_sessions, matcher, read_list
 from .local_rules import Gate, LocalRulesError, load_local_rules
 from .sync import repository_roots
@@ -32,71 +43,95 @@ class Keeper:
         self._db = db
         self._home = home
         self._roots = repository_roots()
+        # What was there once must not be gone later in the same run.
+        self._had_rules = self._had_list = False
+
+    def _gate(self, conn: sqlite3.Connection) -> Gate:
+        rules = load_local_rules(self._home, conn, remember=False)
+        gate = Gate(rules, conn, self._roots, remember=False)
+        if hashes := read_list(self._db):
+            gate.listed = matcher(hashes)
+        if (self._had_rules and not rules.in_use) or (self._had_list and not hashes):
+            raise PolicyError(
+                "The local rules or the list of hidden sessions were there when this "
+                "began and are gone. Look at them, then start again."
+            )
+        self._had_rules, self._had_list = rules.in_use, bool(hashes)
+        return gate
 
     @contextlib.contextmanager
-    def _asking(self, conn: sqlite3.Connection | None = None) -> Iterator[Gate]:
-        """A gate that knows no older answer. Any doubt about the rules stops all."""
+    def _asking(self) -> Iterator[tuple[sqlite3.Connection, Gate]]:
+        """The index and the rules as they are now. Any doubt about them stops all."""
 
-        own = None
-        try:
-            if conn is None:
-                conn = own = open_index(self._db)
-            rules = load_local_rules(self._home, conn, remember=False)
-            gate = Gate(rules, conn, self._roots, remember=False)
-            if hashes := read_list(self._db):
-                gate.listed = matcher(hashes)
-            yield gate
-        except (HiddenListError, LocalRulesError) as exc:
-            raise PolicyError(str(exc)) from None
-        except sqlite3.Error:
-            raise PolicyError("The index can't be read.") from None
-        finally:
-            if own is not None:
-                own.close()
+        with _doubt_stops(), contextlib.closing(open_index(self._db)) as conn:
+            yield conn, self._gate(conn)
 
     def kept(
         self, conn: sqlite3.Connection, sessions: Iterable[IndexedSession]
     ) -> set[str]:
         """The ids of those that have to stay, by what the index knows of them."""
 
-        with self._asking(conn) as gate:
+        with _doubt_stops():
+            gate = self._gate(conn)
             hidden = hidden_sessions(conn, gate.listed) if gate.listed else set()
             return gate.closed_rows(s.values for s in sessions) | hidden
 
     def may_read(self, unit: Unit, members: list[Member]) -> bool:
-        """Whether each file that would go up may be opened."""
+        """Whether each file that would go up may be opened.
 
-        with self._asking() as gate:
-            files = [(member.path, _row(unit, member)) for member in members]
-            gate.learn(files)
-            return all(gate.allows(path, row) for path, row in files)
+        Raises OSError if the index says something else of the session by now.
+        """
+
+        with self._asking() as (conn, gate):
+            return self._all_open(conn, gate, unit, members)
 
     def may_send(
         self, unit: Unit, members: list[Member], hashes: dict[str, str]
     ) -> bool:
         """Whether that still holds, and holds for each folder that they name.
 
-        Raises OSError if a file isn't the one whose hash is given.
+        Raises OSError also if a file isn't the one whose hash is given.
         """
 
-        if not self.may_read(unit, members):
-            return False
-        with self._asking() as gate:
-            return all(
+        with self._asking() as (conn, gate):
+            return self._all_open(conn, gate, unit, members) and all(
                 gate.looks_open(
                     member.path,
                     member.size,
                     hashes[member.name],
                     # One that names no folder belongs to the main session's.
-                    _row(unit, member) or unit.main.values,
+                    (
+                        unit.session_of(member.path, member.from_copy) or unit.main
+                    ).values,
                 )
                 for member in members
                 if member.name.endswith(".jsonl")
             )
 
+    def _all_open(
+        self, conn: sqlite3.Connection, gate: Gate, unit: Unit, members: list[Member]
+    ) -> bool:
+        ids = [session.session_id for session in unit.members]
+        now = {s.session_id: s.values for s in load_sessions(conn, ids)}
+        files = []  # Each with its row, and so with the session's folders.
+        for member in members:
+            known = unit.session_of(member.path, member.from_copy)
+            files.append((member.path, now.get(known.session_id) if known else None))
+        gate.learn(files)  # All at once, as each question costs much the same.
+        if gate.listed and hidden_sessions(conn, gate.listed, ids):
+            return False
+        if not all(gate.allows(path, row) for path, row in files):
+            return False
+        if any(now.get(s.session_id) != s.values for s in unit.members):
+            raise OSError(errno.ESTALE, "The index has changed")
+        return True
 
-def _row(unit: Unit, member: Member) -> dict[str, object] | None:
-    """What the index knows of this file, which can be nothing."""
 
-    column = "shared_path" if member.from_copy else "source_path"
-    return next((s.values for s in unit.members if s[column] == str(member.path)), None)
+@contextlib.contextmanager
+def _doubt_stops() -> Iterator[None]:
+    try:
+        yield
+    except (HiddenListError, LocalRulesError) as exc:
+        raise PolicyError(str(exc)) from None
+    except sqlite3.Error:
+        raise PolicyError("The index can't be read.") from None

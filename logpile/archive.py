@@ -56,7 +56,6 @@ from typing import BinaryIO, Protocol
 
 from .archive_policy import (
     ALLOW,
-    EXCLUDED,
     MARKED,
     PolicyError,
     Selection,
@@ -1131,10 +1130,14 @@ def hash_members(members: list[Member]) -> dict[str, str]:
 
 def scan_members(
     selection: Selection, members: list[Member]
-) -> tuple[str, dict[str, str]]:
-    """Judge the session by its own text, before anything is sent; hash it too."""
+) -> tuple[str, dict[str, str], list[Member]]:
+    """Judge the session by its own text, before anything is sent; hash it too.
 
-    verdict, hashes = ALLOW, {}
+    Returns also the files with a privacy marker. So each file is read, even if
+    an earlier one keeps the session here.
+    """
+
+    verdict, hashes, marked = ALLOW, {}, []
     for member in members:
         with _open_source(member) as handle:
             reader = _HashingReader(handle)
@@ -1142,10 +1145,19 @@ def scan_members(
             while reader.read(_CHUNK):
                 pass
         hashes[member.name] = reader.digest.hexdigest()
-        if found == EXCLUDED:
-            return EXCLUDED, hashes
+        if found == MARKED:
+            marked.append(member)
         verdict = worst(verdict, found)
-    return verdict, hashes
+    return verdict, hashes, marked
+
+
+def _asked(question: Callable[..., bool], *about) -> bool:
+    """Ask this machine's rules about a session's files as they are now."""
+
+    try:
+        return question(*about)
+    except OSError:
+        raise SourceChanged("A session changed after it was chosen.") from None
 
 
 def _came(store: Store, name: str) -> tuple[str, int]:
@@ -1295,7 +1307,7 @@ def upload_session(
     members = session_members(unit)
     if max(m.mtime_ns for m in members) > settled_ns:
         return "not settled"
-    if not selection.keeper.may_read(unit, members):
+    if not _asked(selection.keeper.may_read, unit, members):
         return KEPT_HERE
     hashes = hash_members(members)
     main = Path(str(unit.main["source_path"]))
@@ -1307,19 +1319,18 @@ def upload_session(
     same = [version for version in known if _covers(version, files)]
     if _still_there(store, catalog, same, listing, patience):
         return "already archived"
-    verdict, scanned = scan_members(selection, members)
+    verdict, scanned, marked = scan_members(selection, members)
     if verdict == MARKED:
-        by_hand = any(s["visibility_source"] == "manual" for s in unit.members)
+        # A file that the index doesn't know belongs to the main session.
+        owners = [unit.session_of(m.path, m.from_copy) or unit.main for m in marked]
+        by_hand = any(owner["visibility_source"] == "manual" for owner in owners)
         return RELEASED if by_hand else "left out for a privacy marker"
     if verdict != ALLOW:
         return f"left out after its text was checked ({verdict})"
     if scanned != hashes:
         raise SourceChanged("A session file is still changing.")
-    try:
-        if not selection.keeper.may_send(unit, members, hashes):
-            return KEPT_HERE
-    except OSError:
-        raise SourceChanged("A session file is still changing.") from None
+    if not _asked(selection.keeper.may_send, unit, members, hashes):
+        return KEPT_HERE
 
     meta = {
         "format": FORMAT,
@@ -1472,7 +1483,7 @@ def choose_trial(
                 continue
             if not selection.keeper.may_read(unit, members):
                 continue
-            verdict, hashes = scan_members(selection, members)
+            verdict, hashes, _ = scan_members(selection, members)
             if verdict != ALLOW:
                 continue
             if not selection.keeper.may_send(unit, members, hashes):

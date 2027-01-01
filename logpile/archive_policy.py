@@ -56,8 +56,8 @@ ALLOW = "allow"
 EXCLUDED = "excluded"
 UNSURE = "unsure"
 KEPT = "kept"  # By this machine's own rules (archive_gate.py).
-MARKED = "marked"  # By a privacy marker in its text.
-_RANK = {ALLOW: 0, UNSURE: 1, MARKED: 2, KEPT: 3, EXCLUDED: 4}
+MARKED = "marked"  # By a privacy marker in its text, whatever else it holds.
+_RANK = {ALLOW: 0, UNSURE: 1, KEPT: 2, EXCLUDED: 3, MARKED: 4}
 
 _SESSION_COLUMNS = (
     "session_id",
@@ -77,6 +77,7 @@ _SESSION_COLUMNS = (
     "file_size",
     "visibility",
     "visibility_source",
+    "reviewed_artifact_path",
 )
 _FOLDER_COLUMNS = ("workspace_root", "worktree_root", "repo_root")
 _TEXT_COLUMNS = (
@@ -368,6 +369,12 @@ class Unit:
     def members(self) -> list[IndexedSession]:
         return [self.main, *self.children]
 
+    def session_of(self, path: Path, from_copy: bool) -> IndexedSession | None:
+        """Whose transcript, or stored copy, this is. The index may not know it."""
+
+        column = "shared_path" if from_copy else "source_path"
+        return next((s for s in self.members if s[column] == str(path)), None)
+
 
 class Asked(Protocol):
     """Whoever asks this machine's own rules (archive_gate.Keeper)."""
@@ -415,13 +422,20 @@ def index_stamp(db_path: Path) -> tuple:
     )
 
 
-def load_sessions(conn: sqlite3.Connection) -> list[IndexedSession]:
+def load_sessions(
+    conn: sqlite3.Connection, among: Iterable[str] | None = None
+) -> list[IndexedSession]:
+    """What the index knows of its sessions, or only of these, by id."""
+
     present = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
     if not present.issuperset(_SESSION_COLUMNS):
         raise PolicyError("The index lacks columns the exclusions need.")
+    sql, ids = f"SELECT {', '.join(_SESSION_COLUMNS)} FROM sessions", ()
+    if among is not None:
+        sql += " WHERE session_id IN (SELECT value FROM json_each(?))"
+        ids = (json.dumps(list(among)),)
     return [
-        IndexedSession(row["session_id"], dict(row))
-        for row in conn.execute(f"SELECT {', '.join(_SESSION_COLUMNS)} FROM sessions")
+        IndexedSession(row["session_id"], dict(row)) for row in conn.execute(sql, ids)
     ]
 
 
@@ -580,6 +594,12 @@ def _all_records(name: str, text: bytes) -> bool:
         return False
 
 
+def _is_transcript(name: str) -> bool:
+    """Every transcript names its folder; a workflow's journal of results doesn't."""
+
+    return name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
+
+
 def worst(*verdicts: str) -> str:
     """The one that weighs most."""
 
@@ -589,11 +609,11 @@ def worst(*verdicts: str) -> str:
 def _says_private(name: str, text: bytes) -> bool:
     """Whether a transcript carries a privacy marker, as a sync would find it.
 
-    Any other file, such as a tool's long answer, is text without records, so
-    there the marker counts wherever it stands.
+    Any other file, such as a tool's long answer or a workflow's results, holds
+    no messages, so there the marker counts wherever it stands.
     """
 
-    if not name.endswith(".jsonl"):
+    if not _is_transcript(name):
         return any(marker.encode() in text for marker in _PRIVATE_MARKERS)
     if b"private" not in text and b"\\u00" not in text:
         return False
@@ -620,6 +640,8 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
     text = _read_whole(handle)
     if text is None:
         return UNSURE
+    if _says_private(name, text):
+        return MARKED
     exact, words, doubts, home_paths = _text_patterns(rules)
     plain = _ESCAPED.sub(
         lambda run: json.loads(f'"{run[0]}"'), text.decode("utf-8", "replace")
@@ -629,11 +651,8 @@ def scan(rules: Rules, excluded_ids: frozenset[str], name: str, handle) -> str:
         return EXCLUDED
     if any(m.decode() in excluded_ids for m in set(_UUID.findall(folded))):
         return EXCLUDED
-    if _says_private(name, text):
-        return MARKED
     folders, certain = _named_folders(text)
-    # Every transcript names its folder; a workflow's journal of results doesn't.
-    transcript = name.endswith(".jsonl") and not name.endswith("/journal.jsonl")
+    transcript = _is_transcript(name)
     certain = (
         certain
         and (any(_CWD.findall(text)) or not transcript)
