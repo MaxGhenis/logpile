@@ -24,6 +24,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
+from itertools import chain
 from pathlib import Path
 
 from . import apfs, hidden
@@ -55,7 +56,12 @@ from .db import (
     transition_session_visibility,
     upsert_session,
 )
-from .discovery import claude_projects_root, codex_session_roots, discover_transcripts
+from .discovery import (
+    claude_projects_root,
+    codex_session_roots,
+    discover_transcripts,
+    transcripts_under,
+)
 from .diskguard import DiskGuardPolicy, check_disk_space, list_local_snapshots
 from .local_rules import Gate, load_local_rules
 from .objectives import SESSION_OBJECTIVE_VERSION, derive_session_objective
@@ -3380,7 +3386,17 @@ def _sync_sessions(
             # ── Claude Code sessions ───────────────────────────────────────────────
             claude_root = claude_projects_root(home)
             if claude_root.exists():
-                claude_paths = sorted(claude_root.rglob("*.jsonl"))
+                claude_paths = transcripts_under(claude_root)
+                # A file may have come since the rules were asked.
+                gate.learn_copies(
+                    (
+                        path
+                        for path in claude_paths
+                        if not should_ignore(path, patterns)
+                        and not _is_claude_workflow_journal(path)
+                    ),
+                    existing,
+                )
                 alternatives = {}
                 canonical = _canonical_claude_copies(
                     [path for path in claude_paths if gate.may_count(path)],
@@ -3782,8 +3798,20 @@ def _sync_sessions(
             threads = (r["thread_id"] for r in existing.values())
             parents = dict.fromkeys(threads) if gate.listed else {}
             deferred = []
-            for codex_root in (*codex_session_roots(home), None):
-                paths = sorted(codex_root.rglob("*.jsonl")) if codex_root else deferred
+            roots = codex_session_roots(home)
+            came: set[Path] = set()
+            counted: list[Path] = []
+            for codex_root in (*roots, None):
+                paths = transcripts_under(codex_root) if codex_root else deferred
+                if codex_root and gate.rules.in_use:
+                    # As above. A file under another root closes its session too,
+                    # and one may have come there while the last root was read.
+                    others = (transcripts_under(r) for r in roots if r != codex_root)
+                    new = set(chain(paths, *others)) - came
+                    came |= new
+                    counted += [p for p in new if not should_ignore(p, patterns)]
+                    # Even with nothing new: a link may lead elsewhere by now.
+                    gate.learn_copies(counted, existing)
                 for jsonl_path in paths:
                     parse_slot.release()
                     if control.should_stop():

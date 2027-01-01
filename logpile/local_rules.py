@@ -60,7 +60,7 @@ class LocalRules:
     def learn(self, paths: Iterable[str]) -> None:
         """Ask about all of these at once. Each call reads the rules' lists."""
 
-        asked = sorted(set(paths) - self._open.keys() - {""})
+        asked = sorted({p for p in paths if p and p not in self._open})
         if self._closed is None or not asked:
             return
         try:
@@ -301,12 +301,14 @@ class Gate:
             return
         paths = list(paths)
         times = Counter(path.stem for path in paths)
-        copies = [path for path in paths if times[path.stem] > 1]
-        self.learn((path, rows.get(path.stem)) for path in copies)
+        copies = [
+            (path, rows.get(self.key(path))) for path in paths if times[path.stem] > 1
+        ]
+        self.learn(copies)
         self._copies |= {
             path.stem
-            for path in copies
-            if not self.rules.allow(self._names(path, rows.get(path.stem)))
+            for path, row in copies
+            if not self.rules.allow(self._names(path, row))
         }
 
     def is_hidden(self, path: Path) -> bool:
@@ -429,6 +431,8 @@ class Gate:
             row["session_id"]
             for row in rows
             if row["session_id"] in self._copies
+            # An agent's session has another name than its file.
+            or Path(row["source_path"]).stem in self._copies
             or Path(row["source_path"]).is_symlink()
             or (row["shared_path"] and Path(row["shared_path"]).is_symlink())
             or (self.rules.in_use and not any(row[c] for c in _FOLDER_COLUMNS))
