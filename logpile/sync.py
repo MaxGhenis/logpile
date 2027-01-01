@@ -1689,6 +1689,35 @@ def reconcile_session_storage(
     return updated
 
 
+def _clear_replaced_copies(conn, existing, shared_dir: Path) -> None:
+    """Clear the replaced copies that an earlier change couldn't clear.
+
+    They lie in the shared folder or, once a session is visible again, in private
+    storage. One with text that the copy of a visible session lacks stays there.
+    """
+    private_root = _private_archive_root(shared_dir)
+    noted = conn.execute("SELECT path, kept FROM replaced_copies").fetchall()
+    sessions = {row["shared_path"]: row for row in existing.values()} if noted else {}
+    for path, kept in noted:
+        old, row = Path(path), sessions.get(kept)
+        root = next((r for r in (private_root, shared_dir) if _is_within(old, r)), None)
+        if root is None:
+            continue
+        if _lexists(old) and path not in sessions:
+            try:
+                _check_storage_paths(old, Path(kept))
+                if not _harden_managed_artifact(old, root):
+                    continue
+                visible = row is not None and row["visibility"] != "private"
+                if visible and not _contains_copy(Path(kept), old):
+                    continue
+                retire = {old: private_root}
+                PrivateStorageTransition(Path(kept), retire=retire).commit()
+            except (OSError, StorageSafetyError):
+                continue  # The next sync tries again.
+        conn.execute("DELETE FROM replaced_copies WHERE path = ?", (path,))
+
+
 def _clear_left_copies(existing, shared_dir: Path, owned: set, gate: Gate) -> None:
     """Clear the copies a killed sync left behind after their sessions moved on."""
     left = [p for p in shared_dir.glob("*/*/*/*.jsonl") if str(p) not in owned]
@@ -2717,9 +2746,10 @@ _STRUCTURE_VERSION_COLUMNS = (
 class _CopyMarkerCache:
     """Which privacy marker, if any, each duplicate transcript copy holds.
 
-    Keyed by path and remembered with the copy's (dev, ino, size, mtime), so
-    a copy is only read again after it changes. Stored as a small 0600 JSON
-    file beside the parse states; losing it only costs a rescan.
+    Keyed by path and remembered with the copy's (dev, ino, size, mtime, ctime),
+    so a copy is only read again after it changes. The last one moves with every
+    change, even one that puts the time back. Stored as a small 0600 JSON file
+    beside the parse states; losing it only costs a rescan.
     """
 
     def __init__(self, state_dir: Path) -> None:
@@ -2736,8 +2766,9 @@ class _CopyMarkerCache:
     def _look(self, path: Path) -> tuple[list, list | None]:
         info = path.stat()
         identity = [info.st_dev, info.st_ino, info.st_size, info.st_mtime]
+        identity.append(info.st_ctime_ns)
         cached = self.entries.get(str(path))
-        if isinstance(cached, list) and len(cached) == 5 and cached[:4] == identity:
+        if isinstance(cached, list) and len(cached) == 6 and cached[:5] == identity:
             return identity, cached
         return identity, None
 
@@ -2749,7 +2780,7 @@ class _CopyMarkerCache:
         identity, cached = self._look(path)
         self.used.add(str(path))
         if cached:
-            return cached[4]
+            return cached[5]
         marker = find_private_marker(path)
         self.entries[str(path)] = [*identity, marker]
         self.dirty = True
@@ -3337,6 +3368,7 @@ def _sync_sessions(
                 gate=gate,
             )
         )
+        _clear_replaced_copies(conn, existing, _lexical_path(shared_dir))
         _clear_left_copies(existing, _lexical_path(shared_dir), control.owned, gate)
         processed_count = 0
         repo_metadata_cache: dict[str, dict[str, str | int | None]] = {}
@@ -3384,6 +3416,17 @@ def _sync_sessions(
             if processed_count % 50 == 0:
                 conn.commit()
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        def row_now(session_id: str):
+            """A session's row, also one that this sync has just added."""
+            if session_id not in existing:
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if row is None:
+                    return None
+                existing[session_id] = row
+            return existing[session_id]
 
         def refresh_agent(key):
             if key.startswith("agent-"):
@@ -3469,7 +3512,7 @@ def _sync_sessions(
                         continue
 
                     session_id = gate.key(jsonl_path)
-                    existing_row = existing.get(session_id)
+                    existing_row = row_now(session_id)
                     if _is_claude_workflow_journal(jsonl_path):
                         skipped_count += 1
                         continue
@@ -3497,6 +3540,8 @@ def _sync_sessions(
                             ),
                         )
                     ):
+                        if jsonl_path.stem in canonical:
+                            look_for_marker(jsonl_path, session_id)
                         skipped_count += 1
                         continue
                     if not gate.allows(jsonl_path, existing_row):
@@ -3620,7 +3665,7 @@ def _sync_sessions(
                         if not refused and info.session_id != session_id:
                             # The file's name isn't its session's id.
                             session_id = info.session_id
-                            existing_row = existing.get(session_id)
+                            existing_row = row_now(session_id)
                             refused = not gate.allows(
                                 jsonl_path, existing_row
                             ) or loses_copy(existing_row, jsonl_path, scan, info)
@@ -3909,7 +3954,7 @@ def _sync_sessions(
                         continue
                     seen_codex_stems.add(session_id)
                     gate.refused.discard(session_id)
-                    existing_row = existing.get(session_id)
+                    existing_row = row_now(session_id)
                     needs_structure_backfill = _needs_structure_backfill(existing_row)
 
                     if _public_source_closed(
