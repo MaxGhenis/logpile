@@ -50,7 +50,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-from .parsers import _PRIVATE_MARKERS, _private_marker
+from .parsers import _PRIVATE_MARKERS, _malformed_record_field, _private_marker
 
 ALLOW = "allow"
 EXCLUDED = "excluded"
@@ -610,7 +610,8 @@ def _says_private(name: str, text: bytes) -> bool:
     """Whether a transcript carries a privacy marker, as a sync would find it.
 
     Any other file, such as a tool's long answer or a workflow's results, holds
-    no messages, so there the marker counts wherever it stands.
+    no messages, so there the marker counts wherever it stands. So it does in a
+    record of an unknown shape, which a sync passes over.
     """
 
     if not _is_transcript(name):
@@ -620,7 +621,13 @@ def _says_private(name: str, text: bytes) -> bool:
     for line in text.split(b"\n"):
         with contextlib.suppress(ValueError, RecursionError):
             record = json.loads(line)
-            if isinstance(record, dict) and _private_marker([record]):
+            if not isinstance(record, dict):
+                continue
+            if _malformed_record_field(record):
+                plain = json.dumps(record, ensure_ascii=False)
+                if any(marker in plain for marker in _PRIVATE_MARKERS):
+                    return True
+            elif _private_marker([record]):
                 return True
     return False
 

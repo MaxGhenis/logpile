@@ -1341,7 +1341,7 @@ def transition_session_visibility(
             from .sync import prepare_private_session_storage
 
             transition = prepare_private_session_storage(
-                row, shared_dir=Path(shared_dir)
+                row, shared_dir=Path(shared_dir), as_stored=True
             )
         elif current == "private":
             from .sync import prepare_shared_session_storage

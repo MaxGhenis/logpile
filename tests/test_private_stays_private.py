@@ -265,6 +265,61 @@ def test_an_old_index_keeps_its_private_sessions_private(sessions):
 
 
 @pytest.mark.parametrize("kind", KINDS)
+def test_a_move_takes_what_the_index_describes(sessions, kind):
+    folder, _ = folders(kind)
+    sessions.write(kind, folder, "hello")
+    sessions.sync()
+    stored = sessions.row()
+    text = Path(stored["shared_path"]).read_bytes()
+
+    def same(row) -> None:
+        kept = ("file_size", "file_hash")
+        assert [row[key] for key in kept] == [stored[key] for key in kept]
+        assert Path(row["shared_path"]).read_bytes() == text
+        assert row["source_path"] == stored["source_path"]
+
+    # The file goes on. Only the next sync takes its new line.
+    path = sessions.write(kind, folder, "hello", "more")
+    for level in ("private", "unlisted"):
+        sessions.by_hand(level)
+        same(sessions.row())
+    rule = sessions.rule("one.jsonl")
+    sessions.apply_rules(include_manual=True)
+    same(sessions.row())
+    sessions.delete_rule(rule)
+    sessions.apply_rules(include_private=True)
+    same(sessions.row())
+
+    sessions.sync()
+    row = sessions.row()
+    assert row["file_size"] == path.stat().st_size
+    assert Path(row["shared_path"]).read_bytes() == path.read_bytes()
+
+
+def test_a_released_copy_gets_the_name_that_its_file_has_now(sessions):
+    path = sessions.write("claude", "a", "hello", name="old", session="one")
+    sessions.sync()
+    sessions.by_hand("private")
+    path.unlink()
+    sessions.write("claude", "a", "hello", "more", name="new", session="one")
+    sessions.sync()
+    # The first name is free again, and another agent takes it.
+    sessions.write("claude", "a", "other", name="old", session="two")
+    sessions.sync()
+
+    with db.get_db(sessions.db) as conn:
+        db.set_session_visibility(
+            conn, "agent-one", "unlisted", shared_dir=sessions.shared
+        )
+    with db.get_db(sessions.db) as conn:
+        rows = conn.execute("SELECT * FROM sessions ORDER BY session_id").fetchall()
+    copies = [Path(row["shared_path"]) for row in rows]
+    assert [copy.name for copy in copies] == ["new.jsonl", "old.jsonl"]
+    for row, copy in zip(rows, copies, strict=True):
+        assert copy.read_bytes() == Path(row["source_path"]).read_bytes()
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_a_marker_holds_until_the_owner_decides(sessions, kind):
     folder, _ = folders(kind)
     sessions.write(kind, folder, "hello")
