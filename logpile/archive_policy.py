@@ -49,7 +49,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .parsers import _private_marker
+from .parsers import _PRIVATE_MARKERS, _malformed_record_field, _private_marker
 
 ALLOW = "allow"
 EXCLUDED = "excluded"
@@ -565,14 +565,24 @@ def _all_records(name: str, text: bytes) -> bool:
 
 
 def _says_private(text: bytes) -> bool:
-    """Whether a record carries a privacy marker, as a sync would find it."""
+    """Whether a record carries a privacy marker, as a sync would find it.
+
+    A sync passes over a record of an unknown shape. Here the marker counts
+    wherever it stands in one.
+    """
 
     if b"private" not in text and b"\\u00" not in text:
         return False
     for line in text.split(b"\n"):
         with contextlib.suppress(ValueError, RecursionError):
             record = json.loads(line)
-            if isinstance(record, dict) and _private_marker([record]):
+            if not isinstance(record, dict):
+                continue
+            if _malformed_record_field(record):
+                plain = json.dumps(record, ensure_ascii=False)
+                if any(marker in plain for marker in _PRIVATE_MARKERS):
+                    return True
+            elif _private_marker([record]):
                 return True
     return False
 

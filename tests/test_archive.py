@@ -1093,24 +1093,37 @@ def test_an_upload_takes_only_the_copies_that_the_index_names(world, monkeypatch
 
 @pytest.mark.parametrize("place", ["main", "agent in the index", "agent"])
 def test_a_marker_newer_than_the_last_sync_keeps_a_session_here(world, place):
-    marked = {
-        "type": "user",
-        "cwd": str(world.repo),
-        "message": {"role": "user", "content": "# logpile:private"},
-    }
-    plain = {**marked, "message": {"role": "user", "content": "logpile, private"}}
-    world.add(records=[plain])
-    _, main = world.add(records=[marked if place == "main" else plain])
+    def record(text):
+        message = {"role": "user", "content": text}
+        return {"type": "user", "cwd": str(world.repo), "message": message}
+
+    plain = [record("logpile, private")]
+    other, _ = world.add(records=plain)
+    marked, path = world.add(records=plain)
     if place != "main":
-        agent = main.with_suffix("") / "subagents" / "agent-a.jsonl"
+        path = path.with_suffix("") / "subagents" / "agent-a.jsonl"
         if place == "agent":
-            agent.parent.mkdir(parents=True)
-            agent.write_text(json.dumps(marked) + "\n")
-            os.utime(agent, ns=(OLD_NS, OLD_NS))
+            path.parent.mkdir(parents=True)
         else:
-            world.add(session_id="agent-a", path=agent, records=[marked])
+            world.add(session_id="agent-a", path=path, records=plain)
+    # The index knows nothing of this line.
+    with path.open("a") as transcript:
+        transcript.write(json.dumps(record("# logpile:private")) + "\n")
+    os.utime(path, ns=(OLD_NS, OLD_NS))
     assert world.push().counts == {
         "uploaded": 1,
+        "left out after its text was checked (excluded)": 1,
+    }
+    assert world.catalog.find(other) and not world.catalog.find(marked)
+
+
+@pytest.mark.parametrize("field", ["message", "payload"])
+def test_a_record_of_an_unknown_shape_is_judged_by_its_text(world, field):
+    for text in ("private files", ["private"], "logpile, private"):
+        world.add(records=[{"cwd": str(world.repo), field: text}])
+    world.add(records=[{"cwd": str(world.repo), field: ["# logpile:private"]}])
+    assert world.push().counts == {
+        "uploaded": 3,
         "left out after its text was checked (excluded)": 1,
     }
 

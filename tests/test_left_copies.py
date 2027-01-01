@@ -1,5 +1,6 @@
 """The shared folder holds only the copies that the index names."""
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -33,8 +34,9 @@ def noted(sessions) -> int:
         return conn.execute("SELECT COUNT(*) FROM replaced_copies").fetchone()[0]
 
 
-def sync_without_clearing(sessions, old: Path) -> None:
-    """A sync that can't move this one copy away."""
+@contextlib.contextmanager
+def cannot_move(old: Path):
+    """Nothing can move this one copy away."""
     replace = os.replace
 
     def fail(src, dst, **options):
@@ -42,7 +44,12 @@ def sync_without_clearing(sessions, old: Path) -> None:
             raise PermissionError(1, "not now", str(src))
         return replace(src, dst, **options)
 
-    with mock.patch("os.replace", fail), pytest.raises(PermissionError):
+    with mock.patch("os.replace", fail):
+        yield
+
+
+def sync_without_clearing(sessions, old: Path) -> None:
+    with cannot_move(old), pytest.raises(PermissionError):
         sessions.sync()
 
 
@@ -112,7 +119,32 @@ def test_two_logs_of_one_agent_leave_one_copy(sessions):
     sessions.write("claude", "a", "other", name="second")
     for _ in range(2):
         sessions.sync()
-        assert shared(sessions) == named(sessions)
+        row = sessions.row()
+        assert shared(sessions) == {Path(row["shared_path"])}
+        assert Path(row["shared_path"]).read_bytes() == (
+            Path(row["source_path"]).read_bytes()
+        )
+
+
+@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_copy_replaced_in_private_storage_is_cleared_too(sessions, kind, fails):
+    folder, _ = folders(kind)
+    sessions.write(kind, folder, "hello")
+    sessions.sync()
+    sessions.by_hand("private")
+    old = Path(sessions.row()["shared_path"])
+    if fails:
+        with cannot_move(old), pytest.raises(PermissionError):
+            sessions.by_hand("unlisted")
+        assert old.exists()
+    else:
+        sessions.by_hand("unlisted")
+    assert noted(sessions)
+    sessions.sync()
+    assert not noted(sessions)
+    private = (sessions.shared.parent / ".shared-private").rglob("*.jsonl")
+    assert not list(private) and len(shared(sessions)) == 1
 
 
 @pytest.mark.parametrize("kind", KINDS)

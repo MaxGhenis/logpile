@@ -1679,23 +1679,26 @@ def reconcile_session_storage(
 def _clear_replaced_copies(conn, existing, shared_dir: Path) -> None:
     """Clear the replaced copies that an earlier change couldn't clear.
 
-    One with text that the copy of a visible session lacks stays where it is.
+    They lie in the shared folder or, once a session is visible again, in private
+    storage. One with text that the copy of a visible session lacks stays there.
     """
+    private_root = _private_archive_root(shared_dir)
     noted = conn.execute("SELECT path, kept FROM replaced_copies").fetchall()
     sessions = {row["shared_path"]: row for row in existing.values()} if noted else {}
     for path, kept in noted:
         old, row = Path(path), sessions.get(kept)
-        if not _is_within(old, shared_dir):
+        root = next((r for r in (private_root, shared_dir) if _is_within(old, r)), None)
+        if root is None:
             continue
         if _lexists(old) and path not in sessions:
             try:
                 _check_storage_paths(old, Path(kept))
-                if not _harden_managed_artifact(old, shared_dir):
+                if not _harden_managed_artifact(old, root):
                     continue
                 visible = row is not None and row["visibility"] != "private"
                 if visible and not _contains_copy(Path(kept), old):
                     continue
-                retire = {old: _private_archive_root(shared_dir)}
+                retire = {old: private_root}
                 PrivateStorageTransition(Path(kept), retire=retire).commit()
             except (OSError, StorageSafetyError):
                 continue  # The next sync tries again.
