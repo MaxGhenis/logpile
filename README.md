@@ -165,7 +165,8 @@ still reads each changed transcript to prove its prefix is unchanged):
 - **Different text is kept too.** If a transcript has text that its stored copy
   doesn't have, sync stores the whole transcript in
   `.shared-private/.other-texts/`, and that file grows with it. It is neither
-  indexed nor searched, published or uploaded.
+  indexed nor searched, published or uploaded. If the local rules close that
+  place, nothing is stored there, and `sync -v` says so.
 
 Scans `~/.claude/projects/**/*.jsonl` plus every Codex rollout root —
 `~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.codex-2/sessions`,

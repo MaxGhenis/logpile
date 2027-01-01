@@ -415,8 +415,11 @@ class PrivateStorageTransition:
     rollback_quarantine_root: Path | None = None
     active: bool = True
 
-    def install(self, src, stored, **options):
-        """Rename a new copy over the old one, which keeps a second name."""
+    def install(self, src, stored, *, sha256: str | None = None, **options):
+        """Rename a new copy over the old one, which keeps a second name.
+
+        With ``sha256``, a copy of other bytes never gets the name.
+        """
         dst = self.archive_path
         # A name that ``reclone-shared`` clears if a killed run leaves it behind.
         staged = dst.with_name(
@@ -429,6 +432,8 @@ class PrivateStorageTransition:
                 if not stored or "private_root" not in options or _CONTROL.get():
                     raise
                 os.link(stored, staged, follow_symlinks=False)
+            if sha256 and file_hash(staged) != sha256:
+                raise OSError(errno.EIO, "the transcript changed while it was copied")
             if stored and not _contains_copy(staged, stored):
                 raise OSError(errno.EIO, "archival copy hash mismatch")
             if _lexists(dst) and stat.S_ISREG(dst.lstat().st_mode):
@@ -1098,6 +1103,12 @@ def _secure_copy_file(
         raise
 
 
+def _file_state(path: Path) -> list[int]:
+    """Changes with every change of the file, even one that puts its time back."""
+    info = path.lstat()
+    return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
 def _keep_other_text(
     conn, path: Path, scan: TranscriptScan, stored: Path, shared_dir: Path
 ) -> Path | None:
@@ -1108,7 +1119,35 @@ def _keep_other_text(
     the transcript parts from it too, the next one gets its own file. Returns
     the file that holds the transcript's text, or None if the copy itself does.
     """
+
+    def state(kept: str) -> str:
+        files = [path for path in (str(stored), kept) if path]
+        return json.dumps([scan.sha256, *([f, *_file_state(Path(f))] for f in files)])
+
+    def ask(kept: Path) -> None:
+        try:
+            _check_storage_paths(kept, stored)
+        except PermissionError as exc:
+            raise StorageSafetyError(str(exc)) from None
+
+    def remember(kept: str) -> None:
+        conn.execute(
+            "INSERT OR REPLACE INTO other_texts VALUES (?, ?, ?)",
+            (str(path), state(kept), kept),
+        )
+
+    known = conn.execute(
+        "SELECT state, kept FROM other_texts WHERE source_path = ?", (str(path),)
+    ).fetchone()
+    if known:
+        kept = Path(known["kept"]) if known["kept"] else None
+        if kept:
+            ask(kept)
+        with suppress(FileNotFoundError):
+            if known["state"] == state(known["kept"]):
+                return kept
     if _same_start(path, stored, scan.size):
+        remember("")
         return None
     shared_dir = _lexical_path(shared_dir)
     private_root = _private_archive_root(shared_dir)
@@ -1119,21 +1158,27 @@ def _keep_other_text(
     _secure_private_mkdir(folder, private_root)
     for number in itertools.count(1):
         kept = folder / f"{stored.stem}.{number}.jsonl"
-        known = _lexists(kept)
-        if known and _same_start(path, kept, scan.size):
-            return kept
-        if known and not _contains_copy(path, kept, scan.size):
-            continue
+        ask(kept)
+        _validate_private_archive_file(kept, private_root)
+        if _lexists(kept):
+            size = kept.lstat().st_size
+            if not _same_start(path, kept, min(size, scan.size)):
+                continue
+            if size >= scan.size:
+                remember(str(kept))
+                return kept
         transition = PrivateStorageTransition(kept)
         try:
+            # An older file under this name is deleted only after the commit, and
+            # only if this one holds all of it.
             transition.install(
                 path,
-                kept if known else None,
+                None,
+                sha256=scan.sha256,
                 private_root=private_root,
                 size_limit=scan.size,
             )
-            if file_hash(kept) != scan.sha256:
-                raise OSError(errno.EIO, "the transcript changed while it was copied")
+            remember(str(kept))
         except BaseException:
             transition.rollback()
             raise

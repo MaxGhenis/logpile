@@ -3,6 +3,7 @@
 import contextlib
 import errno
 import io
+import os
 import sqlite3
 from pathlib import Path
 from unittest import mock
@@ -165,3 +166,117 @@ def test_other_text_stays_where_it_is_and_goes_nowhere(world, kind):
         assert world.others() == [other]
     found = discover_transcripts(world.home, db_path=world.db, shared_dir=world.shared)
     assert not [path for path in found if ".other-texts" in str(path)]
+
+
+def other_files(world) -> list[Path]:
+    root = world.shared.parent / ".shared-private" / ".other-texts"
+    return sorted(path for path in root.rglob("*") if not path.is_dir())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_closed_place_is_neither_read_nor_named_nor_replaced(world, kind):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    there = world.write(kind, here, "APPLE").read_bytes()
+    world.sync()
+    [kept] = other_files(world)
+    rules = world.home / "rules.py"
+    rules.write_text(
+        f"def closed(paths):\n    return [p for p in paths if p == {str(kept)!r}]\n"
+    )
+    (world.home / ".logpile-rules").write_text(f"{rules}\n")
+    said = world.loud()  # Nothing has changed but the rules.
+    assert "its other text isn't stored" in said and kept.name not in said
+    longer = world.write(kind, here, "APPLE", "pear").read_bytes()
+    touched, real = [], os.open
+
+    def spy(path, *args, **kwargs):
+        touched.append(str(path))
+        return real(path, *args, **kwargs)
+
+    with (
+        mock.patch.object(os, "open", spy),
+        mock.patch.object(sync, "_same_start", wraps=sync._same_start) as compared,
+    ):
+        said = world.loud()
+    assert "its other text isn't stored" in said and kept.name not in said
+    assert str(kept) not in touched + [
+        str(a) for c in compared.mock_calls for a in c[1]
+    ]
+    assert other_files(world) == [kept] and kept.read_bytes() == there
+
+    rules.write_text("def closed(paths):\n    return []\n")
+    world.sync()
+    assert world.others() == [longer]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_link_in_the_place_of_a_copy_is_no_copy(world, kind):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    path = world.write(kind, here, "APPLE")
+    world.sync()
+    [kept] = other_files(world)
+    kept.unlink()
+    kept.symlink_to(path)
+    assert "its other text isn't stored" in world.loud()
+    kept.unlink()
+    world.sync()
+    assert not kept.is_symlink() and world.others() == [path.read_bytes()]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("grown", [False, True])
+def test_a_stop_while_copying_leaves_no_part_under_the_last_name(world, kind, grown):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    there = []
+    if grown:
+        there = [world.write(kind, here, "APPLE").read_bytes()]
+        world.sync()
+    other = world.write(kind, here, "APPLE", "pear").read_bytes()
+    copy = sync._secure_copy_file
+
+    def cut(src, dst, **options):
+        copy(src, dst, **options)
+        os.truncate(dst, len(other) - 9)
+
+    # After a kill, nothing is rolled back.
+    with (
+        mock.patch.object(sync, "_secure_copy_file", cut),
+        mock.patch.object(sync.PrivateStorageTransition, "rollback"),
+    ):
+        world.sync()
+    assert [path.read_bytes() for path in other_files(world)] == there
+    world.sync()
+    assert world.others() == [other]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_what_has_not_changed_is_not_read_again(world, kind):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple", "pear")
+    world.sync()
+    for said in (["APPLE", "pear"], ["apple"]):  # Another text, a shorter one.
+        world.write(kind, here, *said)
+        world.sync()
+        with (
+            mock.patch.object(sync, "_same_start", wraps=sync._same_start) as compared,
+            mock.patch.object(sync, "file_hash", wraps=sync.file_hash) as hashed,
+        ):
+            world.sync()
+        read = [
+            str(a) for call in compared.mock_calls + hashed.mock_calls for a in call[1]
+        ]
+        assert not [path for path in read if ".other-texts" in path]
+        # At most the one comparison that finds the two texts different.
+        assert len(compared.mock_calls) <= 1 and not hashed.mock_calls
+    [kept] = other_files(world)
+    world.write(kind, here, "APPLE", "pear")
+    world.sync()
+    kept.write_bytes(b"somebody else's")  # This is noticed.
+    world.sync()
+    assert len(world.others()) == 2

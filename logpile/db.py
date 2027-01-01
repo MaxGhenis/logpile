@@ -264,6 +264,15 @@ CREATE TABLE IF NOT EXISTS private_marks (
     PRIMARY KEY (session_id, source_path)
 );
 
+-- Where the text of a transcript is kept that its session's copy doesn't hold,
+-- or '' if the copy holds all of it. ``state`` says which text was compared with
+-- which files, so that a sync reads none of them again while they are the same.
+CREATE TABLE IF NOT EXISTS other_texts (
+    source_path TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    kept TEXT NOT NULL
+);
+
 -- Usage bucketed by UTC day of the underlying events. Sessions can span
 -- weeks, so date-bucketed rollups must come from here, not from attributing
 -- whole-session totals to first_timestamp.
