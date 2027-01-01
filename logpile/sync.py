@@ -1171,7 +1171,11 @@ def _keep_other_text(
     known = conn.execute(
         "SELECT state, kept FROM other_texts WHERE source_path = ?", (str(path),)
     ).fetchone()
-    if known and (not known["kept"] or _is_within(Path(known["kept"]), private_root)):
+    if (
+        known  # What was noted of an earlier text says nothing of this one.
+        and json.loads(known["state"])[0] == scan.sha256
+        and (not known["kept"] or _is_within(Path(known["kept"]), private_root))
+    ):
         kept = Path(known["kept"]) if known["kept"] else None
         if kept:
             check(kept, private_root)

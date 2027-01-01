@@ -347,3 +347,28 @@ def test_a_link_in_the_place_of_the_stored_copy_holds_nothing(world, kind, tmp_p
     for text in (path.read_bytes(), b"something else"):
         (tmp_path / "target").write_bytes(text)
         assert "its other text isn't stored" in world.loud()
+
+
+@pytest.mark.parametrize("trouble", ["link", "closed"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_trouble_with_one_text_leaves_the_others_alone(world, kind, trouble, tmp_path):
+    here, _ = folders(kind)
+    world.write(kind, here, "apple")
+    world.sync()
+    for text in ("APPLE", "Apple"):  # One after the other, each remembered.
+        world.write(kind, here, text)
+        world.sync()
+        world.sync()
+    first, second = sorted(other_files(world))
+    if trouble == "link":
+        second.rename(tmp_path / "elsewhere")
+        second.symlink_to(tmp_path / "elsewhere")
+    else:
+        rules = world.home / "rules.py"
+        rules.write_text(
+            "def closed(paths):\n    return [p for p in paths if 'one.2.jsonl' in p]\n"
+        )
+        (world.home / ".logpile-rules").write_text(f"{rules}\n")
+    grown = world.write(kind, here, "APPLE", "pear").read_bytes()
+    world.sync()
+    assert first.read_bytes() == grown
